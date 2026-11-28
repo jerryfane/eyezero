@@ -472,10 +472,8 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
   for (const q of queues) {
     for (const tx of q.list) {
       if (tx.type === 'LAUNCH') {
-        try {
-          const tid = computeTokenId(state.chainId, tx);
-          if (!knownTokens.has(tid)) pendingTokenCreators.add(tid);
-        } catch {}
+        const tid = computeTokenId(state.chainId, tx);
+        if (!knownTokens.has(tid)) pendingTokenCreators.add(tid);
       } else if (tx.type === 'HTLC_LOCK') {
         const sid = computeSwapId(state.chainId, tx.from, tx.nonce);
         if (!knownHtlcs.has(sid)) pendingHtlcCreators.add(sid);
@@ -502,10 +500,10 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
   // Deterministic dependency-aware drain (ties broken by sender pubkey, never violating per-sender nonce order):
   //   - Never emit a BUY/SELL/token-TRANSFER before a queued LAUNCH that creates its tokenId,
   //     nor an HTLC_CLAIM/REFUND before a queued HTLC_LOCK that creates its swapId.
-  //   - Among ready heads: phase 0 (TRANSFER/CANCEL/ready HTLC_CLAIM/REFUND) -> phase 1 (LAUNCH/HTLC_LOCK) -> phase 2 (BUY/SELL).
+  //   - Among ready heads: phase 0 (TRANSFER/CANCEL/ready HTLC_CLAIM/REFUND) -> phase 1 (LAUNCH) -> phase 2 (BUY/SELL/HTLC_LOCK).
   const readyPhase = (type) => {
-    if (type === 'LAUNCH' || type === 'HTLC_LOCK') return 1;
-    if (type === 'BUY' || type === 'SELL') return 2;
+    if (type === 'LAUNCH') return 1;
+    if (type === 'BUY' || type === 'SELL' || type === 'HTLC_LOCK') return 2;
     return 0;
   };
   const selected = [];
@@ -530,7 +528,7 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
     const tx = chosen.list[chosen.idx++];
     selected.push(tx);
     if (tx.type === 'LAUNCH') {
-      try { knownTokens.add(computeTokenId(state.chainId, tx)); } catch {}
+      knownTokens.add(computeTokenId(state.chainId, tx));
     } else if (tx.type === 'HTLC_LOCK') {
       knownHtlcs.add(computeSwapId(state.chainId, tx.from, tx.nonce));
     }

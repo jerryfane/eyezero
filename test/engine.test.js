@@ -1218,5 +1218,18 @@ describe('Signet production parameters and inscription build CLI', () => {
     assert.equal(getBalance(htlcRes.projectedState, buyer.pk, I0_TOKEN_ID), 220n * UNIT);
     const { next: htlcConfirmed } = mineBlock(state, { miner: miner.pk, txs: htlcRes.accepted, btcHeight: GENESIS_BTC_H + 3 });
     assert.equal(getBalance(htlcConfirmed, buyer.pk, I0_TOKEN_ID), 220n * UNIT);
+
+    // 7. Keeping HTLC_LOCK in phase 2 lets a lower-pk BUY credit creator royalty BEFORE creator's HTLC_LOCK!
+    const creatorBal = getBalance(stateWithExisting, launcher.pk, I0_TOKEN_ID);
+    const feeBuy = signTx(stateWithExisting.chainId, {
+      type: 'BUY', from: buyer.pk, tokenId: existingTokId, i0In: (100n * UNIT).toString(), minTokOut: '1', nonce: 2, fee: '0',
+    }, buyer.sk);
+    const lockUsingRoyalty = signTx(stateWithExisting.chainId, {
+      type: 'HTLC_LOCK', from: launcher.pk, recipient: buyer.pk, amount: (creatorBal + 1n).toString(),
+      hashlock, timeoutBtcHeight: GENESIS_BTC_H + 50, nonce: 2, fee: '0',
+    }, launcher.sk);
+    const royaltyLockRes = previewPending(stateWithExisting, [lockUsingRoyalty, feeBuy], GENESIS_BTC_H + 4, V1_TEST_PARAMS);
+    assert.equal(royaltyLockRes.accepted.length, 2, 'Lower-pk BUY must credit creator fee before higher-pk creator HTLC_LOCK');
+    assert.deepEqual(royaltyLockRes.accepted.map((t) => t.type), ['BUY', 'HTLC_LOCK']);
   });
 });

@@ -143,7 +143,7 @@ export function computeTokenId(chainId, launch) {
     ticker: launch.ticker,
     name: launch.name ?? '',
     artId: launch.artId ?? '',
-    initialBuy: String(launch.initialBuy ?? '0'),
+    initialBuy: parseAmount(launch.initialBuy ?? '0', 'initialBuy', true).toString(),
   };
   if (launch.desc) payload.desc = launch.desc;
   if (launch.web) payload.web = launch.web;
@@ -413,6 +413,13 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
     }
     if (tx.type === 'TRANSFER' && !isValidTokenId(tx.tokenId)) {
       continue;
+    }
+    if (tx.type === 'LAUNCH') {
+      try {
+        parseAmount(tx.initialBuy ?? '0', 'initialBuy', true);
+      } catch {
+        continue;
+      }
     }
     let fee;
     try {

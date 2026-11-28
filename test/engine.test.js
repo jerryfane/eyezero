@@ -1219,17 +1219,60 @@ describe('Signet production parameters and inscription build CLI', () => {
     const { next: htlcConfirmed } = mineBlock(state, { miner: miner.pk, txs: htlcRes.accepted, btcHeight: GENESIS_BTC_H + 3 });
     assert.equal(getBalance(htlcConfirmed, buyer.pk, I0_TOKEN_ID), 220n * UNIT);
 
-    // 7. Keeping HTLC_LOCK in phase 2 lets a lower-pk BUY credit creator royalty BEFORE creator's HTLC_LOCK!
-    const creatorBal = getBalance(stateWithExisting, launcher.pk, I0_TOKEN_ID);
-    const feeBuy = signTx(stateWithExisting.chainId, {
-      type: 'BUY', from: buyer.pk, tokenId: existingTokId, i0In: (100n * UNIT).toString(), minTokOut: '1', nonce: 2, fee: '0',
-    }, buyer.sk);
-    const lockUsingRoyalty = signTx(stateWithExisting.chainId, {
-      type: 'HTLC_LOCK', from: launcher.pk, recipient: buyer.pk, amount: (creatorBal + 1n).toString(),
-      hashlock, timeoutBtcHeight: GENESIS_BTC_H + 50, nonce: 2, fee: '0',
+    // 7. Zero-padded initialBuy ("00") behind a phase-2 HTLC_LOCK derives exact consensus tokenId and unblocks lower-pk BUY!
+    const zpLock = signTx(state.chainId, {
+      type: 'HTLC_LOCK', from: launcher.pk, recipient: buyer.pk, amount: (10n * UNIT).toString(),
+      hashlock, timeoutBtcHeight: GENESIS_BTC_H + 50, nonce: 1, fee: '0',
     }, launcher.sk);
-    const royaltyLockRes = previewPending(stateWithExisting, [lockUsingRoyalty, feeBuy], GENESIS_BTC_H + 4, V1_TEST_PARAMS);
-    assert.equal(royaltyLockRes.accepted.length, 2, 'Lower-pk BUY must credit creator fee before higher-pk creator HTLC_LOCK');
-    assert.deepEqual(royaltyLockRes.accepted.map((t) => t.type), ['BUY', 'HTLC_LOCK']);
+    const zpLaunch = signTx(state.chainId, {
+      type: 'LAUNCH', from: launcher.pk, ticker: 'ZPAD', name: 'Zero Padded', artId: '',
+      initialBuy: '00', nonce: 2, fee: '0',
+    }, launcher.sk);
+    const zpTid = computeTokenId(state.chainId, zpLaunch);
+    const zpBuy = signTx(state.chainId, {
+      type: 'BUY', from: buyer.pk, tokenId: zpTid, i0In: (5n * UNIT).toString(), minTokOut: '1', nonce: 1, fee: '0',
+    }, buyer.sk);
+    const zpRes = previewPending(state, [zpBuy, zpLock, zpLaunch], GENESIS_BTC_H + 3, V1_TEST_PARAMS);
+    assert.equal(zpRes.accepted.length, 3, 'Lower-pk BUY must wait for LOCK -> zero-padded LAUNCH');
+    assert.deepEqual(zpRes.accepted.map((t) => t.type), ['HTLC_LOCK', 'LAUNCH', 'BUY']);
+    const { next: zpConfirmed } = mineBlock(state, { miner: miner.pk, txs: zpRes.accepted, btcHeight: GENESIS_BTC_H + 3 });
+    assert.ok(getBalance(zpConfirmed, buyer.pk, zpTid) > 0n);
+  });
+
+  it('resolvePendingMempool keeps HTLC_LOCK in phase 2 so a lower-pk BUY credits creator royalties before creator HTLC_LOCK', () => {
+    const miner = keyFor(93);
+    const u1 = keyFor(94);
+    const u2 = keyFor(95);
+    const [buyer, creator] = u1.pk < u2.pk ? [u1, u2] : [u2, u1];
+    assert.ok(buyer.pk < creator.pk);
+
+    let state = createGenesisState(GENESIS_ID, V1_TEST_PARAMS, GENESIS_BTC_H);
+    state = mineBlock(state, { miner: miner.pk, btcHeight: GENESIS_BTC_H + 1 }).next;
+    const fundTxs = [
+      signTx(state.chainId, { type: 'TRANSFER', from: miner.pk, to: creator.pk, tokenId: I0_TOKEN_ID, amount: (50n * UNIT).toString(), nonce: 1, fee: '0' }, miner.sk),
+      signTx(state.chainId, { type: 'TRANSFER', from: miner.pk, to: buyer.pk, tokenId: I0_TOKEN_ID, amount: (200n * UNIT).toString(), nonce: 2, fee: '0' }, miner.sk),
+    ];
+    state = mineBlock(state, { miner: miner.pk, txs: fundTxs, btcHeight: GENESIS_BTC_H + 2 }).next;
+
+    const launchTx = signTx(state.chainId, {
+      type: 'LAUNCH', from: creator.pk, ticker: 'ROY1', name: 'Royalty Token', artId: '', initialBuy: '0', nonce: 1, fee: '0',
+    }, creator.sk);
+    const tokId = computeTokenId(state.chainId, launchTx);
+    state = mineBlock(state, { miner: miner.pk, txs: [launchTx], btcHeight: GENESIS_BTC_H + 3 }).next;
+
+    const creatorBal = getBalance(state, creator.pk, I0_TOKEN_ID);
+    const hashlock = sha256Hex(new Uint8Array(32).fill(0x44));
+    const feeBuy = signTx(state.chainId, {
+      type: 'BUY', from: buyer.pk, tokenId: tokId, i0In: (100n * UNIT).toString(), minTokOut: '1', nonce: 1, fee: '0',
+    }, buyer.sk);
+    const lockUsingRoyalty = signTx(state.chainId, {
+      type: 'HTLC_LOCK', from: creator.pk, recipient: buyer.pk, amount: (creatorBal + 1n).toString(),
+      hashlock, timeoutBtcHeight: GENESIS_BTC_H + 50, nonce: 2, fee: '0',
+    }, creator.sk);
+    const res = previewPending(state, [lockUsingRoyalty, feeBuy], GENESIS_BTC_H + 4, V1_TEST_PARAMS);
+    assert.equal(res.accepted.length, 2, 'Lower-pk BUY must credit creator fee before higher-pk creator HTLC_LOCK');
+    assert.deepEqual(res.accepted.map((t) => t.type), ['BUY', 'HTLC_LOCK']);
+    const { next: confirmed } = mineBlock(state, { miner: miner.pk, txs: res.accepted, btcHeight: GENESIS_BTC_H + 4 });
+    assert.equal(confirmed.htlcs.size, 1);
   });
 });

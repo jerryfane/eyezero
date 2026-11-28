@@ -652,7 +652,7 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         const ref = parseReferrerFields(tx, params);
         const lFee = splitLaunchFee(params);
         subBalance(next, tx.from, I0_TOKEN_ID, lFee.totalFee);
-        if (lFee.protocolFee > 0n) addBalance(next, params.protocolTreasuryPubkey, I0_TOKEN_ID, lFee.protocolFee);
+        if (lFee.protocolFee > 0n) addBalance(next, lFee.treasuryPubkey, I0_TOKEN_ID, lFee.protocolFee);
         addBalance(next, miner, I0_TOKEN_ID, lFee.minerFee);
 
         const initialBuy = parseAmount(tx.initialBuy ?? '0', 'initialBuy', true);
@@ -686,8 +686,8 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
 
         if (initialBuy > 0n) {
           subBalance(next, tx.from, I0_TOKEN_ID, initialBuy);
-          const { protocolFee, creatorFee, minerFee, referrerFee, netI0: netB } = splitTradeFee(initialBuy, params, ref.refFeeBps);
-          if (protocolFee > 0n) addBalance(next, params.protocolTreasuryPubkey, I0_TOKEN_ID, protocolFee);
+          const { protocolFee, creatorFee, minerFee, referrerFee, netI0: netB, treasuryPubkey } = splitTradeFee(initialBuy, params, ref.refFeeBps);
+          if (protocolFee > 0n) addBalance(next, treasuryPubkey, I0_TOKEN_ID, protocolFee);
           addBalance(next, tx.from, I0_TOKEN_ID, creatorFee);
           addBalance(next, miner, I0_TOKEN_ID, minerFee);
           if (referrerFee > 0n) addBalance(next, ref.referrer, I0_TOKEN_ID, referrerFee);
@@ -754,8 +754,8 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         const ref = parseReferrerFields(tx, params);
         const tok = next.tokens.get(tx.tokenId);
         subBalance(next, tx.from, I0_TOKEN_ID, i0In);
-        const { protocolFee, creatorFee, minerFee, referrerFee, netI0: netB } = splitTradeFee(i0In, params, ref.refFeeBps);
-        if (protocolFee > 0n) addBalance(next, params.protocolTreasuryPubkey, I0_TOKEN_ID, protocolFee);
+        const { protocolFee, creatorFee, minerFee, referrerFee, netI0: netB, treasuryPubkey } = splitTradeFee(i0In, params, ref.refFeeBps);
+        if (protocolFee > 0n) addBalance(next, treasuryPubkey, I0_TOKEN_ID, protocolFee);
         addBalance(next, tok.creator, I0_TOKEN_ID, creatorFee);
         addBalance(next, miner, I0_TOKEN_ID, minerFee);
         if (referrerFee > 0n) addBalance(next, ref.referrer, I0_TOKEN_ID, referrerFee);
@@ -807,12 +807,12 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
     for (let i = 0; i < sells.length; i++) {
       const o = sells[i];
       const grossI0 = clear.sellGrossI0s[i];
-      const { protocolFee, creatorFee, minerFee, referrerFee, netI0 } = splitTradeFee(grossI0, params, o.refFeeBps ?? 0n);
+      const { protocolFee, creatorFee, minerFee, referrerFee, netI0, treasuryPubkey } = splitTradeFee(grossI0, params, o.refFeeBps ?? 0n);
       if (netI0 < o.minI0Out) {
         throw new Error(`SELL slippage exceeded on token ${tokenId}: got ${netI0} < min ${o.minI0Out}`);
       }
       addBalance(next, o.from, I0_TOKEN_ID, netI0);
-      if (protocolFee > 0n) addBalance(next, params.protocolTreasuryPubkey, I0_TOKEN_ID, protocolFee);
+      if (protocolFee > 0n) addBalance(next, treasuryPubkey, I0_TOKEN_ID, protocolFee);
       addBalance(next, tok.creator, I0_TOKEN_ID, creatorFee);
       addBalance(next, miner, I0_TOKEN_ID, minerFee);
       if (referrerFee > 0n) addBalance(next, o.referrer, I0_TOKEN_ID, referrerFee);
@@ -850,12 +850,13 @@ export function parseReferrerFields(tx, params = V1_MAINNET_PARAMS) {
 const baseFeeScheduleCache = new WeakMap();
 
 function getBaseFeeSchedule(params = V1_MAINNET_PARAMS) {
-  if (params && typeof params === 'object') {
+  const isImmutable = Boolean(params && typeof params === 'object' && Object.isFrozen(params));
+  if (isImmutable) {
     const cached = baseFeeScheduleCache.get(params);
     if (cached) return cached;
   }
   const rawTreasury = params.protocolTreasuryPubkey;
-  const hasTreasury = typeof rawTreasury === 'string' && isValidXOnlyPubkey(rawTreasury);
+  const hasTreasury = typeof rawTreasury === 'string' && HEX64_RE.test(rawTreasury) && isValidXOnlyPubkey(rawTreasury);
   const protocolBps = hasTreasury ? (params.protocolFeeBps ?? 0n) : 0n;
   const creatorBps = params.creatorFeeBps ?? 50n;
   const minerBps = params.tradeFeeBps - protocolBps - creatorBps;
@@ -880,7 +881,7 @@ function getBaseFeeSchedule(params = V1_MAINNET_PARAMS) {
     launchProtocolBps,
     launchMinerBps,
   });
-  if (params && typeof params === 'object') baseFeeScheduleCache.set(params, base);
+  if (isImmutable) baseFeeScheduleCache.set(params, base);
   return base;
 }
 
@@ -905,7 +906,7 @@ export function splitLaunchFee(params = V1_MAINNET_PARAMS) {
     ? (base.launchFee * base.launchProtocolBps) / base.bpsDenom
     : 0n;
   const minerFee = base.launchFee - protocolFee;
-  return { totalFee: base.launchFee, protocolFee, minerFee };
+  return { totalFee: base.launchFee, protocolFee, minerFee, treasuryPubkey: base.treasuryPubkey };
 }
 
 // Shared hybrid fee split & uniform batch clearing arithmetic (single source of truth for settlement, UI quotes, and OHLC stats).
@@ -921,7 +922,7 @@ export function splitTradeFee(grossI0, params = V1_MAINNET_PARAMS, refFeeBps = 0
   const minerFee = totalBaseFee - protocolFee - creatorFee;
   const referrerFee = refBps > 0n ? (grossI0 * refBps) / base.bpsDenom : 0n;
   const totalFee = totalBaseFee + referrerFee;
-  return { totalFee, totalBaseFee, protocolFee, creatorFee, minerFee, referrerFee, netI0: grossI0 - totalFee };
+  return { totalFee, totalBaseFee, protocolFee, creatorFee, minerFee, referrerFee, netI0: grossI0 - totalFee, treasuryPubkey: base.treasuryPubkey };
 }
 
 function computeUniformBatchClear(X, Y, B, sellTokAmounts) {

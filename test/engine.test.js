@@ -1373,16 +1373,17 @@ describe('Signet production parameters and inscription build CLI', () => {
       assert.equal(raced.accepted[0].sig, validPendingBuy.sig);
     }
 
-    // 4b. getFeeSchedule returns unified single-source bps and caches base validation per params object;
-    //     computeBlockTradeStats rejects malformed SELL referral fields consistently with settlement!
+    // 4b. getFeeSchedule returns unified single-source bps, caches frozen configs (single read),
+    //     never caches stale mutable configs, rejects non-canonical uppercase treasury,
+    //     and computeBlockTradeStats rejects malformed SELL referral fields consistently with settlement!
     let treasuryReads = 0;
-    const probeParams = {
+    const probeParams = Object.freeze({
       ...hybridParams,
       get protocolTreasuryPubkey() {
         treasuryReads += 1;
         return treasury.pk;
       },
-    };
+    });
     const sched = getFeeSchedule(probeParams, 25n);
     assert.equal(sched.protocolBps, 50n);
     assert.equal(sched.creatorBps, 50n);
@@ -1392,7 +1393,19 @@ describe('Signet production parameters and inscription build CLI', () => {
     splitLaunchFee(probeParams);
     splitTradeFee(100n * UNIT, probeParams, 25n);
     splitTradeFee(50n * UNIT, probeParams, 50n);
-    assert.equal(treasuryReads, 1, 'Base fee schedule & treasury curve check must run once per params object');
+    assert.equal(treasuryReads, 1, 'Base fee schedule & treasury curve check must run once per frozen params object');
+
+    // Mutable params object must NEVER return stale cached treasury after mutation!
+    const mutableParams = { ...hybridParams };
+    assert.equal(splitLaunchFee(mutableParams).protocolFee, 5n * UNIT);
+    mutableParams.protocolTreasuryPubkey = null;
+    assert.equal(splitLaunchFee(mutableParams).protocolFee, 0n);
+    assert.equal(splitLaunchFee(mutableParams).treasuryPubkey, null);
+
+    // Non-canonical uppercase treasury key is ignored (cannot create unspendable uppercase account alias)
+    const upperParams = Object.freeze({ ...hybridParams, protocolTreasuryPubkey: treasury.pk.toUpperCase() });
+    assert.equal(splitLaunchFee(upperParams).protocolFee, 0n);
+    assert.equal(splitLaunchFee(upperParams).treasuryPubkey, null);
 
     const badNullSell = signTx(afterSell.chainId, {
       type: 'SELL', from: trader.pk, tokenId: tokId, tokIn: (10n * UNIT).toString(), minI0Out: '0',
@@ -1475,7 +1488,9 @@ describe('Signet production parameters and inscription build CLI', () => {
         protocolTreasuryPubkey: treasury.pk,
       }),
     };
+    let reqCount = 0;
     const srv = createServer((req, res) => {
+      reqCount += 1;
       res.setHeader('content-type', 'application/json');
       if (req.url === '/r/blockheight') return res.end('260002');
       if (req.url === '/r/blockhash/260000') return res.end(JSON.stringify(fakeBlockHash(260_000)));
@@ -1506,8 +1521,16 @@ describe('Signet production parameters and inscription build CLI', () => {
         () => runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: b2.block.id, treasury: wrongTreasury.pk }),
         /conflicts with Genesis inscription protocolTreasuryPubkey/,
       );
-      // 4. Fail-closed on HTTP 503, malformed JSON, wrong op, wrong version, and wrong network (both with and without --treasury)!
+      // 4. Fail-closed on malformed --genesis (zero HTTP requests!), uppercase treasury, HTTP 503, malformed JSON, wrong op, wrong version, and wrong network!
+      const reqsBeforeBadGenesis = reqCount;
+      await assert.rejects(
+        () => runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: 'not-an-inscription', tip: 'not-an-inscription' }),
+        /Invalid --genesis inscription ID/,
+      );
+      assert.equal(reqCount, reqsBeforeBadGenesis, 'Malformed --genesis must fail BEFORE hitting ord HTTP');
+
       for (const bad of [
+        { status: 200, body: JSON.stringify({ p: 'eyezero', v: 1, op: 'genesis', network: 'signet', protocolTreasuryPubkey: treasury.pk.toUpperCase() }), pat: /Invalid canonical lowercase protocolTreasuryPubkey/ },
         { status: 503, body: 'unavailable', pat: /Cannot load pinned Genesis inscription/ },
         { status: 200, body: '{not json', pat: /Invalid JSON in pinned Genesis inscription/ },
         { status: 200, body: JSON.stringify({ p: 'eyezero', v: 1, op: 'not-genesis', network: 'signet' }), pat: /Invalid Genesis inscription/ },

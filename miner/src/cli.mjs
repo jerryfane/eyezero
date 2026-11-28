@@ -687,9 +687,12 @@ export async function runMinerOnce(opts) {
 
   const ordUrl = opts['ord-url'];
   const genesisId = opts.genesis;
+  if (!isValidInscriptionId(genesisId)) {
+    throw new Error(`Invalid --genesis inscription ID: ${genesisId}`);
+  }
 
   // Strictly load, parse, and validate the pinned Genesis inscription before sync or mining.
-  // Never fail open on HTTP errors, malformed JSON, wrong protocol/op/version/network, or bad treasury keys.
+  // Never fail open on HTTP errors, malformed JSON, wrong protocol/op/version/network, or non-canonical treasury keys.
   let rawGenesis;
   try {
     rawGenesis = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
@@ -720,8 +723,11 @@ export async function runMinerOnce(opts) {
     genesisDoc.protocolTreasuryPubkey !== null &&
     genesisDoc.protocolTreasuryPubkey !== undefined;
   const pinnedTreasury = hasGenesisTreasury ? genesisDoc.protocolTreasuryPubkey : null;
-  if (pinnedTreasury !== null && (typeof pinnedTreasury !== 'string' || !isValidXOnlyPubkey(pinnedTreasury))) {
-    throw new Error(`Invalid protocolTreasuryPubkey in Genesis inscription ${genesisId}: ${pinnedTreasury}`);
+  if (
+    pinnedTreasury !== null &&
+    (typeof pinnedTreasury !== 'string' || !/^[0-9a-f]{64}$/.test(pinnedTreasury) || !isValidXOnlyPubkey(pinnedTreasury))
+  ) {
+    throw new Error(`Invalid canonical lowercase protocolTreasuryPubkey in Genesis inscription ${genesisId}: ${pinnedTreasury}`);
   }
   if (treasuryPubkey !== undefined && treasuryPubkey !== pinnedTreasury) {
     throw new Error(

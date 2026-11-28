@@ -1093,13 +1093,15 @@
     }
 
     let localWallet = createSessionWallet();
+    const DEMO_TREASURY_SK = '000000000000000000000000000000000000000000000000000000000000000e';
+    const DEMO_TREASURY_PK = E.getPublicKeyHex(DEMO_TREASURY_SK);
     const PERSONAS = DEMO_MODE
       ? [
           { id: 'alice', name: 'Alice (Demo)', demo: true, sk: '000000000000000000000000000000000000000000000000000000000000000c' },
           { id: 'bob', name: 'Bob (Demo)', demo: true, sk: '000000000000000000000000000000000000000000000000000000000000000d' },
           { id: 'creator', name: 'Creator (Demo)', demo: true, sk: '000000000000000000000000000000000000000000000000000000000000000b' },
           { id: 'miner', name: 'Miner (Demo)', demo: true, sk: '000000000000000000000000000000000000000000000000000000000000000a' },
-          { id: 'treasury', name: 'Treasury (Demo)', demo: true, sk: '000000000000000000000000000000000000000000000000000000000000000e' },
+          ...(PARAMS.protocolTreasuryPubkey === DEMO_TREASURY_PK ? [{ id: 'treasury', name: 'Treasury (Demo)', demo: true, sk: DEMO_TREASURY_SK }] : []),
           localWallet,
         ]
       : [localWallet];
@@ -1840,28 +1842,30 @@
     }
 
     function feeSplitPct() {
+      const refBps = ACTIVE_REFERRER?.refFeeBps ?? 0;
+      if (typeof E.getFeeSchedule === 'function') {
+        const sc = E.getFeeSchedule(PARAMS, refBps);
+        const toPct = (b) => Number(((Number(b) / Number(sc.bpsDenom)) * 100).toFixed(4));
+        const protocolPct = toPct(sc.protocolBps);
+        const creatorPct = toPct(sc.creatorBps);
+        const minerPct = toPct(sc.minerBps);
+        const referrerPct = toPct(sc.referrerBps);
+        const basePct = toPct(sc.baseTradeBps);
+        const totalPct = toPct(sc.totalTradeBps);
+        const parts = [];
+        if (protocolPct > 0) parts.push(`${protocolPct}% TR`);
+        parts.push(`${creatorPct}% CR`);
+        parts.push(`${minerPct}% MN`);
+        if (referrerPct > 0) parts.push(`${referrerPct}% REF`);
+        return { totalPct, basePct, protocolPct, creatorPct, minerPct, referrerPct, label: parts.join(' / ') };
+      }
       const denom = Number(PARAMS.bpsDenom);
       const basePct = (Number(PARAMS.tradeFeeBps) / denom) * 100;
-      const hasTreasury = typeof PARAMS.protocolTreasuryPubkey === 'string' && E.isValidXOnlyPubkey?.(PARAMS.protocolTreasuryPubkey);
-      let protocolPct = 0;
-      let creatorPct;
-      if (PARAMS.creatorFeeBps !== undefined) {
-        protocolPct = hasTreasury ? (Number(PARAMS.protocolFeeBps ?? 0n) / denom) * 100 : 0;
-        creatorPct = (Number(PARAMS.creatorFeeBps) / denom) * 100;
-      } else {
-        const num = Number(PARAMS.creatorFeeNum ?? 1n);
-        const den = Number(PARAMS.creatorFeeDen ?? 2n);
-        creatorPct = basePct * (num / den);
-      }
-      const minerPct = Number((basePct - protocolPct - creatorPct).toFixed(4));
-      const referrerPct = ACTIVE_REFERRER ? (ACTIVE_REFERRER.refFeeBps / denom) * 100 : 0;
-      const totalPct = Number((basePct + referrerPct).toFixed(4));
-      const parts = [];
-      if (protocolPct > 0) parts.push(`${protocolPct}% TR`);
-      parts.push(`${creatorPct}% CR`);
-      parts.push(`${minerPct}% MN`);
-      if (referrerPct > 0) parts.push(`${referrerPct}% REF`);
-      return { totalPct, basePct, protocolPct, creatorPct, minerPct, referrerPct, label: parts.join(' / ') };
+      const num = Number(PARAMS.creatorFeeNum ?? 1n);
+      const den = Number(PARAMS.creatorFeeDen ?? 2n);
+      const creatorPct = basePct * (num / den);
+      const minerPct = Number((basePct - creatorPct).toFixed(4));
+      return { totalPct: basePct, basePct, protocolPct: 0, creatorPct, minerPct, referrerPct: 0, label: `${creatorPct}% CR / ${minerPct}% MN` };
     }
 
     function creatorRoyaltyPct() {
@@ -1956,6 +1960,13 @@
       const lfDetail = lf.protocolFee > 0n
         ? `${fmtI0(lf.protocolFee)} TR + ${fmtI0(lf.minerFee)} MN`
         : `${fmtI0(lf.minerFee)} MN`;
+      const fs = feeSplitPct();
+      const ibVal = draft.initRes.ok ? draft.initRes.value : 0n;
+      const ibSplit = ibVal > 0n
+        ? (typeof E.splitTradeFee === 'function'
+            ? E.splitTradeFee(ibVal, PARAMS, ACTIVE_REFERRER?.refFeeBps ?? 0)
+            : (() => { const f = (ibVal * PARAMS.tradeFeeBps) / PARAMS.bpsDenom; return { totalFee: f, netI0: ibVal - f }; })())
+        : null;
       const rows = [
         el('div', { class: 'kv' }, el('span', null, 'RESOLVED ART ID'), draft.artRes.ok
           ? el('strong', { class: 'cyan', id: 'launch-review-art' }, draft.artRes.artId)
@@ -1963,8 +1974,13 @@
         el('div', { class: 'kv' }, el('span', null, 'LAUNCH FEE + INITIAL BUY'), draft.initRes.ok
           ? el('strong', null, `${formatBaseUnitsExact(totalDebit)} I0 (${fmtI0(draft.launchFee)} [${lfDetail}] + ${formatBaseUnitsExact(draft.initRes.value)})`)
           : el('strong', { class: 'bad' }, draft.initRes.error)),
+        ibSplit
+          ? el('div', { class: 'kv' },
+              el('span', null, `INITIAL BUY FEE (${fs.totalPct}%: ${fs.label})`),
+              el('strong', null, `${fmtI0(ibSplit.totalFee)} I0 -> ${fmtI0(ibSplit.netI0)} I0 NET TO CURVE`))
+          : null,
         el('div', { class: 'kv' }, el('span', null, 'CREATOR ROYALTY'), el('strong', { class: 'ok' }, `${draft.creatorRoyaltyPct}% OF ALL TRADES FOREVER`)),
-      ];
+      ].filter(Boolean);
       for (const e of draft.errors) {
         if (e === draft.artRes.error || e === draft.initRes.error) continue;
         rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, e));

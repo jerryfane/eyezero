@@ -693,6 +693,33 @@ export async function runMinerOnce(opts) {
 
   const ordUrl = opts['ord-url'];
   const genesisId = opts.genesis;
+
+  // Verify & resolve protocolTreasuryPubkey from the pinned Genesis inscription before sync or mining!
+  let genesisDoc = null;
+  try {
+    const rawGenesis = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
+    const parsed = JSON.parse(rawGenesis.toString('utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.p === 'eyezero' && parsed.op === 'genesis') {
+      genesisDoc = parsed;
+    }
+  } catch (err) {
+    // Allow minimal unit-test fixtures that omit /content/<genesisId> ONLY when no --treasury override was requested.
+    if (treasuryPubkey !== undefined) {
+      throw new Error(`Cannot verify --treasury without pinned Genesis JSON at /content/${genesisId}: ${err.message}`);
+    }
+  }
+  if (genesisDoc) {
+    const pinnedTreasury = genesisDoc.protocolTreasuryPubkey ?? null;
+    if (pinnedTreasury !== null && (typeof pinnedTreasury !== 'string' || !isValidXOnlyPubkey(pinnedTreasury))) {
+      throw new Error(`Invalid protocolTreasuryPubkey in Genesis inscription ${genesisId}: ${pinnedTreasury}`);
+    }
+    if (treasuryPubkey !== undefined && treasuryPubkey !== pinnedTreasury) {
+      throw new Error(
+        `--treasury (${treasuryPubkey}) conflicts with Genesis inscription protocolTreasuryPubkey (${pinnedTreasury ?? 'none'})`,
+      );
+    }
+    params.protocolTreasuryPubkey = pinnedTreasury;
+  }
   const candidateTips = [opts.tip ?? genesisId];
   if (typeof opts['tip-hints'] === 'string') {
     for (const t of opts['tip-hints'].split(',')) {

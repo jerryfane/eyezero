@@ -25,12 +25,11 @@ export const V1_MAINNET_PARAMS = Object.freeze({
   // 1.5x block reward on mandatory checkpoint blocks to cover extra inscription bytes.
   checkpointRewardNum: 3n,
   checkpointRewardDen: 2n,
-  // Hybrid fee model: 1.25% base trade fee (125 bps) split 0.50% protocol treasury / 0.50% token creator / 0.25% miner,
+  // Hybrid fee model: 1.25% base trade fee (125 bps) split 0.50% protocol treasury / 0.50% token creator / 0.25% miner (remainder),
   // plus optional signed referrer/frontend fee up to 0.50% (50 bps).
   tradeFeeBps: 125n,
   protocolFeeBps: 50n,
   creatorFeeBps: 50n,
-  minerFeeBps: 25n,
   maxReferrerFeeBps: 50n,
   bpsDenom: 10_000n,
   // Flat launch fee paid in I0, split 50/50 between protocol treasury and block miner (100% miner if treasury is unset).

@@ -28,6 +28,7 @@ import {
   extractBitcoinBlockTxids,
   getBalance,
   getBip341NumsXOnly,
+  getFeeSchedule,
   getPublicKeyHex,
   grindBlockWorkNonce,
   importCheckpoint,
@@ -1346,22 +1347,39 @@ describe('Signet production parameters and inscription build CLI', () => {
     assert.equal(getBalance(afterSell, referrer.pk, I0_TOKEN_ID) - refBeforeSell, sellSplit.referrerFee);
     assertStateConservation(afterSell, hybridParams);
 
-    // 4. Rejects invalid refFeeBps (>50, 0, non-integer, or unpaired referrer)
+    // 4. Rejects invalid refFeeBps (>50, 0, explicit null, or unpaired referrer) AND prevents higher-fee malformed tx from displacing valid pending tx!
+    const validPendingBuy = signTx(afterSell.chainId, {
+      type: 'BUY', from: trader.pk, tokenId: tokId, i0In: (10n * UNIT).toString(), minTokOut: '0',
+      nonce: 3, fee: '0',
+    }, trader.sk);
     for (const bad of [
       { referrer: referrer.pk, refFeeBps: 51 },
       { referrer: referrer.pk, refFeeBps: 0 },
       { referrer: referrer.pk },
       { refFeeBps: 10 },
+      { referrer: null, refFeeBps: null },
     ]) {
       const badTx = signTx(afterSell.chainId, {
         type: 'BUY', from: trader.pk, tokenId: tokId, i0In: (10n * UNIT).toString(), minTokOut: '0',
-        ...bad, nonce: 3, fee: '0',
+        ...bad, nonce: 3, fee: '5000',
       }, trader.sk);
-      const res = previewPending(afterSell, [badTx], GENESIS_BTC_H + 6, hybridParams);
-      assert.equal(res.accepted.length, 0, `Invalid referrer fields ${JSON.stringify(bad)} must be rejected`);
+      const solo = previewPending(afterSell, [badTx], GENESIS_BTC_H + 6, hybridParams);
+      assert.equal(solo.accepted.length, 0, `Invalid referrer fields ${JSON.stringify(bad)} must be rejected`);
+      const raced = previewPending(afterSell, [validPendingBuy, badTx], GENESIS_BTC_H + 6, hybridParams);
+      assert.equal(raced.accepted.length, 1, `Higher-fee malformed referrer tx must NOT displace valid pending tx`);
+      assert.equal(raced.accepted[0].sig, validPendingBuy.sig);
     }
 
-    // 5. Build CLI pins --treasury into g-rules.js & genesis.json and --referrer/--ref-fee-bps into index.html
+    // 4b. getFeeSchedule returns unified single-source bps
+    const sched = getFeeSchedule(hybridParams, 25n);
+    assert.equal(sched.protocolBps, 50n);
+    assert.equal(sched.creatorBps, 50n);
+    assert.equal(sched.minerBps, 25n);
+    assert.equal(sched.referrerBps, 25n);
+    assert.equal(sched.totalTradeBps, 150n);
+
+    // 5. Build CLI pins --treasury into g-rules.js & genesis.json and --referrer/--ref-fee-bps into index.html,
+    //    and rejects incompatible --rules-id combinations!
     const tmpOut = mkdtempSync(join(tmpdir(), 'eyezero-hybrid-build-'));
     try {
       execFileSync(
@@ -1382,8 +1400,70 @@ describe('Signet production parameters and inscription build CLI', () => {
       assert.ok(rulesSrc.includes(`protocolTreasuryPubkey: '${treasury.pk}'`));
       assert.equal(genesisJson.protocolTreasuryPubkey, treasury.pk);
       assert.ok(indexHtml.includes(`"referrer":"${referrer.pk}"`) && indexHtml.includes('"refFeeBps":25'));
+
+      const fakeRulesId = 'aa'.repeat(32) + 'i0';
+      assert.throws(
+        () => execFileSync(process.execPath, ['scripts/build-inscriptions.mjs', '--rules-id', fakeRulesId, '--out', tmpOut], { stdio: 'pipe' }),
+        /Cannot combine --rules-id with demo mode/,
+      );
+      assert.throws(
+        () => execFileSync(process.execPath, ['scripts/build-inscriptions.mjs', '--network', 'signet', '--offline', '--treasury', treasury.pk, '--rules-id', fakeRulesId, '--out', tmpOut], { stdio: 'pipe' }),
+        /Cannot combine --treasury with --rules-id/,
+      );
     } finally {
       rmSync(tmpOut, { recursive: true, force: true });
+    }
+  });
+
+  it('Miner CLI resolves protocolTreasuryPubkey from pinned Genesis inscription and rejects conflicting --treasury', async () => {
+    const miner = keyFor(101);
+    const treasury = keyFor(102);
+    const wrongTreasury = keyFor(103);
+    const signetGenesis = '0000000000000000000000000000000000000000000000000000000000000099i0';
+    const sigParams = Object.freeze({ ...V1_SIGNET_PARAMS, protocolTreasuryPubkey: treasury.pk });
+    let s = createGenesisState(signetGenesis, sigParams, 260_000);
+    const b1 = mineBlock(s, { miner: miner.pk, btcHeight: 260_001, inscriptionNumber: 600, params: sigParams });
+    s = b1.next;
+    const launchTx = signTx(s.chainId, {
+      type: 'LAUNCH', from: miner.pk, ticker: 'MTR', name: 'Miner Treasury', artId: '', initialBuy: '0', nonce: 1, fee: '0',
+    }, miner.sk);
+    const b2 = mineBlock(s, { miner: miner.pk, txs: [launchTx], btcHeight: 260_002, inscriptionNumber: 601, params: sigParams });
+
+    const genesisDoc = {
+      p: 'eyezero', v: 1, op: 'genesis', network: 'signet',
+      powMinBits: sigParams.powMinBits, retargetInterval: sigParams.retargetInterval, checkpointInterval: sigParams.checkpointInterval,
+      protocolTreasuryPubkey: treasury.pk,
+    };
+    const srv = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/r/blockheight') return res.end('260002');
+      if (req.url === '/r/blockhash/260000') return res.end(JSON.stringify(fakeBlockHash(260_000)));
+      if (req.url === '/r/blockhash/260001') return res.end(JSON.stringify(fakeBlockHash(260_001)));
+      if (req.url === '/r/blockhash/260002') return res.end(JSON.stringify(fakeBlockHash(260_002)));
+      if (req.url === `/r/inscription/${signetGenesis}`) return res.end(JSON.stringify({ height: 260_000, number: 599 }));
+      if (req.url === `/content/${signetGenesis}`) return res.end(JSON.stringify(genesisDoc));
+      if (req.url === `/r/inscription/${b1.block.id}`) return res.end(JSON.stringify({ height: 260_001, number: 600 }));
+      if (req.url === `/content/${b1.block.id}`) return res.end(JSON.stringify(b1.block));
+      if (req.url === `/r/inscription/${b2.block.id}`) return res.end(JSON.stringify({ height: 260_002, number: 601 }));
+      if (req.url === `/content/${b2.block.id}`) return res.end(JSON.stringify(b2.block));
+      res.statusCode = 404; res.end('not found');
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const ordUrl = `http://127.0.0.1:${srv.address().port}`;
+      // 1. Omitting --treasury auto-adopts pinned Genesis treasury and syncs fee-bearing block #2 cleanly!
+      const auto = await runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: b2.block.id });
+      assert.equal(auto.height, 2);
+      // 2. Matching --treasury succeeds!
+      const exact = await runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: b2.block.id, treasury: treasury.pk });
+      assert.equal(exact.height, 2);
+      // 3. Conflicting --treasury is rejected BEFORE sync!
+      await assert.rejects(
+        () => runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: b2.block.id, treasury: wrongTreasury.pk }),
+        /conflicts with Genesis inscription protocolTreasuryPubkey/,
+      );
+    } finally {
+      srv.close();
     }
   });
 });

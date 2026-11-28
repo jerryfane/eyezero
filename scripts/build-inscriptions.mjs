@@ -103,6 +103,14 @@ function parseBuildArgs(argv) {
     opts.referrer = r;
     opts.refFeeBps = bps;
   }
+  if (opts.network === 'demo' && 'rules-id' in opts) {
+    throw new Error('Cannot combine --rules-id with demo mode: demo blocks are generated from the local engine bundle');
+  }
+  if ('treasury' in opts && 'rules-id' in opts) {
+    throw new Error(
+      'Cannot combine --treasury with --rules-id: --rules-id imports an already-inscribed g-rules.js whose treasury cannot be modified locally',
+    );
+  }
   if (opts.network !== 'demo') {
     const entmootChoices = Number(opts.offline) + Number('entmoot-config' in opts) + Number('entmoot-cfg-id' in opts);
     if (entmootChoices === 0) {

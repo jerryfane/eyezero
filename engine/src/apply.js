@@ -410,7 +410,7 @@ export function verifySwapFill(chainId, f) {
 // Cancel / replace-by-nonce selection for pending Entmoot orders.
 // Verifies each signature at most once (optionally caching verified sigs in `verifiedSigs`),
 // strips unsigned extra fields, and filters syntactically invalid tokenIds.
-export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null } = {}) {
+export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null, params = V1_MAINNET_PARAMS } = {}) {
   const bestBySenderNonce = new Map();
   for (const rawTx of pendingTxs) {
     let tx;
@@ -429,6 +429,13 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
     if (tx.type === 'LAUNCH') {
       try {
         parseAmount(tx.initialBuy ?? '0', 'initialBuy', true);
+      } catch {
+        continue;
+      }
+    }
+    if (tx.type === 'LAUNCH' || tx.type === 'BUY' || tx.type === 'SELL') {
+      try {
+        parseReferrerFields(tx, params);
       } catch {
         continue;
       }
@@ -826,11 +833,11 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
 }
 
 function parseReferrerFields(tx, params = V1_MAINNET_PARAMS) {
-  const hasRef = tx.referrer !== undefined && tx.referrer !== null;
-  const hasBps = tx.refFeeBps !== undefined && tx.refFeeBps !== null;
+  const hasRef = Object.prototype.hasOwnProperty.call(tx, 'referrer') && tx.referrer !== undefined;
+  const hasBps = Object.prototype.hasOwnProperty.call(tx, 'refFeeBps') && tx.refFeeBps !== undefined;
   if (!hasRef && !hasBps) return { referrer: null, refFeeBps: 0n };
-  if (!hasRef || !hasBps) {
-    throw new Error('tx.referrer and tx.refFeeBps must be provided together');
+  if (!hasRef || !hasBps || tx.referrer === null || tx.refFeeBps === null) {
+    throw new Error('tx.referrer and tx.refFeeBps must both be non-null valid values when present');
   }
   assertPubkey(tx.referrer, 'tx.referrer');
   const maxRef = Number(params.maxReferrerFeeBps ?? 50n);
@@ -840,32 +847,59 @@ function parseReferrerFields(tx, params = V1_MAINNET_PARAMS) {
   return { referrer: tx.referrer, refFeeBps: BigInt(tx.refFeeBps) };
 }
 
-// Hybrid launch fee split: 50% protocol treasury / 50% block miner (100% miner if protocolTreasuryPubkey is unset).
-export function splitLaunchFee(params = V1_MAINNET_PARAMS) {
-  const hasTreasury = typeof params.protocolTreasuryPubkey === 'string' && isValidXOnlyPubkey(params.protocolTreasuryPubkey);
-  const protocolFee = hasTreasury
-    ? (params.launchFee * (params.launchProtocolFeeBps ?? 5_000n)) / params.bpsDenom
-    : 0n;
-  const minerFee = params.launchFee - protocolFee;
-  return { totalFee: params.launchFee, protocolFee, minerFee };
-}
-
-// Shared hybrid fee split & uniform batch clearing arithmetic (single source of truth for settlement, UI quotes, and OHLC stats).
-export function splitTradeFee(grossI0, params = V1_MAINNET_PARAMS, refFeeBps = 0n) {
+// Single validated source of truth for the Hybrid fee schedule (shared by settlement, quotes, and UI display).
+export function getFeeSchedule(params = V1_MAINNET_PARAMS, refFeeBps = 0n) {
   const refBps = BigInt(refFeeBps ?? 0n);
   const maxRef = params.maxReferrerFeeBps ?? 50n;
   if (refBps < 0n || refBps > maxRef) {
     throw new Error(`Invalid refFeeBps ${refBps} (must be 0..${maxRef})`);
   }
   const hasTreasury = typeof params.protocolTreasuryPubkey === 'string' && isValidXOnlyPubkey(params.protocolTreasuryPubkey);
-  const totalBaseFee = (grossI0 * params.tradeFeeBps) / params.bpsDenom;
-  const protocolFee = hasTreasury ? (grossI0 * (params.protocolFeeBps ?? 0n)) / params.bpsDenom : 0n;
-  const creatorFee = (grossI0 * (params.creatorFeeBps ?? 50n)) / params.bpsDenom;
-  const minerFee = totalBaseFee - protocolFee - creatorFee;
-  if (minerFee < 0n) {
+  const protocolBps = hasTreasury ? (params.protocolFeeBps ?? 0n) : 0n;
+  const creatorBps = params.creatorFeeBps ?? 50n;
+  const minerBps = params.tradeFeeBps - protocolBps - creatorBps;
+  if (minerBps < 0n) {
     throw new Error('Fee split exceeds tradeFeeBps');
   }
-  const referrerFee = refBps > 0n ? (grossI0 * refBps) / params.bpsDenom : 0n;
+  const launchProtocolBps = hasTreasury ? (params.launchProtocolFeeBps ?? 5_000n) : 0n;
+  const launchMinerBps = params.bpsDenom - launchProtocolBps;
+  if (launchMinerBps < 0n) {
+    throw new Error('Launch fee split exceeds bpsDenom');
+  }
+  return {
+    hasTreasury,
+    treasuryPubkey: hasTreasury ? params.protocolTreasuryPubkey : null,
+    bpsDenom: params.bpsDenom,
+    baseTradeBps: params.tradeFeeBps,
+    protocolBps,
+    creatorBps,
+    minerBps,
+    referrerBps: refBps,
+    totalTradeBps: params.tradeFeeBps + refBps,
+    launchFee: params.launchFee,
+    launchProtocolBps,
+    launchMinerBps,
+  };
+}
+
+// Hybrid launch fee split: 50% protocol treasury / 50% block miner (100% miner if protocolTreasuryPubkey is unset).
+export function splitLaunchFee(params = V1_MAINNET_PARAMS) {
+  const sched = getFeeSchedule(params, 0n);
+  const protocolFee = sched.launchProtocolBps > 0n
+    ? (sched.launchFee * sched.launchProtocolBps) / sched.bpsDenom
+    : 0n;
+  const minerFee = sched.launchFee - protocolFee;
+  return { totalFee: sched.launchFee, protocolFee, minerFee };
+}
+
+// Shared hybrid fee split & uniform batch clearing arithmetic (single source of truth for settlement, UI quotes, and OHLC stats).
+export function splitTradeFee(grossI0, params = V1_MAINNET_PARAMS, refFeeBps = 0n) {
+  const sched = getFeeSchedule(params, refFeeBps);
+  const totalBaseFee = (grossI0 * sched.baseTradeBps) / sched.bpsDenom;
+  const protocolFee = sched.protocolBps > 0n ? (grossI0 * sched.protocolBps) / sched.bpsDenom : 0n;
+  const creatorFee = (grossI0 * sched.creatorBps) / sched.bpsDenom;
+  const minerFee = totalBaseFee - protocolFee - creatorFee;
+  const referrerFee = sched.referrerBps > 0n ? (grossI0 * sched.referrerBps) / sched.bpsDenom : 0n;
   const totalFee = totalBaseFee + referrerFee;
   return { totalFee, totalBaseFee, protocolFee, creatorFee, minerFee, referrerFee, netI0: grossI0 - totalFee };
 }
@@ -909,8 +943,8 @@ export function computeBlockTradeStats(prevState, txs, params = V1_MAINNET_PARAM
       }
       const initialBuy = BigInt(tx.initialBuy || '0');
       if (initialBuy > 0n) {
-        const refBps = tx.refFeeBps ? BigInt(tx.refFeeBps) : 0n;
-        const { netI0: netB } = splitTradeFee(initialBuy, params, refBps);
+        const ref = parseReferrerFields(tx, params);
+        const { netI0: netB } = splitTradeFee(initialBuy, params, ref.refFeeBps);
         const b = getBatch(tid);
         b.grossBuyI0 += initialBuy;
         b.netBuyI0 += netB;
@@ -918,8 +952,8 @@ export function computeBlockTradeStats(prevState, txs, params = V1_MAINNET_PARAM
     } else if (tx.type === 'BUY' && preTokens.has(tx.tokenId)) {
       const i0In = BigInt(tx.i0In || '0');
       if (i0In > 0n) {
-        const refBps = tx.refFeeBps ? BigInt(tx.refFeeBps) : 0n;
-        const { netI0: netB } = splitTradeFee(i0In, params, refBps);
+        const ref = parseReferrerFields(tx, params);
+        const { netI0: netB } = splitTradeFee(i0In, params, ref.refFeeBps);
         const b = getBatch(tx.tokenId);
         b.grossBuyI0 += i0In;
         b.netBuyI0 += netB;
@@ -1110,7 +1144,7 @@ export function previewPending(
   { minerPubkey = null, btcRef = null, verifiedSigs = null } = {},
 ) {
   const sigCache = verifiedSigs ?? new Set();
-  const selected = resolvePendingMempool(state, pendingTxs, { verifiedSigs: sigCache });
+  const selected = resolvePendingMempool(state, pendingTxs, { verifiedSigs: sigCache, params });
   const miner = minerPubkey ?? '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
   const nextHeight = state.height + 1;
   const includeBlockReward = Boolean(minerPubkey);

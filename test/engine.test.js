@@ -41,12 +41,14 @@ import {
   signSwapFill,
   signSwapQuote,
   signTx,
+  splitLaunchFee,
+  splitTradeFee,
   validateLaunchMetadata,
   verifySwapFill,
   verifySwapQuote,
 } from '../engine/src/index.js';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runMinerOnce, syncChainFromOrd } from '../miner/src/cli.mjs';
@@ -1274,5 +1276,114 @@ describe('Signet production parameters and inscription build CLI', () => {
     assert.deepEqual(res.accepted.map((t) => t.type), ['BUY', 'HTLC_LOCK']);
     const { next: confirmed } = mineBlock(state, { miner: miner.pk, txs: res.accepted, btcHeight: GENESIS_BTC_H + 4 });
     assert.equal(confirmed.htlcs.size, 1);
+  });
+
+  it('Hybrid fee model splits launch fees (50/50) and trade fees (0.5% treasury / 0.5% creator / 0.25% miner + optional referrer) with exact conservation', () => {
+    const miner = keyFor(96);
+    const treasury = keyFor(97);
+    const creator = keyFor(98);
+    const trader = keyFor(99);
+    const referrer = keyFor(100);
+    const hybridParams = Object.freeze({
+      ...V1_TEST_PARAMS,
+      protocolTreasuryPubkey: treasury.pk,
+    });
+
+    let state = createGenesisState(GENESIS_ID, hybridParams, GENESIS_BTC_H);
+    state = mineBlock(state, { miner: miner.pk, btcHeight: GENESIS_BTC_H + 1, params: hybridParams }).next;
+    const fundTxs = [
+      signTx(state.chainId, { type: 'TRANSFER', from: miner.pk, to: creator.pk, tokenId: I0_TOKEN_ID, amount: (200n * UNIT).toString(), nonce: 1, fee: '0' }, miner.sk),
+      signTx(state.chainId, { type: 'TRANSFER', from: miner.pk, to: trader.pk, tokenId: I0_TOKEN_ID, amount: (200n * UNIT).toString(), nonce: 2, fee: '0' }, miner.sk),
+    ];
+    state = mineBlock(state, { miner: miner.pk, txs: fundTxs, btcHeight: GENESIS_BTC_H + 2, params: hybridParams }).next;
+
+    // 1. LAUNCH with initialBuy=0 splits 10 I0 launch fee 50/50 (5 I0 treasury, 5 I0 miner)
+    const lf = splitLaunchFee(hybridParams);
+    assert.equal(lf.protocolFee, 5n * UNIT);
+    assert.equal(lf.minerFee, 5n * UNIT);
+    const launchTx = signTx(state.chainId, {
+      type: 'LAUNCH', from: creator.pk, ticker: 'HYBR', name: 'Hybrid Coin', artId: '', initialBuy: '0', nonce: 1, fee: '0',
+    }, creator.sk);
+    const tokId = computeTokenId(state.chainId, launchTx);
+    state = mineBlock(state, { miner: miner.pk, txs: [launchTx], btcHeight: GENESIS_BTC_H + 3, params: hybridParams }).next;
+    assert.equal(getBalance(state, treasury.pk, I0_TOKEN_ID), 5n * UNIT);
+
+    // 2. BUY 100 I0 with 25 bps (0.25%) referrer fee:
+    //    0.50 I0 treasury + 0.50 I0 creator + 0.25 I0 miner + 0.25 I0 referrer = 1.50 I0 total fee
+    const buyAmt = 100n * UNIT;
+    const buySplit = splitTradeFee(buyAmt, hybridParams, 25n);
+    assert.equal(buySplit.protocolFee, (buyAmt * 50n) / 10_000n);
+    assert.equal(buySplit.creatorFee, (buyAmt * 50n) / 10_000n);
+    assert.equal(buySplit.minerFee, (buyAmt * 25n) / 10_000n);
+    assert.equal(buySplit.referrerFee, (buyAmt * 25n) / 10_000n);
+    assert.equal(buySplit.totalFee, (buyAmt * 150n) / 10_000n);
+
+    const creatorBefore = getBalance(state, creator.pk, I0_TOKEN_ID);
+    const treasuryBefore = getBalance(state, treasury.pk, I0_TOKEN_ID);
+    const buyTx = signTx(state.chainId, {
+      type: 'BUY', from: trader.pk, tokenId: tokId, i0In: buyAmt.toString(), minTokOut: '1',
+      referrer: referrer.pk, refFeeBps: 25, nonce: 1, fee: '0',
+    }, trader.sk);
+    state = mineBlock(state, { miner: miner.pk, txs: [buyTx], btcHeight: GENESIS_BTC_H + 4, params: hybridParams }).next;
+    assert.equal(getBalance(state, treasury.pk, I0_TOKEN_ID) - treasuryBefore, buySplit.protocolFee);
+    assert.equal(getBalance(state, creator.pk, I0_TOKEN_ID) - creatorBefore, buySplit.creatorFee);
+    assert.equal(getBalance(state, referrer.pk, I0_TOKEN_ID), buySplit.referrerFee);
+
+    // 3. SELL half of trader's tokens with 50 bps (0.50% max) referrer fee
+    const traderTok = getBalance(state, trader.pk, tokId);
+    const sellTok = traderTok / 2n;
+    const refBeforeSell = getBalance(state, referrer.pk, I0_TOKEN_ID);
+    const tresBeforeSell = getBalance(state, treasury.pk, I0_TOKEN_ID);
+    const sellTx = signTx(state.chainId, {
+      type: 'SELL', from: trader.pk, tokenId: tokId, tokIn: sellTok.toString(), minI0Out: '1',
+      referrer: referrer.pk, refFeeBps: 50, nonce: 2, fee: '0',
+    }, trader.sk);
+    const prevSell = state;
+    const { block: bSell, next: afterSell } = mineBlock(state, { miner: miner.pk, txs: [sellTx], btcHeight: GENESIS_BTC_H + 5, params: hybridParams });
+    const sellStats = computeBlockTradeStats(prevSell, bSell.txs, hybridParams).get(tokId);
+    const sellSplit = splitTradeFee(sellStats.settledSellGrossI0, hybridParams, 50n);
+    assert.equal(getBalance(afterSell, treasury.pk, I0_TOKEN_ID) - tresBeforeSell, sellSplit.protocolFee);
+    assert.equal(getBalance(afterSell, referrer.pk, I0_TOKEN_ID) - refBeforeSell, sellSplit.referrerFee);
+    assertStateConservation(afterSell, hybridParams);
+
+    // 4. Rejects invalid refFeeBps (>50, 0, non-integer, or unpaired referrer)
+    for (const bad of [
+      { referrer: referrer.pk, refFeeBps: 51 },
+      { referrer: referrer.pk, refFeeBps: 0 },
+      { referrer: referrer.pk },
+      { refFeeBps: 10 },
+    ]) {
+      const badTx = signTx(afterSell.chainId, {
+        type: 'BUY', from: trader.pk, tokenId: tokId, i0In: (10n * UNIT).toString(), minTokOut: '0',
+        ...bad, nonce: 3, fee: '0',
+      }, trader.sk);
+      const res = previewPending(afterSell, [badTx], GENESIS_BTC_H + 6, hybridParams);
+      assert.equal(res.accepted.length, 0, `Invalid referrer fields ${JSON.stringify(bad)} must be rejected`);
+    }
+
+    // 5. Build CLI pins --treasury into g-rules.js & genesis.json and --referrer/--ref-fee-bps into index.html
+    const tmpOut = mkdtempSync(join(tmpdir(), 'eyezero-hybrid-build-'));
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          'scripts/build-inscriptions.mjs',
+          '--network', 'signet', '--offline',
+          '--treasury', treasury.pk,
+          '--referrer', referrer.pk,
+          '--ref-fee-bps', '25',
+          '--out', tmpOut,
+        ],
+        { stdio: 'pipe' },
+      );
+      const rulesSrc = readFileSync(join(tmpOut, 'g-rules.js'), 'utf8');
+      const genesisJson = JSON.parse(readFileSync(join(tmpOut, 'genesis.json'), 'utf8'));
+      const indexHtml = readFileSync(join(tmpOut, 'index.html'), 'utf8');
+      assert.ok(rulesSrc.includes(`protocolTreasuryPubkey: '${treasury.pk}'`));
+      assert.equal(genesisJson.protocolTreasuryPubkey, treasury.pk);
+      assert.ok(indexHtml.includes(`"referrer":"${referrer.pk}"`) && indexHtml.includes('"refFeeBps":25'));
+    } finally {
+      rmSync(tmpOut, { recursive: true, force: true });
+    }
   });
 });

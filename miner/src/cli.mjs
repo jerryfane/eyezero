@@ -39,6 +39,7 @@ import {
   importCheckpointPages,
   isValidBlockInscriptionId,
   isValidInscriptionId,
+  isValidXOnlyPubkey,
   nextTarget,
   previewPending,
   taggedHash,
@@ -58,7 +59,7 @@ const VALUE_OPTS = new Set([
   'network', 'genesis', 'tip', 'tip-hints', 'ord-url', 'rpc-url', 'rpc-auth',
   'esplora-url', 'key', 'key-file', 'miner-pubkey', 'entmoot-group', 'entmoot-bin',
   'entmoot-data', 'txs-file', 'recovery-dir', 'pow-bits', 'checkpoint-interval', 'fee-rate',
-  'announce', 'trusted-checkpoint-id', 'trusted-checkpoint-root', 'trusted-checkpoint-pages',
+  'announce', 'treasury', 'trusted-checkpoint-id', 'trusted-checkpoint-root', 'trusted-checkpoint-pages',
 ]);
 const BOOL_OPTS = new Set(['help', 'h', 'sync-only', 'dry-run', 'wait-confirm']);
 
@@ -116,6 +117,7 @@ Options:
   --recovery-dir <path>                Private directory for exclusive fsynced recovery JSON (default: ~/.eyezero-miner/recovery)
   --pow-bits <n>                       Override PoW minimum bits (1..255)
   --checkpoint-interval <n>            Override checkpoint interval (>= 1)
+  --treasury <64-hex>                  Protocol treasury BIP-340 x-only pubkey (must match pinned G_rules)
   --fee-rate <sat/vB>                  Bitcoin fee rate (default: 3)
   --wait-confirm                       Wait for ord confirmation before publishing #i0-blk hint to Entmoot
   --announce <block_id>                Verify an existing block is confirmed on ord and publish #i0-blk to Entmoot
@@ -649,11 +651,18 @@ export async function runMinerOnce(opts) {
   }
   const powBits = parsePositiveIntOption(opts['pow-bits'], 'pow-bits', { min: 1, max: 255 });
   const cpInterval = parsePositiveIntOption(opts['checkpoint-interval'], 'checkpoint-interval', { min: 1 });
+  let treasuryPubkey;
+  if (opts.treasury !== undefined) {
+    const t = String(opts.treasury).trim().toLowerCase();
+    if (!isValidXOnlyPubkey(t)) throw new Error(`Invalid --treasury x-only pubkey: ${opts.treasury}`);
+    treasuryPubkey = t;
+  }
   const baseParams = network === 'signet' ? V1_SIGNET_PARAMS : V1_TEST_PARAMS;
   const params = {
     ...baseParams,
     ...(powBits !== undefined ? { powMinBits: powBits } : {}),
     ...(cpInterval !== undefined ? { checkpointInterval: cpInterval } : {}),
+    ...(treasuryPubkey !== undefined ? { protocolTreasuryPubkey: treasuryPubkey } : {}),
   };
 
   const hasCpFlag =

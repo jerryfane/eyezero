@@ -1093,12 +1093,15 @@
     }
 
     let localWallet = createSessionWallet();
+    const DEMO_TREASURY_SK = '000000000000000000000000000000000000000000000000000000000000000e';
+    const DEMO_TREASURY_PK = E.getPublicKeyHex(DEMO_TREASURY_SK);
     const PERSONAS = DEMO_MODE
       ? [
           { id: 'alice', name: 'Alice (Demo)', demo: true, sk: '000000000000000000000000000000000000000000000000000000000000000c' },
           { id: 'bob', name: 'Bob (Demo)', demo: true, sk: '000000000000000000000000000000000000000000000000000000000000000d' },
           { id: 'creator', name: 'Creator (Demo)', demo: true, sk: '000000000000000000000000000000000000000000000000000000000000000b' },
           { id: 'miner', name: 'Miner (Demo)', demo: true, sk: '000000000000000000000000000000000000000000000000000000000000000a' },
+          ...(PARAMS.protocolTreasuryPubkey === DEMO_TREASURY_PK ? [{ id: 'treasury', name: 'Treasury (Demo)', demo: true, sk: DEMO_TREASURY_SK }] : []),
           localWallet,
         ]
       : [localWallet];
@@ -1290,6 +1293,9 @@
         return { ok: false, reason: 'Invalid tokenId' };
       }
       if (tx.type === 'TRANSFER' && !E.isValidTokenId(tx.tokenId)) return { ok: false, reason: 'Invalid tokenId' };
+      if ((tx.type === 'LAUNCH' || tx.type === 'BUY' || tx.type === 'SELL') && typeof E.parseReferrerFields === 'function') {
+        try { E.parseReferrerFields(tx, PARAMS); } catch { return { ok: false, reason: 'Invalid referral fee fields' }; }
+      }
       const curNonce = s.accounts.get(tx.from)?.nonce ?? 0;
       if (tx.nonce <= curNonce) return { ok: false, reason: 'Nonce already confirmed on chain' };
       if (tx.nonce > curNonce + 8) {
@@ -1824,17 +1830,60 @@
       }
     }
 
+    const RULES_SUPPORT_REFERRER = typeof PARAMS.maxReferrerFeeBps === 'bigint' && typeof E.splitLaunchFee === 'function';
+    const ACTIVE_REFERRER = (() => {
+      if (!RULES_SUPPORT_REFERRER) return null;
+      const r = typeof BOOT.referrer === 'string' ? BOOT.referrer.trim().toLowerCase() : '';
+      const bps = BOOT.refFeeBps;
+      const maxBps = Number(PARAMS.maxReferrerFeeBps ?? 50n);
+      if (!r || !E.isValidXOnlyPubkey?.(r) || !Number.isInteger(bps) || bps < 1 || bps > maxBps) return null;
+      return { referrer: r, refFeeBps: bps };
+    })();
+
+    function referrerTxFields() {
+      return ACTIVE_REFERRER ? { referrer: ACTIVE_REFERRER.referrer, refFeeBps: ACTIVE_REFERRER.refFeeBps } : {};
+    }
+
     function feeSplitPct() {
-      const totalPct = (Number(PARAMS.tradeFeeBps) / Number(PARAMS.bpsDenom)) * 100;
+      const refBps = ACTIVE_REFERRER?.refFeeBps ?? 0;
+      if (typeof E.getFeeSchedule === 'function') {
+        const sc = E.getFeeSchedule(PARAMS, refBps);
+        const toPct = (b) => Number(((Number(b) / Number(sc.bpsDenom)) * 100).toFixed(4));
+        const protocolPct = toPct(sc.protocolBps);
+        const creatorPct = toPct(sc.creatorBps);
+        const minerPct = toPct(sc.minerBps);
+        const referrerPct = toPct(sc.referrerBps);
+        const basePct = toPct(sc.baseTradeBps);
+        const totalPct = toPct(sc.totalTradeBps);
+        const parts = [];
+        if (protocolPct > 0) parts.push(`${protocolPct}% TR`);
+        parts.push(`${creatorPct}% CR`);
+        parts.push(`${minerPct}% MN`);
+        if (referrerPct > 0) parts.push(`${referrerPct}% REF`);
+        return { totalPct, basePct, protocolPct, creatorPct, minerPct, referrerPct, label: parts.join(' / ') };
+      }
+      const denom = Number(PARAMS.bpsDenom);
+      const basePct = (Number(PARAMS.tradeFeeBps) / denom) * 100;
       const num = Number(PARAMS.creatorFeeNum ?? 1n);
       const den = Number(PARAMS.creatorFeeDen ?? 2n);
-      const creatorPct = totalPct * (num / den);
-      const minerPct = totalPct - creatorPct;
-      return { totalPct, creatorPct, minerPct };
+      const creatorPct = basePct * (num / den);
+      const minerPct = Number((basePct - creatorPct).toFixed(4));
+      return { totalPct: basePct, basePct, protocolPct: 0, creatorPct, minerPct, referrerPct: 0, label: `${creatorPct}% CR / ${minerPct}% MN` };
     }
 
     function creatorRoyaltyPct() {
       return feeSplitPct().creatorPct;
+    }
+
+    function launchFeeSplitCompat() {
+      if (typeof E.splitLaunchFee === 'function') return E.splitLaunchFee(PARAMS);
+      return { totalFee: PARAMS.launchFee, protocolFee: 0n, minerFee: PARAMS.launchFee };
+    }
+
+    function tradeFeeSplitCompat(grossI0, refBps = ACTIVE_REFERRER?.refFeeBps ?? 0) {
+      if (typeof E.splitTradeFee === 'function') return E.splitTradeFee(grossI0, PARAMS, refBps);
+      const totalFee = (grossI0 * PARAMS.tradeFeeBps) / PARAMS.bpsDenom;
+      return { totalFee, totalBaseFee: totalFee, protocolFee: 0n, creatorFee: 0n, minerFee: totalFee, referrerFee: 0n, netI0: grossI0 - totalFee };
     }
 
     // Backwards-compatible Launch metadata validation (rejects extended fields if pinned to legacy v1 G_rules!)
@@ -1916,15 +1965,27 @@
       $('launch-fee-lbl').textContent = `FEE ${fmtI0(draft.launchFee)} I0 · ${draft.creatorRoyaltyPct}% CR FOREVER`;
       $('launch-art-preview').replaceChildren(makeTokenArtNode({ id: draft.meta.ticker || 'SAT0', ticker: draft.meta.ticker || 'SAT0', artId: draft.artRes.ok ? draft.artRes.artId : '' }, 26));
       const totalDebit = draft.initRes.ok ? draft.launchFee + draft.initRes.value : draft.launchFee;
+      const lf = launchFeeSplitCompat();
+      const lfDetail = lf.protocolFee > 0n
+        ? `${fmtI0(lf.protocolFee)} TR + ${fmtI0(lf.minerFee)} MN`
+        : `${fmtI0(lf.minerFee)} MN`;
+      const fs = feeSplitPct();
+      const ibVal = draft.initRes.ok ? draft.initRes.value : 0n;
+      const ibSplit = ibVal > 0n ? tradeFeeSplitCompat(ibVal) : null;
       const rows = [
         el('div', { class: 'kv' }, el('span', null, 'RESOLVED ART ID'), draft.artRes.ok
           ? el('strong', { class: 'cyan', id: 'launch-review-art' }, draft.artRes.artId)
           : el('strong', { class: 'bad', id: 'launch-review-art-err' }, draft.artRes.error)),
         el('div', { class: 'kv' }, el('span', null, 'LAUNCH FEE + INITIAL BUY'), draft.initRes.ok
-          ? el('strong', null, `${formatBaseUnitsExact(totalDebit)} I0 (${fmtI0(draft.launchFee)} + ${formatBaseUnitsExact(draft.initRes.value)})`)
+          ? el('strong', null, `${formatBaseUnitsExact(totalDebit)} I0 (${fmtI0(draft.launchFee)} [${lfDetail}] + ${formatBaseUnitsExact(draft.initRes.value)})`)
           : el('strong', { class: 'bad' }, draft.initRes.error)),
+        ibSplit
+          ? el('div', { class: 'kv' },
+              el('span', null, `INITIAL BUY FEE (${fs.totalPct}%: ${fs.label})`),
+              el('strong', null, `${formatBaseUnitsExact(ibSplit.totalFee)} I0 -> ${formatBaseUnitsExact(ibSplit.netI0)} I0 NET TO CURVE`))
+          : null,
         el('div', { class: 'kv' }, el('span', null, 'CREATOR ROYALTY'), el('strong', { class: 'ok' }, `${draft.creatorRoyaltyPct}% OF ALL TRADES FOREVER`)),
-      ];
+      ].filter(Boolean);
       for (const e of draft.errors) {
         if (e === draft.artRes.error || e === draft.initRes.error) continue;
         rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, e));
@@ -1940,8 +2001,9 @@
     }
 
     function computeBuyQuote(tok, i0In, slipRaw) {
-      const fee = (i0In * PARAMS.tradeFeeBps) / PARAMS.bpsDenom;
-      const netB = i0In - fee;
+      const split = tradeFeeSplitCompat(i0In);
+      const fee = split.totalFee;
+      const netB = split.netI0;
       const estOut = (netB * tok.realTok) / (tok.virtualI0 + tok.realI0 + netB);
       const slip = parseSlippagePct(slipRaw);
       return { fee, netB, estOut, minTokOut: (estOut * (100n - slip)) / 100n };
@@ -1951,8 +2013,9 @@
       const X = tok.virtualI0 + tok.realI0;
       const Y = tok.realTok;
       const grossI0 = (tokIn * X) / (Y + tokIn);
-      const fee = (grossI0 * PARAMS.tradeFeeBps) / PARAMS.bpsDenom;
-      const netI0 = grossI0 - fee;
+      const split = tradeFeeSplitCompat(grossI0);
+      const fee = split.totalFee;
+      const netI0 = split.netI0;
       const slip = parseSlippagePct(slipRaw);
       return { grossI0, fee, netI0, minI0Out: (netI0 * (100n - slip)) / 100n };
     }
@@ -2181,7 +2244,7 @@
         const rows = [
           el('div', { class: 'kv' }, el('span', null, 'EST. FILL (NEXT BATCH)'), el('strong', null, `${fmtTok(q.estOut)} ${tok.ticker}`)),
           el('div', { class: 'kv' }, el('span', null, 'SIGNED MIN OUT'), el('span', null, `${fmtTok(q.minTokOut)} ${tok.ticker}`)),
-          el('div', { class: 'kv' }, el('span', null, `${fs.totalPct}% FEE (${fs.creatorPct}% CR / ${fs.minerPct}% MN)`), el('span', null, `${fmtI0(q.fee)} I0`)),
+          el('div', { class: 'kv' }, el('span', null, `${fs.totalPct}% FEE (${fs.label})`), el('span', null, `${fmtI0(q.fee)} I0`)),
         ];
         if (isPendingLaunch) rows.push(el('div', { class: 'mag', style: 'font-size:10.5px;margin-top:2px' }, `Same-block launch buy: clears at uniform Block #${(s?.height ?? 0) + 1} price (0% MEV).`));
         if (i0In > availI0) rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, `Exceeds available (${formatBaseUnitsExact(availI0)} I0)`));
@@ -2203,7 +2266,7 @@
         const rows = [
           el('div', { class: 'kv' }, el('span', null, 'EST. NET PAYOUT'), el('strong', null, `${fmtI0(q.netI0)} I0`)),
           el('div', { class: 'kv' }, el('span', null, 'SIGNED MIN OUT'), el('span', null, `${fmtI0(q.minI0Out)} I0`)),
-          el('div', { class: 'kv' }, el('span', null, `${fs.totalPct}% I0 FEE`), el('span', null, `${fmtI0(q.fee)} I0`)),
+          el('div', { class: 'kv' }, el('span', null, `${fs.totalPct}% FEE (${fs.label})`), el('span', null, `${fmtI0(q.fee)} I0`)),
         ];
         if (tokIn > availTok) rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, `Exceeds available (${fmtTok(availTok)} ${tok.ticker})`));
         $('sell-quote').replaceChildren(el('div', { class: 'kv-list' }, ...rows));
@@ -2274,6 +2337,7 @@
         const tx = E.signTx(s.chainId, {
           type: 'BUY', from: activePersona.pk, tokenId: tokId,
           i0In: i0In.toString(), minTokOut: q.minTokOut.toString(),
+          ...referrerTxFields(),
           nonce, fee: feeForNonce(activePersona.pk, nonce),
         }, activePersona.sk);
         const live = await broadcastTx(tx);
@@ -3050,7 +3114,7 @@
         );
 
         const fs = feeSplitPct();
-        $('trade-fee-lbl').textContent = `${fs.creatorPct}% CR / ${fs.minerPct}% MN`;
+        $('trade-fee-lbl').textContent = fs.label;
         renderInteractiveChart(selTok, pTok, accepted, candles);
         const revCandles = [...candles].reverse();
         const totalPages = Math.max(1, Math.ceil(revCandles.length / OHLC_PAGE_SIZE));
@@ -3364,6 +3428,7 @@
         const tx = E.signTx(s.chainId, {
           type: 'BUY', from: activePersona.pk, tokenId: selectedTokenId,
           i0In: i0In.toString(), minTokOut: q.minTokOut.toString(),
+          ...referrerTxFields(),
           nonce, fee: feeForNonce(activePersona.pk, nonce),
         }, activePersona.sk);
         const live = await broadcastTx(tx);
@@ -3386,6 +3451,7 @@
         const tx = E.signTx(s.chainId, {
           type: 'SELL', from: activePersona.pk, tokenId: selectedTokenId,
           tokIn: tokIn.toString(), minI0Out: q.minI0Out.toString(),
+          ...referrerTxFields(),
           nonce, fee: feeForNonce(activePersona.pk, nonce),
         }, activePersona.sk);
         const live = await broadcastTx(tx);
@@ -3402,7 +3468,9 @@
         const payload = {
           type: 'LAUNCH', from: activePersona.pk,
           ticker: draft.meta.ticker, name: draft.meta.name, artId: draft.artRes.artId,
-          initialBuy: draft.initRes.value.toString(), nonce, fee: feeForNonce(activePersona.pk, nonce),
+          initialBuy: draft.initRes.value.toString(),
+          ...(draft.initRes.value > 0n ? referrerTxFields() : {}),
+          nonce, fee: feeForNonce(activePersona.pk, nonce),
         };
         if (draft.meta.desc) payload.desc = draft.meta.desc;
         if (draft.meta.web) payload.web = draft.meta.web;

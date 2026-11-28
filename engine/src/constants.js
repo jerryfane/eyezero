@@ -25,13 +25,18 @@ export const V1_MAINNET_PARAMS = Object.freeze({
   // 1.5x block reward on mandatory checkpoint blocks to cover extra inscription bytes.
   checkpointRewardNum: 3n,
   checkpointRewardDen: 2n,
-  // 1.0% trading fee (100 bps) on the I0 side, split 50/50 between miner and token creator.
-  tradeFeeBps: 100n,
+  // Hybrid fee model: 1.25% base trade fee (125 bps) split 0.50% protocol treasury / 0.50% token creator / 0.25% miner (remainder),
+  // plus optional signed referrer/frontend fee up to 0.50% (50 bps).
+  tradeFeeBps: 125n,
+  protocolFeeBps: 50n,
+  creatorFeeBps: 50n,
+  maxReferrerFeeBps: 50n,
   bpsDenom: 10_000n,
-  creatorFeeNum: 1n,
-  creatorFeeDen: 2n,
-  // Flat launch fee paid in I0 (100% to block miner).
+  // Flat launch fee paid in I0, split 50/50 between protocol treasury and block miner (100% miner if treasury is unset).
   launchFee: 10n * UNIT,
+  launchProtocolFeeBps: 5_000n,
+  // Protocol treasury x-only BIP-340 pubkey (64 lowercase hex). Set via build/miner --treasury before launch; null routes share to miner.
+  protocolTreasuryPubkey: null,
   // Permanent bonding-curve virtual I0 cushion and total token supply per launched token.
   virtualI0: 30_000n * UNIT,
   initialTokSupply: 1_000_000_000n * UNIT,

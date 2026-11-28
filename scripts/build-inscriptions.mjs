@@ -29,6 +29,7 @@ import {
   getPublicKeyHex,
   isValidBlockInscriptionId,
   isValidInscriptionId,
+  isValidXOnlyPubkey,
   meetsTarget,
   nextTarget,
   sha256Hex,
@@ -45,6 +46,9 @@ const ALLOWED_VALUE_FLAGS = new Set([
   'entmoot-js-id',
   'entmoot-cfg-id',
   'entmoot-config',
+  'treasury',
+  'referrer',
+  'ref-fee-bps',
 ]);
 
 function parseBuildArgs(argv) {
@@ -79,6 +83,38 @@ function parseBuildArgs(argv) {
   }
   if ('initial-tip' in opts && opts['initial-tip'] !== opts.genesis && !isValidBlockInscriptionId(opts['initial-tip'])) {
     throw new Error(`Invalid non-genesis --initial-tip (must end in i0): ${opts['initial-tip']}`);
+  }
+  if ('treasury' in opts) {
+    const t = opts.treasury.trim().toLowerCase();
+    if (!isValidXOnlyPubkey(t)) throw new Error(`Invalid x-only pubkey for --treasury: ${opts.treasury}`);
+    opts.treasury = t;
+  }
+  if ('referrer' in opts || 'ref-fee-bps' in opts) {
+    if (!('referrer' in opts) || !('ref-fee-bps' in opts)) {
+      throw new Error('--referrer and --ref-fee-bps must be provided together');
+    }
+    const r = opts.referrer.trim().toLowerCase();
+    if (!isValidXOnlyPubkey(r)) throw new Error(`Invalid x-only pubkey for --referrer: ${opts.referrer}`);
+    if (!/^\d+$/.test(opts['ref-fee-bps'])) throw new Error(`Invalid --ref-fee-bps: ${opts['ref-fee-bps']}`);
+    const bps = Number(opts['ref-fee-bps']);
+    if (bps < 1 || bps > Number(V1_SIGNET_PARAMS.maxReferrerFeeBps)) {
+      throw new Error(`--ref-fee-bps must be 1..${V1_SIGNET_PARAMS.maxReferrerFeeBps}`);
+    }
+    opts.referrer = r;
+    opts.refFeeBps = bps;
+  }
+  if (opts.network === 'demo' && 'rules-id' in opts) {
+    throw new Error('Cannot combine --rules-id with demo mode: demo blocks are generated from the local engine bundle');
+  }
+  if ('rules-id' in opts && !('genesis' in opts)) {
+    throw new Error(
+      'Cannot use --rules-id without --genesis: refusing to emit a new genesis.json that cannot be verified against an external rules inscription',
+    );
+  }
+  if ('treasury' in opts && 'rules-id' in opts) {
+    throw new Error(
+      'Cannot combine --treasury with --rules-id: --rules-id imports an already-inscribed g-rules.js whose treasury cannot be modified locally',
+    );
   }
   if (opts.network !== 'demo') {
     const entmootChoices = Number(opts.offline) + Number('entmoot-config' in opts) + Number('entmoot-cfg-id' in opts);
@@ -121,6 +157,9 @@ const OUT = opts.out
 mkdirSync(OUT, { recursive: true });
 if (isDemo) mkdirSync(join(OUT, 'blocks'), { recursive: true });
 
+const DEMO_TREASURY_SK = '000000000000000000000000000000000000000000000000000000000000000e';
+const treasuryPubkey = opts.treasury ?? (isDemo ? getPublicKeyHex(DEMO_TREASURY_SK) : null);
+
 // 1. Bundle engine/src/*.js into one clean zero-dependency ES module (g-rules.js).
 const ORDER = ['constants.js', 'crypto.js', 'pow.js', 'state.js', 'apply.js', 'btc-htlc.js'];
 const parts = [
@@ -130,6 +169,9 @@ const parts = [
 for (const file of ORDER) {
   let src = readFileSync(join(ROOT, 'engine', 'src', file), 'utf8');
   src = src.replace(/^import\s+[\s\S]*?from\s+['"]\.\/[^'"]+['"];\s*$/gm, '');
+  if (file === 'constants.js' && treasuryPubkey) {
+    src = src.replace('protocolTreasuryPubkey: null,', `protocolTreasuryPubkey: '${treasuryPubkey}',`);
+  }
   parts.push(src.trim());
   parts.push('');
 }
@@ -181,6 +223,7 @@ const bootConfig = isDemo
       trustedCheckpoint: null,
       tipConfigPath: '/content/local:blocks/tip.json',
       entmootConfigPath,
+      ...(opts.referrer ? { referrer: opts.referrer, refFeeBps: opts.refFeeBps } : {}),
     }
   : {
       network: opts.network,
@@ -190,6 +233,7 @@ const bootConfig = isDemo
       trustedCheckpoint: null,
       tipConfigPath: null,
       entmootConfigPath,
+      ...(opts.referrer ? { referrer: opts.referrer, refFeeBps: opts.refFeeBps } : {}),
     };
 
 htmlSrc = htmlSrc.replace(
@@ -216,23 +260,31 @@ const filesManifest = {
 };
 
 if (!isDemo) {
-  // Emit canonical Genesis JSON for Signet inscription!
-  const genesisObj = {
-    p: 'eyezero',
-    v: 1,
-    op: 'genesis',
-    network: opts.network,
-    powMinBits: V1_SIGNET_PARAMS.powMinBits,
-    retargetInterval: V1_SIGNET_PARAMS.retargetInterval,
-    checkpointInterval: V1_SIGNET_PARAMS.checkpointInterval,
-  };
-  const genesisOut = JSON.stringify(genesisObj);
-  writeFileSync(join(OUT, 'genesis.json'), genesisOut, 'utf8');
-  filesManifest['genesis.json'] = { id: opts.genesis ?? null, role: 'asset', compress: null };
+  const emitLocalGenesis = !opts['rules-id'];
+  let genesisOut = null;
+  if (emitLocalGenesis) {
+    // Emit canonical Genesis JSON for Signet inscription when generating fresh consensus rules.
+    const genesisObj = {
+      p: 'eyezero',
+      v: 1,
+      op: 'genesis',
+      network: opts.network,
+      powMinBits: V1_SIGNET_PARAMS.powMinBits,
+      retargetInterval: V1_SIGNET_PARAMS.retargetInterval,
+      checkpointInterval: V1_SIGNET_PARAMS.checkpointInterval,
+      ...(treasuryPubkey ? { protocolTreasuryPubkey: treasuryPubkey } : {}),
+    };
+    genesisOut = JSON.stringify(genesisObj);
+    writeFileSync(join(OUT, 'genesis.json'), genesisOut, 'utf8');
+    filesManifest['genesis.json'] = { id: opts.genesis ?? null, role: 'asset', compress: null };
+  } else {
+    // Remove any stale genesis.json when targeting an already-inscribed external rules + genesis pair.
+    rmSync(join(OUT, 'genesis.json'), { force: true });
+  }
   writeFileSync(join(OUT, 'ordstudio.json'), JSON.stringify({ ordstudio: 1, files: filesManifest }, null, 2), 'utf8');
 
   const report = [
-    ['genesis.json', genesisOut],
+    ...(emitLocalGenesis ? [['genesis.json', genesisOut]] : []),
     ...(emitLocalEntmootCfg ? [['entmoot-config.json', entmootCfgOut]] : []),
     ['entmoot-lite.js', entmootOut],
     ['g-rules.js', rulesOut],
@@ -274,7 +326,12 @@ const grindId = (label, target) => {
   throw new Error(`Could not grind ${label}`);
 };
 
-let state = createGenesisState(DEMO_GENESIS_ID, V1_DEMO_PARAMS, DEMO_GENESIS_BTC_HEIGHT);
+const DEMO_PARAMS = Object.freeze({
+  ...V1_DEMO_PARAMS,
+  protocolTreasuryPubkey: treasuryPubkey,
+});
+
+let state = createGenesisState(DEMO_GENESIS_ID, DEMO_PARAMS, DEMO_GENESIS_BTC_HEIGHT);
 const blocks = [];
 const overrides = [
   {
@@ -294,16 +351,16 @@ const overrides = [
 
 function pushBlock(label, btcHeight, inscNum, minerPk, txs) {
   const refH = btcHeight - 1;
-  const target = nextTarget(state, V1_DEMO_PARAMS);
+  const target = nextTarget(state, DEMO_PARAMS);
   const id = grindId(label, target);
   const ctx = { btcHeight, inscriptionNumber: inscNum, getBlockHash: btcHash };
   const { block: bodyBlock } = buildCandidateBlock(
     state,
     { miner: minerPk, btcRef: { h: refH, hash: btcHash(refH) }, txs, grindWork: true },
     ctx,
-    V1_DEMO_PARAMS,
+    DEMO_PARAMS,
   );
-  state = applyBlock(state, { ...bodyBlock, id }, ctx, V1_DEMO_PARAMS);
+  state = applyBlock(state, { ...bodyBlock, id }, ctx, DEMO_PARAMS);
   blocks.push({ label, id, btcHeight, inscNum, block: bodyBlock });
   overrides.push({
     route: `/r/blockhash/${refH}`,
@@ -450,6 +507,7 @@ writeFileSync(
   'utf8',
 );
 writeFileSync(join(OUT, 'ordstudio.json'), JSON.stringify({ ordstudio: 1, files: filesManifest }, null, 2), 'utf8');
+mkdirSync(join(ROOT, 'dist'), { recursive: true });
 writeFileSync(join(ROOT, 'dist', 'chain-overrides.json'), JSON.stringify(overrides, null, 2), 'utf8');
 
 console.log(

@@ -39,6 +39,7 @@ import {
   importCheckpointPages,
   isValidBlockInscriptionId,
   isValidInscriptionId,
+  isValidXOnlyPubkey,
   nextTarget,
   previewPending,
   taggedHash,
@@ -58,7 +59,7 @@ const VALUE_OPTS = new Set([
   'network', 'genesis', 'tip', 'tip-hints', 'ord-url', 'rpc-url', 'rpc-auth',
   'esplora-url', 'key', 'key-file', 'miner-pubkey', 'entmoot-group', 'entmoot-bin',
   'entmoot-data', 'txs-file', 'recovery-dir', 'pow-bits', 'checkpoint-interval', 'fee-rate',
-  'announce', 'trusted-checkpoint-id', 'trusted-checkpoint-root', 'trusted-checkpoint-pages',
+  'announce', 'treasury', 'trusted-checkpoint-id', 'trusted-checkpoint-root', 'trusted-checkpoint-pages',
 ]);
 const BOOL_OPTS = new Set(['help', 'h', 'sync-only', 'dry-run', 'wait-confirm']);
 
@@ -116,6 +117,7 @@ Options:
   --recovery-dir <path>                Private directory for exclusive fsynced recovery JSON (default: ~/.eyezero-miner/recovery)
   --pow-bits <n>                       Override PoW minimum bits (1..255)
   --checkpoint-interval <n>            Override checkpoint interval (>= 1)
+  --treasury <64-hex>                  Protocol treasury BIP-340 x-only pubkey (must match pinned G_rules)
   --fee-rate <sat/vB>                  Bitcoin fee rate (default: 3)
   --wait-confirm                       Wait for ord confirmation before publishing #i0-blk hint to Entmoot
   --announce <block_id>                Verify an existing block is confirmed on ord and publish #i0-blk to Entmoot
@@ -649,12 +651,13 @@ export async function runMinerOnce(opts) {
   }
   const powBits = parsePositiveIntOption(opts['pow-bits'], 'pow-bits', { min: 1, max: 255 });
   const cpInterval = parsePositiveIntOption(opts['checkpoint-interval'], 'checkpoint-interval', { min: 1 });
+  let treasuryPubkey;
+  if (opts.treasury !== undefined) {
+    const t = String(opts.treasury).trim().toLowerCase();
+    if (!isValidXOnlyPubkey(t)) throw new Error(`Invalid --treasury x-only pubkey: ${opts.treasury}`);
+    treasuryPubkey = t;
+  }
   const baseParams = network === 'signet' ? V1_SIGNET_PARAMS : V1_TEST_PARAMS;
-  const params = {
-    ...baseParams,
-    ...(powBits !== undefined ? { powMinBits: powBits } : {}),
-    ...(cpInterval !== undefined ? { checkpointInterval: cpInterval } : {}),
-  };
 
   const hasCpFlag =
     'trusted-checkpoint-id' in opts ||
@@ -684,6 +687,59 @@ export async function runMinerOnce(opts) {
 
   const ordUrl = opts['ord-url'];
   const genesisId = opts.genesis;
+  if (!isValidInscriptionId(genesisId)) {
+    throw new Error(`Invalid --genesis inscription ID: ${genesisId}`);
+  }
+
+  // Strictly load, parse, and validate the pinned Genesis inscription before sync or mining.
+  // Never fail open on HTTP errors, malformed JSON, wrong protocol/op/version/network, or non-canonical treasury keys.
+  let rawGenesis;
+  try {
+    rawGenesis = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
+  } catch (err) {
+    throw new Error(`Cannot load pinned Genesis inscription /content/${genesisId}: ${err.message}`);
+  }
+  let genesisDoc;
+  try {
+    genesisDoc = JSON.parse(rawGenesis.toString('utf8'));
+  } catch (err) {
+    throw new Error(`Invalid JSON in pinned Genesis inscription ${genesisId}: ${err.message}`);
+  }
+  if (
+    !genesisDoc ||
+    typeof genesisDoc !== 'object' ||
+    Array.isArray(genesisDoc) ||
+    genesisDoc.p !== 'eyezero' ||
+    genesisDoc.op !== 'genesis' ||
+    genesisDoc.v !== 1 ||
+    genesisDoc.network !== network
+  ) {
+    throw new Error(
+      `Invalid Genesis inscription ${genesisId}: expected {p:"eyezero", v:1, op:"genesis", network:"${network}"}`,
+    );
+  }
+  const hasGenesisTreasury =
+    Object.prototype.hasOwnProperty.call(genesisDoc, 'protocolTreasuryPubkey') &&
+    genesisDoc.protocolTreasuryPubkey !== null &&
+    genesisDoc.protocolTreasuryPubkey !== undefined;
+  const pinnedTreasury = hasGenesisTreasury ? genesisDoc.protocolTreasuryPubkey : null;
+  if (
+    pinnedTreasury !== null &&
+    (typeof pinnedTreasury !== 'string' || !/^[0-9a-f]{64}$/.test(pinnedTreasury) || !isValidXOnlyPubkey(pinnedTreasury))
+  ) {
+    throw new Error(`Invalid canonical lowercase protocolTreasuryPubkey in Genesis inscription ${genesisId}: ${pinnedTreasury}`);
+  }
+  if (treasuryPubkey !== undefined && treasuryPubkey !== pinnedTreasury) {
+    throw new Error(
+      `--treasury (${treasuryPubkey}) conflicts with Genesis inscription protocolTreasuryPubkey (${pinnedTreasury ?? 'none'})`,
+    );
+  }
+  const params = Object.freeze({
+    ...baseParams,
+    ...(powBits !== undefined ? { powMinBits: powBits } : {}),
+    ...(cpInterval !== undefined ? { checkpointInterval: cpInterval } : {}),
+    protocolTreasuryPubkey: pinnedTreasury,
+  });
   const candidateTips = [opts.tip ?? genesisId];
   if (typeof opts['tip-hints'] === 'string') {
     for (const t of opts['tip-hints'].split(',')) {

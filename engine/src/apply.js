@@ -451,15 +451,43 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
     if (!bySender.has(tx.from)) bySender.set(tx.from, []);
     bySender.get(tx.from).push(tx);
   }
-  const selected = [];
+  // Build each sender's contiguous nonce queue (preserving strict per-sender nonce order).
+  const queues = [];
   for (const [sender, list] of [...bySender.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
     list.sort((a, b) => a.nonce - b.nonce);
     let expected = (state.accounts.get(sender)?.nonce ?? 0) + 1;
+    const contig = [];
     for (const tx of list) {
       if (tx.nonce !== expected) break;
-      selected.push(tx);
+      contig.push(tx);
       expected++;
     }
+    if (contig.length > 0) queues.push({ sender, list: contig, idx: 0 });
+  }
+  // Deterministic dependency-aware drain (ties broken by sender pubkey, never violating per-sender nonce order):
+  //   phase 0: funding / state setup & cancels (TRANSFER, CANCEL, HTLC_CLAIM, HTLC_REFUND)
+  //   phase 1: LAUNCH (so newly created tokenIds exist before any same-block BUY regardless of pubkey order)
+  //   phase 2: trades & locks (BUY, SELL, HTLC_LOCK)
+  const txPhase = (type) => {
+    if (type === 'LAUNCH') return 1;
+    if (type === 'BUY' || type === 'SELL' || type === 'HTLC_LOCK') return 2;
+    return 0;
+  };
+  const selected = [];
+  while (true) {
+    let bestQ = null;
+    let bestPhase = 3;
+    for (const q of queues) {
+      if (q.idx >= q.list.length) continue;
+      const p = txPhase(q.list[q.idx].type);
+      if (p < bestPhase) {
+        bestPhase = p;
+        bestQ = q;
+        if (bestPhase === 0) break;
+      }
+    }
+    if (!bestQ) break;
+    selected.push(bestQ.list[bestQ.idx++]);
   }
   return selected;
 }
@@ -467,7 +495,7 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
 // Execute deterministic state transition for a list of transactions inside a block.
 // `skipSigVerify` is strictly internal for pre-verified batches inside previewPending/selectCandidateTxs;
 // consensus applyBlock() ALWAYS passes skipSigVerify=false.
-function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = false, tradeStats = null } = {}) {
+function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = false } = {}) {
   if (txs.length > params.maxTxsPerBlock) {
     throw new Error(`Block exceeds maxTxsPerBlock (${txs.length} > ${params.maxTxsPerBlock})`);
   }
@@ -680,11 +708,7 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
     const { buys, sells } = batches.get(tokenId);
 
     let B = 0n;
-    let grossBuyI0 = 0n;
-    for (const o of buys) {
-      B += o.netB;
-      grossBuyI0 += o.grossI0 ?? 0n;
-    }
+    for (const o of buys) B += o.netB;
     const X = tok.virtualI0 + tok.realI0;
     const Y = tok.realTok;
     const kBefore = X * Y;
@@ -724,17 +748,6 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
     }
     tok.realI0 = newRealI0;
     tok.realTok = newRealTok;
-    if (tradeStats) {
-      tradeStats.set(tokenId, {
-        grossBuyI0,
-        netBuyI0: B,
-        sellTok: clear.S,
-        settledSellGrossI0: clear.actualPaidI0,
-        grossVolI0: grossBuyI0 + clear.actualPaidI0,
-        openPrice: Number(X) / Number(Y),
-        clearPrice: clear.clearPrice,
-      });
-    }
   }
 }
 

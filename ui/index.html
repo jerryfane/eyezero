@@ -1270,6 +1270,15 @@
       return max + 1;
     }
 
+    // Automatically bump fee by 1 base unit if reusing/replacing an occupied nonce slot
+    // (including dropped same-block BUYs or explicit RBF CANCELs), so every peer & miner replaces it cleanly.
+    function feeForNonce(pk, nonce, minExistingFee = null) {
+      const existing = pendingBySlot.get(`${pk}:${nonce}`);
+      let base = existing ? existing.fee : null;
+      if (minExistingFee !== null && (base === null || minExistingFee > base)) base = minExistingFee;
+      return base !== null ? (base + 1n).toString() : '0';
+    }
+
     function validatePendingTxAdmission(rawTx) {
       const s = activeState();
       if (!s || !rawTx || typeof rawTx.sig !== 'string') return { ok: false, reason: 'Invalid transaction payload' };
@@ -1949,11 +1958,11 @@
     }
 
     // Aggregate verified OHLC series + append live pending Entmoot batch candle (exact batch clearing math)
-    function getTokenCandles(tok, projTok, accepted) {
+    function getTokenCandles(tok, projTok, accepted, { isPendingLaunch = false } = {}) {
       const s = activeState();
-      const base = (activeOhlcMap().get(tok.id) ?? []).slice();
+      const base = isPendingLaunch ? [] : (activeOhlcMap().get(tok.id) ?? []).slice();
       const curSpot = spotPriceOf(tok);
-      if (base.length === 0) {
+      if (!isPendingLaunch && base.length === 0) {
         base.push({ blk: `#${s?.height ?? 0}`, hNum: s?.height ?? 0, btc: activeBtcHeight(), o: curSpot, h: curSpot, l: curSpot, c: curSpot, vol: 0 });
       }
       const pendStats = s ? computeBlockTradeStatsCompat(s, accepted, PARAMS).get(tok.id) : null;
@@ -1973,7 +1982,7 @@
         });
       }
       const pSpot = projTok ? spotPriceOf(projTok) : curSpot;
-      if (pendStats || pSpot !== curSpot) {
+      if (isPendingLaunch || pendStats || pSpot !== curSpot) {
         out.push({
           blk: `PEND #${(s?.height ?? 0) + 1}`,
           btc: activeBtcHeight() + 1,
@@ -2147,14 +2156,21 @@
     }
 
     function renderQuotes(projectedState) {
+      const s = activeState();
       const tok = projectedState.tokens.get(selectedTokenId);
+      const isPendingLaunch = Boolean(tok && s && !s.tokens.has(tok.id));
       const availI0 = E.getBalance(projectedState, activePersona.pk, 0);
-      const availTok = tok ? E.getBalance(projectedState, activePersona.pk, tok.id) : 0n;
+      const availTok = tok && !isPendingLaunch ? E.getBalance(projectedState, activePersona.pk, tok.id) : 0n;
       $('buy-avail').textContent = `AVAIL: ${formatBaseUnitsExact(availI0)} I0`;
-      $('sell-avail').textContent = `AVAIL: ${fmtTok(availTok)} ${tok ? tok.ticker : ''}`;
+      $('sell-avail').textContent = isPendingLaunch
+        ? `LOCKED UNTIL BLK #${(s?.height ?? 0) + 1}`
+        : `AVAIL: ${fmtTok(availTok)} ${tok ? tok.ticker : ''}`;
       $('trade-avail-lbl').textContent = activeTradeSide === 'buy'
         ? `AVAIL ${formatBaseUnitsExact(availI0)} I0`
-        : `AVAIL ${fmtTok(availTok)} ${tok ? tok.ticker : ''}`;
+        : isPendingLaunch
+          ? `SELL AT BLK #${(s?.height ?? 0) + 1}`
+          : `AVAIL ${fmtTok(availTok)} ${tok ? tok.ticker : ''}`;
+      $('submit-sell').disabled = isPendingLaunch;
       if (!tok) return;
 
       const buyParsed = tryParseDecimalToBaseUnits($('buy-amount').value);
@@ -2167,10 +2183,16 @@
           el('div', { class: 'kv' }, el('span', null, 'SIGNED MIN OUT'), el('span', null, `${fmtTok(q.minTokOut)} ${tok.ticker}`)),
           el('div', { class: 'kv' }, el('span', null, `${fs.totalPct}% FEE (${fs.creatorPct}% CR / ${fs.minerPct}% MN)`), el('span', null, `${fmtI0(q.fee)} I0`)),
         ];
+        if (isPendingLaunch) rows.push(el('div', { class: 'mag', style: 'font-size:10.5px;margin-top:2px' }, `Same-block launch buy: clears at uniform Block #${(s?.height ?? 0) + 1} price (0% MEV).`));
         if (i0In > availI0) rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, `Exceeds available (${formatBaseUnitsExact(availI0)} I0)`));
         $('buy-quote').replaceChildren(el('div', { class: 'kv-list' }, ...rows));
       } else {
         $('buy-quote').replaceChildren(el('div', { class: buyParsed.empty ? 'dim' : 'bad' }, buyParsed.empty ? 'Enter an I0 amount to preview uniform batch fill.' : buyParsed.error));
+      }
+
+      if (isPendingLaunch) {
+        $('sell-quote').replaceChildren(el('div', { class: 'warn', style: 'font-size:11px' }, `Pending launch — BUY works immediately in Block #${(s?.height ?? 0) + 1}; SELL unlocks once that block confirms and credits balances.`));
+        return;
       }
 
       const sellParsed = tryParseDecimalToBaseUnits($('sell-amount').value);
@@ -2190,13 +2212,13 @@
       }
     }
 
-    function buildMempoolNodes(s, accepted) {
+    function buildMempoolNodes(s, accepted, projectedState = null) {
       if (!accepted.length) {
         return [el('div', { class: 'dim', style: 'font-size:11.5px;padding:10px 11px' }, 'No pending orders in Entmoot mempool.')];
       }
       return accepted.map((tx) => {
         const who = PERSONAS.find((p) => p.pk === tx.from)?.name.split(' ')[0] ?? tx.from.slice(0, 8);
-        const tokRef = tx.tokenId && s.tokens.get(tx.tokenId);
+        const tokRef = tx.tokenId && (s.tokens.get(tx.tokenId) ?? projectedState?.tokens.get(tx.tokenId));
         const tokLabel = tokRef ? `$${tokRef.ticker}` : String(tx.tokenId ?? '');
         const desc = tx.type === 'BUY' ? `BUY ${tokLabel} · ${fmtI0(BigInt(tx.i0In))} I0`
           : tx.type === 'SELL' ? `SELL ${tokLabel} · ${fmtTok(BigInt(tx.tokIn))} tok`
@@ -2211,7 +2233,7 @@
             style: 'height:21px;padding:0 6px;font-size:10px;color:var(--bad)',
             onclick: async () => {
               try {
-                const nextFee = (BigInt(tx.fee || '0') + 1000n).toString();
+                const nextFee = feeForNonce(activePersona.pk, tx.nonce, BigInt(tx.fee || '0'));
                 const cancelTx = E.signTx(s.chainId, { type: 'CANCEL', from: activePersona.pk, nonce: tx.nonce, fee: nextFee }, activePersona.sk);
                 const live = await broadcastTx(cancelTx);
                 showMsg('action-msg', `Replaced nonce ${tx.nonce} with CANCEL${live ? ' (gossiped over Entmoot)' : ''}`, 'ok-b');
@@ -2248,10 +2270,11 @@
         const tok = projectedState.tokens.get(tokId);
         if (!tok) throw new Error('Token not found');
         const q = computeBuyQuote(tok, i0In, '15');
+        const nonce = nextNonceFor(activePersona.pk);
         const tx = E.signTx(s.chainId, {
           type: 'BUY', from: activePersona.pk, tokenId: tokId,
           i0In: i0In.toString(), minTokOut: q.minTokOut.toString(),
-          nonce: nextNonceFor(activePersona.pk), fee: '0',
+          nonce, fee: feeForNonce(activePersona.pk, nonce),
         }, activePersona.sk);
         const live = await broadcastTx(tx);
         showMsg('action-msg', `Quick-bought $${tok.ticker} (${formatBaseUnitsExact(i0In)} I0) ${live ? '-> gossiped live over Entmoot' : '-> queued locally'}`, 'ok-b');
@@ -2621,7 +2644,7 @@
                         const swapId = E.computeSwapId(s.chainId, activePersona.pk, nonce);
                         const tx = E.signTx(s.chainId, {
                           type: 'HTLC_LOCK', from: activePersona.pk, recipient: f.taker, amount: f.i0Amount,
-                          hashlock: st.hashlock, timeoutBtcHeight: activeBtcHeight() + 24, nonce, fee: '0',
+                          hashlock: st.hashlock, timeoutBtcHeight: activeBtcHeight() + 24, nonce, fee: feeForNonce(activePersona.pk, nonce),
                         }, activePersona.sk);
                         const bindFill = E.signSwapFill(s.chainId, {
                           id: `bind_${randomHex32().slice(0, 10)}`,
@@ -2760,7 +2783,8 @@
                 try {
                   const preimage = preInput.value.trim().toLowerCase();
                   if (!HEX64_RE.test(preimage)) throw new Error('Preimage S must be 64 lowercase hex chars');
-                  const tx = E.signTx(s.chainId, { type: 'HTLC_CLAIM', from: activePersona.pk, swapId: h.id, preimage, nonce: nextNonceFor(activePersona.pk), fee: '0' }, activePersona.sk);
+                  const nonce = nextNonceFor(activePersona.pk);
+                  const tx = E.signTx(s.chainId, { type: 'HTLC_CLAIM', from: activePersona.pk, swapId: h.id, preimage, nonce, fee: feeForNonce(activePersona.pk, nonce) }, activePersona.sk);
                   await broadcastTx(tx);
                   showMsg('action-msg', `Signed HTLC_CLAIM for ${shortId(h.id)}`, 'ok-b');
                 } catch (err) { showMsg('action-msg', `Claim error: ${err.message}`, 'err-b'); }
@@ -2781,27 +2805,41 @@
       if (!s) return;
       const { projectedState, accepted } = getProjected();
 
-      if (!selectedTokenId || !s.tokens.has(selectedTokenId)) {
-        selectedTokenId = s.tokens.keys().next().value ?? null;
+      if (!selectedTokenId || (!s.tokens.has(selectedTokenId) && !projectedState.tokens.has(selectedTokenId))) {
+        selectedTokenId = s.tokens.keys().next().value ?? projectedState.tokens.keys().next().value ?? null;
       }
 
       const myI0 = E.getBalance(s, activePersona.pk, 0);
       const myProjI0 = E.getBalance(projectedState, activePersona.pk, 0);
       $('bal-pill').textContent = myProjI0 !== myI0 ? `${fmtI0(myI0)} I0 (pend ${fmtI0(myProjI0)})` : `${fmtI0(myI0)} I0`;
-      $('nav-tok-count').textContent = String(s.tokens.size);
+      const pendingLaunchCount = [...projectedState.tokens.keys()].filter((id) => !s.tokens.has(id)).length;
+      $('nav-tok-count').textContent = String(s.tokens.size + pendingLaunchCount);
       $('nav-htlc-count').textContent = String(s.htlcs.size);
       $('nav-mempool-count').textContent = String(accepted.length);
-      const selTok = s.tokens.get(selectedTokenId);
+      const confirmedSelTok = s.tokens.get(selectedTokenId) ?? null;
+      const projSelTok = projectedState.tokens.get(selectedTokenId) ?? null;
+      const selIsPendingLaunch = Boolean(!confirmedSelTok && projSelTok);
+      const selTok = confirmedSelTok ?? (projSelTok ? { ...projSelTok, realI0: 0n, realTok: PARAMS.initialTokSupply } : null);
       $('nav-token-label').textContent = selTok ? `$${selTok.ticker}` : 'Token';
 
-      // 1. EXPLORE — OPTION A: AXIOM 3-LANE MATRIX
+      // 1. EXPLORE — OPTION A: AXIOM 3-LANE MATRIX (includes instant same-block pending launches!)
       let totalPoolI0 = 0n;
       let pendFlowI0 = 0n;
       const pendByTok = new Map();
       const pendCountByTok = new Map();
+      const pendingLaunchTxByTok = new Map();
       for (const t of projectedState.tokens.values()) totalPoolI0 += t.realI0;
       for (const tx of accepted) {
-        if (tx.type === 'BUY') {
+        if (tx.type === 'LAUNCH') {
+          const tid = E.computeTokenId(s.chainId, tx);
+          pendingLaunchTxByTok.set(tid, tx);
+          const ib = BigInt(tx.initialBuy || '0');
+          if (ib > 0n) {
+            pendFlowI0 += ib;
+            pendByTok.set(tid, (pendByTok.get(tid) ?? 0n) + ib);
+          }
+          pendCountByTok.set(tid, (pendCountByTok.get(tid) ?? 0) + 1);
+        } else if (tx.type === 'BUY') {
           const amt = BigInt(tx.i0In || '0');
           pendFlowI0 += amt;
           pendByTok.set(tx.tokenId, (pendByTok.get(tx.tokenId) ?? 0n) + amt);
@@ -2821,14 +2859,18 @@
       $('chain-mode-sub').textContent = chainMode.sub;
 
       $('explore-kpis').replaceChildren(
-        el('div', { class: 'kpi-c' }, el('div', { class: 'kpi-k' }, 'TOTAL CURVE LIQUIDITY'), el('div', { class: 'kpi-v' }, `${fmtI0(totalPoolI0)} I0`), el('div', { class: 'kpi-s' }, `${s.tokens.size} active pools`)),
+        el('div', { class: 'kpi-c' }, el('div', { class: 'kpi-k' }, 'TOTAL CURVE LIQUIDITY'), el('div', { class: 'kpi-v' }, `${fmtI0(totalPoolI0)} I0`), el('div', { class: 'kpi-s' }, pendingLaunchCount ? `${s.tokens.size} confirmed · ${pendingLaunchCount} pending` : `${s.tokens.size} active pools`)),
         el('div', { class: 'kpi-c' }, el('div', { class: 'kpi-k' }, `NEXT BATCH #${s.height + 1}`), el('div', { class: 'kpi-v cyan' }, `${accepted.length} ORDERS · 0% MEV`), el('div', { class: 'kpi-s' }, `BTC #${activeBtcHeight() + 1}`)),
         el('div', { class: 'kpi-c' }, el('div', { class: 'kpi-k' }, 'PENDING BUY FLOW'), el('div', { class: 'kpi-v mag' }, `+${fmtI0(pendFlowI0)} I0`), el('div', { class: 'kpi-s' }, 'Live Entmoot mempool')),
         el('div', { class: 'kpi-c' }, el('div', { class: 'kpi-k' }, 'TOTAL I0 MINTED'), el('div', { class: 'kpi-v' }, `${fmtI0(s.totalI0Minted)} I0`), el('div', { class: 'kpi-s' }, `Block #${s.height}`)),
       );
 
       const q = ($('explore-search').value || '').trim().toLowerCase();
-      let allToks = [...s.tokens.values()].filter((t) => {
+      const mergedToks = [...s.tokens.values()];
+      for (const pt of projectedState.tokens.values()) {
+        if (!s.tokens.has(pt.id)) mergedToks.push({ ...pt, realI0: 0n, realTok: PARAMS.initialTokSupply, _pendingLaunch: true });
+      }
+      let allToks = mergedToks.filter((t) => {
         if (q && !t.ticker.toLowerCase().includes(q) && !t.name.toLowerCase().includes(q) && !t.id.toLowerCase().includes(q)) return false;
         if (activeExploreFilter === 'pending' && !(pendCountByTok.get(t.id) > 0)) return false;
         if (activeExploreFilter === 'holdings' && !(E.getBalance(projectedState, activePersona.pk, t.id) > 0n)) return false;
@@ -2838,6 +2880,7 @@
       const launchH = activeLaunchHeights();
       const ohlcMap = activeOhlcMap();
       const makeTrenchRow = (tok, accCls, qbCls) => {
+        const isPendL = Boolean(tok._pendingLaunch);
         const pTok = projectedState.tokens.get(tok.id) ?? tok;
         const pNow = spotPriceOf(tok);
         const pProj = spotPriceOf(pTok);
@@ -2855,18 +2898,19 @@
           el('div', { style: 'min-width:0' },
             el('div', { style: 'display:flex;align-items:center;gap:5px' },
               el('span', { class: 'mono', style: 'font-weight:700;font-size:12px' }, `$${tok.ticker}`),
+              isPendL ? el('span', { class: 'tag mag', style: 'font-size:9px;padding:1px 4px' }, 'PENDING') : null,
               el('span', { class: 'dim', style: 'font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, tok.name),
-              el('span', { class: 'dim num', style: 'font-size:10px' }, `${ageBlk}b`),
+              el('span', { class: 'dim num', style: 'font-size:10px' }, isPendL ? 'NEW' : `${ageBlk}b`),
               el('span', { class: `num ${pct >= 0 ? 'ok' : 'bad'}`, style: 'font-size:11px;font-weight:650;margin-left:auto' }, `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`),
             ),
             el('div', { class: 'num', style: 'display:flex;align-items:center;gap:6px;margin-top:3px;font-size:10.5px' },
-              el('span', { class: 'mut' }, `RES ${fmtI0(tok.realI0)}`),
-              el('span', { class: pendCnt > 0 ? 'mag' : 'dim' }, pendAmt > 0n ? `+${fmtI0(pendAmt)} PEND` : pendCnt > 0 ? `${pendCnt} SELL PEND` : 'QUIET'),
+              el('span', { class: 'mut' }, isPendL ? `EST ${fmtI0(pTok.realI0)}` : `RES ${fmtI0(tok.realI0)}`),
+              el('span', { class: pendCnt > 0 ? 'mag' : 'dim' }, pendAmt > 0n ? `+${fmtI0(pendAmt)} PEND` : isPendL ? 'LAUNCH PEND' : pendCnt > 0 ? `${pendCnt} SELL PEND` : 'QUIET'),
               el('div', { class: 'pbar', style: 'flex:1;min-width:26px' },
                 el('div', { class: 'pbar-f', style: `width:${prog}%` }),
                 el('div', { class: 'pbar-p', style: `width:${pProg}%` }),
               ),
-              el('span', { class: 'dim' }, `${prog}%`),
+              el('span', { class: 'dim' }, `${prog + pProg}%`),
             ),
           ),
           el('div', { style: 'display:flex;align-items:center;gap:5px' },
@@ -2879,12 +2923,15 @@
         );
       };
 
-      const newSorted = [...allToks].sort((a, b) => (launchH.get(b.id) ?? 0) - (launchH.get(a.id) ?? 0));
+      const launchHeightOf = (t) => (t._pendingLaunch ? s.height + 1 : (launchH.get(t.id) ?? 0));
+      const newSorted = [...allToks].sort((a, b) => launchHeightOf(b) - launchHeightOf(a));
       const heatSorted = [...allToks].sort((a, b) => {
         const pa = pendByTok.get(a.id) ?? 0n, pb = pendByTok.get(b.id) ?? 0n;
         if (pb !== pa) return pb > pa ? 1 : -1;
-        const va = (ohlcMap.get(a.id) ?? []).slice(-2).reduce((x, c) => x + c.vol, 0);
-        const vb = (ohlcMap.get(b.id) ?? []).slice(-2).reduce((x, c) => x + c.vol, 0);
+        const ca = pendCountByTok.get(a.id) ?? 0, cb = pendCountByTok.get(b.id) ?? 0;
+        if (cb !== ca) return cb - ca;
+        const va = (ohlcMap.get(a.id) ?? []).slice(-2).reduce((x, c) => x + (c.vol ?? 0), 0);
+        const vb = (ohlcMap.get(b.id) ?? []).slice(-2).reduce((x, c) => x + (c.vol ?? 0), 0);
         return vb - va;
       });
       const topSorted = [...allToks].sort((a, b) => ((projectedState.tokens.get(b.id)?.realI0 ?? b.realI0) > (projectedState.tokens.get(a.id)?.realI0 ?? a.realI0) ? 1 : -1));
@@ -2910,7 +2957,10 @@
             return el('tr', { class: `clickable ${tok.id === selectedTokenId ? 'selected' : ''}`, 'data-token-id': tok.id, onclick: openTok },
               el('td', null, el('div', { style: 'display:flex;align-items:center;gap:8px' },
                 el('div', { class: 'art' }, makeTokenArtNode(tok, 18)),
-                el('div', null, el('div', { style: 'font-family:var(--font-sans);font-weight:650' }, `$${tok.ticker}`), el('div', { class: 'dim', style: 'font-size:11px' }, tok.name)),
+                el('div', null,
+                  el('div', { style: 'font-family:var(--font-sans);font-weight:650;display:flex;align-items:center;gap:5px' }, `$${tok.ticker}`, tok._pendingLaunch ? el('span', { class: 'tag mag', style: 'font-size:9px;padding:1px 4px' }, 'PENDING') : null),
+                  el('div', { class: 'dim', style: 'font-size:11px' }, tok.name),
+                ),
               )),
               el('td', null, makeMiniSpark(ohlcMap.get(tok.id) ?? [], 52, 18)),
               el('td', { class: 'r' }, `${pNow.toFixed(7)} I0`),
@@ -2925,9 +2975,9 @@
       // 2. TOKEN DETAIL + OHLC — OPTION A (skip off-screen chart/table rebuilds when on other pages)
       $('token-batch-chip').textContent = `${accepted.length} QUEUED · BTC #${activeBtcHeight() + 1} · 0% MEV`;
       if (activePage === 'token' && selTok) {
-        const pTok = projectedState.tokens.get(selTok.id) ?? selTok;
+        const pTok = projSelTok ?? selTok;
         const pNow = spotPriceOf(selTok), pProj = spotPriceOf(pTok);
-        const candles = getTokenCandles(selTok, pTok, accepted);
+        const candles = getTokenCandles(selTok, pTok, accepted, { isPendingLaunch: selIsPendingLaunch });
         const firstO = candles[0]?.o || pNow;
         const totalPct = firstO > 0 ? ((pProj - firstO) / firstO) * 100 : 0;
         const pendAmt = pendByTok.get(selTok.id) ?? 0n;
@@ -2939,7 +2989,8 @@
         $('token-title-row').replaceChildren(
           el('span', { style: 'font-size:15.5px;font-weight:700' }, selTok.name),
           el('span', { class: 'tag num' }, `$${selTok.ticker}`),
-          el('span', { class: 'num', style: 'font-size:15px;font-weight:700' }, `${pNow.toFixed(7)} I0`),
+          selIsPendingLaunch ? el('span', { class: 'tag mag num' }, `PENDING LAUNCH · BLK #${s.height + 1}`) : null,
+          el('span', { class: 'num', style: 'font-size:15px;font-weight:700' }, `${(selIsPendingLaunch ? pProj : pNow).toFixed(7)} I0`),
           el('span', { class: `tag num ${totalPct >= 0 ? 'ok' : 'bad'}` }, `${totalPct >= 0 ? '+' : ''}${totalPct.toFixed(1)}%`),
         );
         $('token-desc-row').textContent = selTok.desc || `Bitcoin-native bonding curve token · ID ${shortId(selTok.id)}`;
@@ -2952,6 +3003,23 @@
           linkNodes.push(el('span', { class: 'tag num' }, `X: @${selTok.x}`));
         }
         linkNodes.push(el('span', { class: 'tag mag num' }, `BATCH #${s.height + 1}: +${fmtI0(pendAmt)} I0`));
+        const pendLaunchTx = selIsPendingLaunch ? pendingLaunchTxByTok.get(selTok.id) : null;
+        if (pendLaunchTx && pendLaunchTx.from === activePersona.pk) {
+          linkNodes.push(el('button', {
+            class: 'btn-ghost',
+            id: 'cancel-pending-launch-btn',
+            style: 'height:21px;padding:0 7px;font-size:10px;color:var(--bad);border-color:rgba(242,85,107,0.45)',
+            onclick: async () => {
+              try {
+                const nextFee = feeForNonce(activePersona.pk, pendLaunchTx.nonce, BigInt(pendLaunchTx.fee || '0'));
+                const cancelTx = E.signTx(s.chainId, { type: 'CANCEL', from: activePersona.pk, nonce: pendLaunchTx.nonce, fee: nextFee }, activePersona.sk);
+                const live = await broadcastTx(cancelTx);
+                showMsg('action-msg', `Canceled pending LAUNCH $${selTok.ticker} (nonce ${pendLaunchTx.nonce} replaced via RBF)${live ? ' -> gossiped over Entmoot' : ''}`, 'ok-b');
+                setPage('explore');
+              } catch (err) { showMsg('action-msg', `Cancel error: ${err.message}`, 'err-b'); }
+            },
+          }, 'CANCEL LAUNCH (RBF)'));
+        }
         $('token-links-row').replaceChildren(...linkNodes);
 
         $('token-kpis').replaceChildren(
@@ -3005,7 +3073,7 @@
         }));
         renderQuotes(projectedState);
         $('token-pending-count').textContent = String(accepted.length);
-        $('token-pending-list').replaceChildren(...buildMempoolNodes(s, accepted));
+        $('token-pending-list').replaceChildren(...buildMempoolNodes(s, accepted, projectedState));
       }
 
       // 3. LAUNCH REVIEW
@@ -3025,25 +3093,25 @@
           el('td', { class: 'r' }, el('button', { class: 'btn-ghost', onclick: () => setPage('swap') }, 'SWAP BTC')),
         ),
       ];
-      for (const tok of s.tokens.values()) {
-        const bal = E.getBalance(projectedState, activePersona.pk, tok.id);
+      for (const pTok of projectedState.tokens.values()) {
+        const bal = E.getBalance(projectedState, activePersona.pk, pTok.id);
         if (bal <= 0n) continue;
-        const pTok = projectedState.tokens.get(tok.id) ?? tok;
+        const isPendL = !s.tokens.has(pTok.id);
         const valI0 = (bal * (pTok.virtualI0 + pTok.realI0)) / pTok.realTok;
         estTotalI0 += valI0;
         holdRows.push(el('tr', null,
-          el('td', null, el('strong', null, `$${tok.ticker}`), ' ', el('span', { class: 'dim' }, tok.name)),
-          el('td', null, makeMiniSpark(ohlcMap.get(tok.id) ?? [], 52, 18)),
+          el('td', null, el('strong', null, `$${pTok.ticker}`), ' ', isPendL ? el('span', { class: 'tag mag', style: 'font-size:9px;padding:1px 4px;margin-right:4px' }, 'PEND') : null, el('span', { class: 'dim' }, pTok.name)),
+          el('td', null, makeMiniSpark(ohlcMap.get(pTok.id) ?? [], 52, 18)),
           el('td', { class: 'r' }, fmtTok(bal)),
           el('td', { class: 'r ok' }, `${fmtI0(valI0)} I0`),
-          el('td', { class: 'r' }, el('button', { class: 'btn-qb', onclick: () => { selectedTokenId = tok.id; chartHoverIdx = null; setPage('token'); } }, 'CHART')),
+          el('td', { class: 'r' }, el('button', { class: 'btn-qb', onclick: () => { selectedTokenId = pTok.id; chartHoverIdx = null; ohlcTablePage = 0; setPage('token'); } }, 'CHART')),
         ));
       }
       $('wallet-total-i0').textContent = `${fmtI0(estTotalI0)} I0`;
       $('wallet-pk-box').textContent = activePersona.pk;
       $('wallet-holdings-tbody').replaceChildren(...holdRows);
       $('mempool-count').textContent = String(accepted.length);
-      $('mempool-list').replaceChildren(...buildMempoolNodes(s, accepted));
+      $('mempool-list').replaceChildren(...buildMempoolNodes(s, accepted, projectedState));
       $('wallet-sk-box').hidden = !revealSecretVisible;
       $('wallet-sk-box').textContent = revealSecretVisible ? localWallet.sk : '';
       $('wallet-reveal-btn').textContent = revealSecretVisible ? 'HIDE HEX' : 'REVEAL HEX';
@@ -3248,8 +3316,9 @@
     }
     for (const btn of document.querySelectorAll('[data-sell-pct]')) {
       btn.onclick = () => {
-        if (!activeState() || !selectedTokenId) return;
-        const avail = E.getBalance(getProjected().projectedState, activePersona.pk, selectedTokenId);
+        const s = activeState();
+        if (!s || !selectedTokenId) return;
+        const avail = s.tokens.has(selectedTokenId) ? E.getBalance(getProjected().projectedState, activePersona.pk, selectedTokenId) : 0n;
         $('sell-amount').value = formatBaseUnitsExact((avail * BigInt(btn.dataset.sellPct)) / 100n);
         renderQuotes(getProjected().projectedState);
       };
@@ -3291,10 +3360,11 @@
         const tok = projectedState.tokens.get(selectedTokenId);
         if (!tok) throw new Error('Select a token first');
         const q = computeBuyQuote(tok, i0In, $('buy-slip').value);
+        const nonce = nextNonceFor(activePersona.pk);
         const tx = E.signTx(s.chainId, {
           type: 'BUY', from: activePersona.pk, tokenId: selectedTokenId,
           i0In: i0In.toString(), minTokOut: q.minTokOut.toString(),
-          nonce: nextNonceFor(activePersona.pk), fee: '0',
+          nonce, fee: feeForNonce(activePersona.pk, nonce),
         }, activePersona.sk);
         const live = await broadcastTx(tx);
         showMsg('action-msg', `Signed BIP-340 BUY (${formatBaseUnitsExact(i0In)} I0) ${live ? '-> gossiped live over Entmoot!' : '-> queued locally'}`, 'ok-b');
@@ -3304,6 +3374,7 @@
     $('submit-sell').onclick = async () => {
       try {
         const s = activeState();
+        if (!s.tokens.has(selectedTokenId)) throw new Error(`Pending launch - SELL unlocks once Block #${s.height + 1} confirms`);
         const tokIn = parseDecimalToBaseUnits($('sell-amount').value);
         const { projectedState } = getProjected();
         const tok = projectedState.tokens.get(selectedTokenId);
@@ -3311,10 +3382,11 @@
         const availTok = E.getBalance(projectedState, activePersona.pk, tok.id);
         if (tokIn > availTok) throw new Error(`Insufficient $${tok.ticker} balance (${fmtTok(availTok)} available)`);
         const q = computeSellQuote(tok, tokIn, $('sell-slip').value);
+        const nonce = nextNonceFor(activePersona.pk);
         const tx = E.signTx(s.chainId, {
           type: 'SELL', from: activePersona.pk, tokenId: selectedTokenId,
           tokIn: tokIn.toString(), minI0Out: q.minI0Out.toString(),
-          nonce: nextNonceFor(activePersona.pk), fee: '0',
+          nonce, fee: feeForNonce(activePersona.pk, nonce),
         }, activePersona.sk);
         const live = await broadcastTx(tx);
         showMsg('action-msg', `Signed BIP-340 SELL (${fmtTok(tokIn)} tok, min ${fmtI0(q.minI0Out)} I0) ${live ? '-> gossiped live over Entmoot!' : '-> queued locally'}`, 'ok-b');
@@ -3326,18 +3398,22 @@
         const s = activeState();
         const draft = buildLaunchDraft(s);
         if (!draft.ok) throw new Error(draft.errors[0]);
+        const nonce = nextNonceFor(activePersona.pk);
         const payload = {
           type: 'LAUNCH', from: activePersona.pk,
           ticker: draft.meta.ticker, name: draft.meta.name, artId: draft.artRes.artId,
-          initialBuy: draft.initRes.value.toString(), nonce: nextNonceFor(activePersona.pk), fee: '0',
+          initialBuy: draft.initRes.value.toString(), nonce, fee: feeForNonce(activePersona.pk, nonce),
         };
         if (draft.meta.desc) payload.desc = draft.meta.desc;
         if (draft.meta.web) payload.web = draft.meta.web;
         if (draft.meta.x) payload.x = draft.meta.x;
         const tx = E.signTx(s.chainId, payload, activePersona.sk);
         const live = await broadcastTx(tx);
-        showMsg('action-msg', `Signed LAUNCH $${draft.meta.ticker} (art ${shortId(draft.artRes.artId)}) ${live ? '-> gossiped live over Entmoot!' : '-> queued locally'}`, 'ok-b');
-        setPage('explore');
+        selectedTokenId = E.computeTokenId(s.chainId, tx);
+        chartHoverIdx = null;
+        ohlcTablePage = 0;
+        showMsg('action-msg', `Signed LAUNCH $${draft.meta.ticker} (tradable immediately in Block #${s.height + 1}) ${live ? '-> gossiped live over Entmoot!' : '-> queued locally'}`, 'ok-b');
+        setPage('token');
       } catch (e) { showMsg('action-msg', `Error: ${e.message}`, 'err-b'); }
     };
 
@@ -3347,9 +3423,10 @@
         const to = $('transfer-to').value.trim().toLowerCase();
         if (!HEX64_RE.test(to)) throw new Error('Recipient pubkey must be 64 lowercase hex chars');
         const amount = parseDecimalToBaseUnits($('transfer-amount').value);
+        const nonce = nextNonceFor(activePersona.pk);
         const tx = E.signTx(s.chainId, {
           type: 'TRANSFER', from: activePersona.pk, to, tokenId: 0,
-          amount: amount.toString(), nonce: nextNonceFor(activePersona.pk), fee: '0',
+          amount: amount.toString(), nonce, fee: feeForNonce(activePersona.pk, nonce),
         }, activePersona.sk);
         const live = await broadcastTx(tx);
         showMsg('action-msg', `Signed TRANSFER (${formatBaseUnitsExact(amount)} I0) ${live ? '-> gossiped live over Entmoot!' : '-> queued locally'}`, 'ok-b');
@@ -3457,7 +3534,7 @@
             const { secretHex, hashlock } = stagedSwapSecret;
             const tx = E.signTx(s.chainId, {
               type: 'HTLC_LOCK', from: activePersona.pk, recipient: matched.maker, amount: mkt.i0Amount.toString(),
-              hashlock, timeoutBtcHeight: activeBtcHeight() + 24, nonce, fee: '0',
+              hashlock, timeoutBtcHeight: activeBtcHeight() + 24, nonce, fee: feeForNonce(activePersona.pk, nonce),
             }, activePersona.sk);
             const fill = typeof E.signSwapFill === 'function'
               ? E.signSwapFill(s.chainId, {
@@ -3491,8 +3568,9 @@
             if (fill) {
               fillDeliveryStatus.set(fillMapKey(fill), liveFill ? 'published' : (entmootNet?.connected ? 'failed' : 'local'));
             }
-            if (liveLock && !liveFill && entmootNet?.connected) {
-              showMsg('action-msg', `HTLC_LOCK published on #i0-tx (${formatBaseUnitsExact(mkt.i0Amount)} I0), BUT signed fill failed to publish on #i0-swap! Click RESEND FILL in Signed Swap Fills (do NOT create another lock).`, 'err-b');
+            if (!liveFill && entmootNet?.connected) {
+              const lockMsg = liveLock ? `HTLC_LOCK published on #i0-tx (${formatBaseUnitsExact(mkt.i0Amount)} I0)` : `HTLC_LOCK queued locally (${formatBaseUnitsExact(mkt.i0Amount)} I0, #i0-tx failed)`;
+              showMsg('action-msg', `${lockMsg}, BUT signed fill failed to publish on #i0-swap! Click RESEND FILL in Signed Swap Fills (do NOT create another lock).`, 'err-b');
             } else {
               const lockTag = liveLock ? 'i0-tx live' : 'i0-tx local';
               const fillTag = !fill ? 'no fill' : liveFill ? 'i0-swap live' : 'i0-swap local';
@@ -3553,7 +3631,7 @@
           const { secretHex, hashlock } = stagedAdvSecret;
           const tx = E.signTx(s.chainId, {
             type: 'HTLC_LOCK', from: activePersona.pk, recipient, amount: amount.toString(),
-            hashlock, timeoutBtcHeight: activeBtcHeight() + 24, nonce, fee: '0',
+            hashlock, timeoutBtcHeight: activeBtcHeight() + 24, nonce, fee: feeForNonce(activePersona.pk, nonce),
           }, activePersona.sk);
           const live = await broadcastTx(tx, {
             onLocalCommit: () => {
@@ -3599,9 +3677,10 @@
       try {
         const s = activeState();
         const demoMiner = PERSONAS.find((p) => p.id === 'miner');
+        const nonce = nextNonceFor(demoMiner.pk);
         const tx = E.signTx(s.chainId, {
           type: 'TRANSFER', from: demoMiner.pk, to: localWallet.pk, tokenId: 0,
-          amount: (100n * UNIT).toString(), nonce: nextNonceFor(demoMiner.pk), fee: '0',
+          amount: (100n * UNIT).toString(), nonce, fee: feeForNonce(demoMiner.pk, nonce),
         }, demoMiner.sk);
         await broadcastTx(tx);
         activePersona = localWallet;

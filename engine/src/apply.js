@@ -143,7 +143,7 @@ export function computeTokenId(chainId, launch) {
     ticker: launch.ticker,
     name: launch.name ?? '',
     artId: launch.artId ?? '',
-    initialBuy: String(launch.initialBuy ?? '0'),
+    initialBuy: parseAmount(launch.initialBuy ?? '0', 'initialBuy', true).toString(),
   };
   if (launch.desc) payload.desc = launch.desc;
   if (launch.web) payload.web = launch.web;
@@ -414,6 +414,13 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
     if (tx.type === 'TRANSFER' && !isValidTokenId(tx.tokenId)) {
       continue;
     }
+    if (tx.type === 'LAUNCH') {
+      try {
+        parseAmount(tx.initialBuy ?? '0', 'initialBuy', true);
+      } catch {
+        continue;
+      }
+    }
     let fee;
     try {
       fee = parseAmount(tx.fee ?? '0', 'fee', true);
@@ -451,14 +458,86 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
     if (!bySender.has(tx.from)) bySender.set(tx.from, []);
     bySender.get(tx.from).push(tx);
   }
-  const selected = [];
+  // Build each sender's contiguous nonce queue (preserving strict per-sender nonce order).
+  const queues = [];
   for (const [sender, list] of [...bySender.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
     list.sort((a, b) => a.nonce - b.nonce);
     let expected = (state.accounts.get(sender)?.nonce ?? 0) + 1;
+    const contig = [];
     for (const tx of list) {
       if (tx.nonce !== expected) break;
-      selected.push(tx);
+      contig.push(tx);
       expected++;
+    }
+    if (contig.length > 0) queues.push({ sender, list: contig, idx: 0 });
+  }
+  // Pre-index same-block token (LAUNCH) and HTLC (HTLC_LOCK) creators across all contiguous queues.
+  const knownTokens = new Set(state.tokens.keys());
+  const knownHtlcs = new Set(state.htlcs.keys());
+  const pendingTokenCreators = new Set();
+  const pendingHtlcCreators = new Set();
+  for (const q of queues) {
+    for (const tx of q.list) {
+      if (tx.type === 'LAUNCH') {
+        const tid = computeTokenId(state.chainId, tx);
+        if (!knownTokens.has(tid)) pendingTokenCreators.add(tid);
+      } else if (tx.type === 'HTLC_LOCK') {
+        const sid = computeSwapId(state.chainId, tx.from, tx.nonce);
+        if (!knownHtlcs.has(sid)) pendingHtlcCreators.add(sid);
+      }
+    }
+  }
+  const isTxReady = (tx) => {
+    if (
+      (tx.type === 'BUY' || tx.type === 'SELL' || (tx.type === 'TRANSFER' && tx.tokenId !== I0_TOKEN_ID))
+      && !knownTokens.has(tx.tokenId)
+      && pendingTokenCreators.has(tx.tokenId)
+    ) {
+      return false;
+    }
+    if (
+      (tx.type === 'HTLC_CLAIM' || tx.type === 'HTLC_REFUND')
+      && !knownHtlcs.has(tx.swapId)
+      && pendingHtlcCreators.has(tx.swapId)
+    ) {
+      return false;
+    }
+    return true;
+  };
+  // Deterministic dependency-aware drain (ties broken by sender pubkey, never violating per-sender nonce order):
+  //   - Never emit a BUY/SELL/token-TRANSFER before a queued LAUNCH that creates its tokenId,
+  //     nor an HTLC_CLAIM/REFUND before a queued HTLC_LOCK that creates its swapId.
+  //   - Among ready heads: phase 0 (TRANSFER/CANCEL/ready HTLC_CLAIM/REFUND) -> phase 1 (LAUNCH) -> phase 2 (BUY/SELL/HTLC_LOCK).
+  const readyPhase = (type) => {
+    if (type === 'LAUNCH') return 1;
+    if (type === 'BUY' || type === 'SELL' || type === 'HTLC_LOCK') return 2;
+    return 0;
+  };
+  const selected = [];
+  while (true) {
+    let bestQ = null;
+    let bestPhase = 3;
+    let fallbackQ = null;
+    for (const q of queues) {
+      if (q.idx >= q.list.length) continue;
+      if (!fallbackQ) fallbackQ = q;
+      const head = q.list[q.idx];
+      if (!isTxReady(head)) continue;
+      const p = readyPhase(head.type);
+      if (p < bestPhase) {
+        bestPhase = p;
+        bestQ = q;
+        if (bestPhase === 0) break;
+      }
+    }
+    const chosen = bestQ ?? fallbackQ;
+    if (!chosen) break;
+    const tx = chosen.list[chosen.idx++];
+    selected.push(tx);
+    if (tx.type === 'LAUNCH') {
+      knownTokens.add(computeTokenId(state.chainId, tx));
+    } else if (tx.type === 'HTLC_LOCK') {
+      knownHtlcs.add(computeSwapId(state.chainId, tx.from, tx.nonce));
     }
   }
   return selected;
@@ -467,7 +546,7 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
 // Execute deterministic state transition for a list of transactions inside a block.
 // `skipSigVerify` is strictly internal for pre-verified batches inside previewPending/selectCandidateTxs;
 // consensus applyBlock() ALWAYS passes skipSigVerify=false.
-function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = false, tradeStats = null } = {}) {
+function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = false } = {}) {
   if (txs.length > params.maxTxsPerBlock) {
     throw new Error(`Block exceeds maxTxsPerBlock (${txs.length} > ${params.maxTxsPerBlock})`);
   }
@@ -680,11 +759,7 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
     const { buys, sells } = batches.get(tokenId);
 
     let B = 0n;
-    let grossBuyI0 = 0n;
-    for (const o of buys) {
-      B += o.netB;
-      grossBuyI0 += o.grossI0 ?? 0n;
-    }
+    for (const o of buys) B += o.netB;
     const X = tok.virtualI0 + tok.realI0;
     const Y = tok.realTok;
     const kBefore = X * Y;
@@ -724,17 +799,6 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
     }
     tok.realI0 = newRealI0;
     tok.realTok = newRealTok;
-    if (tradeStats) {
-      tradeStats.set(tokenId, {
-        grossBuyI0,
-        netBuyI0: B,
-        sellTok: clear.S,
-        settledSellGrossI0: clear.actualPaidI0,
-        grossVolI0: grossBuyI0 + clear.actualPaidI0,
-        openPrice: Number(X) / Number(Y),
-        clearPrice: clear.clearPrice,
-      });
-    }
   }
 }
 

@@ -1119,4 +1119,160 @@ describe('Signet production parameters and inscription build CLI', () => {
     const expectedClear = Number(tokPre.virtualI0 + tokPre.realI0 + st.netBuyI0) / Number(tokPre.realTok + sellAmt);
     assert.equal(st.clearPrice, expectedClear);
   });
+
+  it('resolvePendingMempool and previewPending allow same-block BUY on a pending LAUNCH regardless of pubkey order, and drop BUY on RBF CANCEL', () => {
+    const miner = keyFor(90);
+    // Pick two users and ensure buyerPubkey < launcherPubkey to prove pubkey sorting cannot block same-block BUY!
+    const u1 = keyFor(91);
+    const u2 = keyFor(92);
+    const [buyer, launcher] = u1.pk < u2.pk ? [u1, u2] : [u2, u1];
+    assert.ok(buyer.pk < launcher.pk);
+
+    let state = createGenesisState(GENESIS_ID, V1_TEST_PARAMS, GENESIS_BTC_H);
+    state = mineBlock(state, { miner: miner.pk, btcHeight: GENESIS_BTC_H + 1 }).next;
+    const fundTxs = [
+      signTx(state.chainId, { type: 'TRANSFER', from: miner.pk, to: launcher.pk, tokenId: I0_TOKEN_ID, amount: (200n * UNIT).toString(), nonce: 1, fee: '0' }, miner.sk),
+      signTx(state.chainId, { type: 'TRANSFER', from: miner.pk, to: buyer.pk, tokenId: I0_TOKEN_ID, amount: (200n * UNIT).toString(), nonce: 2, fee: '0' }, miner.sk),
+    ];
+    state = mineBlock(state, { miner: miner.pk, txs: fundTxs, btcHeight: GENESIS_BTC_H + 2 }).next;
+
+    const launchTx = signTx(state.chainId, {
+      type: 'LAUNCH', from: launcher.pk, ticker: 'INST', name: 'Instant Token', artId: '',
+      initialBuy: (10n * UNIT).toString(), nonce: 1, fee: '0',
+    }, launcher.sk);
+    const tid = computeTokenId(state.chainId, launchTx);
+    const buyTx = signTx(state.chainId, {
+      type: 'BUY', from: buyer.pk, tokenId: tid, i0In: (10n * UNIT).toString(), minTokOut: '1', nonce: 1, fee: '0',
+    }, buyer.sk);
+
+    // 1. Even though buyer.pk < launcher.pk, resolvePendingMempool orders LAUNCH before BUY!
+    const resolved = resolvePendingMempool(state, [buyTx, launchTx]);
+    assert.deepEqual(resolved.map((t) => t.type), ['LAUNCH', 'BUY']);
+
+    // 2. previewPending + applyBlock clear BOTH initialBuy and buyer's same-block BUY at the exact same uniform price!
+    const { accepted, projectedState } = previewPending(state, [buyTx, launchTx], GENESIS_BTC_H + 3, V1_TEST_PARAMS);
+    assert.equal(accepted.length, 2);
+    const launcherTok = getBalance(projectedState, launcher.pk, tid);
+    const buyerTok = getBalance(projectedState, buyer.pk, tid);
+    assert.ok(buyerTok > 0n);
+    assert.equal(buyerTok, launcherTok, 'Creator initialBuy and same-block buyer with equal I0 must receive identical token count (0% MEV)');
+
+    const { next: confirmed } = mineBlock(state, { miner: miner.pk, txs: accepted, btcHeight: GENESIS_BTC_H + 3 });
+    assert.equal(getBalance(confirmed, buyer.pk, tid), buyerTok);
+    assert.equal(getBalance(confirmed, launcher.pk, tid), launcherTok);
+
+    // 3. Mutual same-block launches (each sender launches one token and buys the other's pending launch!)
+    const launchA = signTx(state.chainId, { type: 'LAUNCH', from: buyer.pk, ticker: 'MUTA', name: 'Mutual A', artId: '', initialBuy: '0', nonce: 1, fee: '0' }, buyer.sk);
+    const launchB = signTx(state.chainId, { type: 'LAUNCH', from: launcher.pk, ticker: 'MUTB', name: 'Mutual B', artId: '', initialBuy: '0', nonce: 1, fee: '0' }, launcher.sk);
+    const tidA = computeTokenId(state.chainId, launchA);
+    const tidB = computeTokenId(state.chainId, launchB);
+    const buyB = signTx(state.chainId, { type: 'BUY', from: buyer.pk, tokenId: tidB, i0In: (5n * UNIT).toString(), minTokOut: '1', nonce: 2, fee: '0' }, buyer.sk);
+    const buyA = signTx(state.chainId, { type: 'BUY', from: launcher.pk, tokenId: tidA, i0In: (5n * UNIT).toString(), minTokOut: '1', nonce: 2, fee: '0' }, launcher.sk);
+    const mutPreview = previewPending(state, [buyA, buyB, launchB, launchA], GENESIS_BTC_H + 3, V1_TEST_PARAMS);
+    assert.equal(mutPreview.accepted.length, 4);
+    assert.ok(getBalance(mutPreview.projectedState, buyer.pk, tidB) > 0n);
+    assert.ok(getBalance(mutPreview.projectedState, launcher.pk, tidA) > 0n);
+
+    // 4. If launcher cancels LAUNCH via RBF CANCEL, buyer's pending BUY is cleanly dropped and buyer keeps 100% of I0!
+    const cancelLaunch = signTx(state.chainId, { type: 'CANCEL', from: launcher.pk, nonce: 1, fee: '1000' }, launcher.sk);
+    const afterCancel = previewPending(state, [launchTx, cancelLaunch, buyTx], GENESIS_BTC_H + 3, V1_TEST_PARAMS);
+    assert.equal(afterCancel.accepted.length, 1);
+    assert.equal(afterCancel.accepted[0].type, 'CANCEL');
+    assert.equal(afterCancel.dropped.length, 1);
+    assert.equal(afterCancel.dropped[0].tx.sig, buyTx.sig);
+    assert.equal(getBalance(afterCancel.projectedState, buyer.pk, I0_TOKEN_ID), 200n * UNIT);
+    assert.equal(afterCancel.projectedState.tokens.has(tid), false);
+
+    // 5. LAUNCH behind a phase-2 BUY/SELL nonce on the launcher still unblocks a lower-pk same-block buyer!
+    const existingTokId = tid;
+    const stateWithExisting = confirmed; // launcher & buyer both hold existingTokId at nonce 1!
+    const launcherSell = signTx(stateWithExisting.chainId, {
+      type: 'SELL', from: launcher.pk, tokenId: existingTokId, tokIn: (100n * UNIT).toString(), minI0Out: '0', nonce: 2, fee: '0',
+    }, launcher.sk);
+    const launchBehindTrade = signTx(stateWithExisting.chainId, {
+      type: 'LAUNCH', from: launcher.pk, ticker: 'BEHIND', name: 'Behind Trade', artId: '', initialBuy: (5n * UNIT).toString(), nonce: 3, fee: '0',
+    }, launcher.sk);
+    const tidBehind = computeTokenId(stateWithExisting.chainId, launchBehindTrade);
+    const loBuyBehind = signTx(stateWithExisting.chainId, {
+      type: 'BUY', from: buyer.pk, tokenId: tidBehind, i0In: (5n * UNIT).toString(), minTokOut: '1', nonce: 2, fee: '0',
+    }, buyer.sk);
+    const behindRes = previewPending(stateWithExisting, [loBuyBehind, launcherSell, launchBehindTrade], GENESIS_BTC_H + 4, V1_TEST_PARAMS);
+    assert.equal(behindRes.accepted.length, 3, 'Lower-pk BUY must wait for launcher SELL -> LAUNCH instead of being dropped');
+    assert.deepEqual(behindRes.accepted.map((t) => t.type), ['SELL', 'LAUNCH', 'BUY']);
+    assert.ok(getBalance(behindRes.projectedState, buyer.pk, tidBehind) > 0n);
+
+    // 6. Same-block HTLC_LOCK -> HTLC_CLAIM settles even when claimer.pk < locker.pk!
+    const preimage = '33'.repeat(32);
+    const hashlock = sha256Hex(new Uint8Array(32).fill(0x33));
+    const lockTx = signTx(state.chainId, {
+      type: 'HTLC_LOCK', from: launcher.pk, recipient: buyer.pk, amount: (20n * UNIT).toString(),
+      hashlock, timeoutBtcHeight: GENESIS_BTC_H + 50, nonce: 1, fee: '0',
+    }, launcher.sk);
+    const sid = computeSwapId(state.chainId, launcher.pk, 1);
+    const claimTx = signTx(state.chainId, {
+      type: 'HTLC_CLAIM', from: buyer.pk, swapId: sid, preimage, nonce: 1, fee: '0',
+    }, buyer.sk);
+    const htlcRes = previewPending(state, [claimTx, lockTx], GENESIS_BTC_H + 3, V1_TEST_PARAMS);
+    assert.equal(htlcRes.accepted.length, 2, 'Same-block HTLC_CLAIM must wait for HTLC_LOCK even when claimer.pk < locker.pk');
+    assert.deepEqual(htlcRes.accepted.map((t) => t.type), ['HTLC_LOCK', 'HTLC_CLAIM']);
+    assert.equal(getBalance(htlcRes.projectedState, buyer.pk, I0_TOKEN_ID), 220n * UNIT);
+    const { next: htlcConfirmed } = mineBlock(state, { miner: miner.pk, txs: htlcRes.accepted, btcHeight: GENESIS_BTC_H + 3 });
+    assert.equal(getBalance(htlcConfirmed, buyer.pk, I0_TOKEN_ID), 220n * UNIT);
+
+    // 7. Zero-padded initialBuy ("00") behind a phase-2 HTLC_LOCK derives exact consensus tokenId and unblocks lower-pk BUY!
+    const zpLock = signTx(state.chainId, {
+      type: 'HTLC_LOCK', from: launcher.pk, recipient: buyer.pk, amount: (10n * UNIT).toString(),
+      hashlock, timeoutBtcHeight: GENESIS_BTC_H + 50, nonce: 1, fee: '0',
+    }, launcher.sk);
+    const zpLaunch = signTx(state.chainId, {
+      type: 'LAUNCH', from: launcher.pk, ticker: 'ZPAD', name: 'Zero Padded', artId: '',
+      initialBuy: '00', nonce: 2, fee: '0',
+    }, launcher.sk);
+    const zpTid = computeTokenId(state.chainId, zpLaunch);
+    const zpBuy = signTx(state.chainId, {
+      type: 'BUY', from: buyer.pk, tokenId: zpTid, i0In: (5n * UNIT).toString(), minTokOut: '1', nonce: 1, fee: '0',
+    }, buyer.sk);
+    const zpRes = previewPending(state, [zpBuy, zpLock, zpLaunch], GENESIS_BTC_H + 3, V1_TEST_PARAMS);
+    assert.equal(zpRes.accepted.length, 3, 'Lower-pk BUY must wait for LOCK -> zero-padded LAUNCH');
+    assert.deepEqual(zpRes.accepted.map((t) => t.type), ['HTLC_LOCK', 'LAUNCH', 'BUY']);
+    const { next: zpConfirmed } = mineBlock(state, { miner: miner.pk, txs: zpRes.accepted, btcHeight: GENESIS_BTC_H + 3 });
+    assert.ok(getBalance(zpConfirmed, buyer.pk, zpTid) > 0n);
+  });
+
+  it('resolvePendingMempool keeps HTLC_LOCK in phase 2 so a lower-pk BUY credits creator royalties before creator HTLC_LOCK', () => {
+    const miner = keyFor(93);
+    const u1 = keyFor(94);
+    const u2 = keyFor(95);
+    const [buyer, creator] = u1.pk < u2.pk ? [u1, u2] : [u2, u1];
+    assert.ok(buyer.pk < creator.pk);
+
+    let state = createGenesisState(GENESIS_ID, V1_TEST_PARAMS, GENESIS_BTC_H);
+    state = mineBlock(state, { miner: miner.pk, btcHeight: GENESIS_BTC_H + 1 }).next;
+    const fundTxs = [
+      signTx(state.chainId, { type: 'TRANSFER', from: miner.pk, to: creator.pk, tokenId: I0_TOKEN_ID, amount: (50n * UNIT).toString(), nonce: 1, fee: '0' }, miner.sk),
+      signTx(state.chainId, { type: 'TRANSFER', from: miner.pk, to: buyer.pk, tokenId: I0_TOKEN_ID, amount: (200n * UNIT).toString(), nonce: 2, fee: '0' }, miner.sk),
+    ];
+    state = mineBlock(state, { miner: miner.pk, txs: fundTxs, btcHeight: GENESIS_BTC_H + 2 }).next;
+
+    const launchTx = signTx(state.chainId, {
+      type: 'LAUNCH', from: creator.pk, ticker: 'ROY1', name: 'Royalty Token', artId: '', initialBuy: '0', nonce: 1, fee: '0',
+    }, creator.sk);
+    const tokId = computeTokenId(state.chainId, launchTx);
+    state = mineBlock(state, { miner: miner.pk, txs: [launchTx], btcHeight: GENESIS_BTC_H + 3 }).next;
+
+    const creatorBal = getBalance(state, creator.pk, I0_TOKEN_ID);
+    const hashlock = sha256Hex(new Uint8Array(32).fill(0x44));
+    const feeBuy = signTx(state.chainId, {
+      type: 'BUY', from: buyer.pk, tokenId: tokId, i0In: (100n * UNIT).toString(), minTokOut: '1', nonce: 1, fee: '0',
+    }, buyer.sk);
+    const lockUsingRoyalty = signTx(state.chainId, {
+      type: 'HTLC_LOCK', from: creator.pk, recipient: buyer.pk, amount: (creatorBal + 1n).toString(),
+      hashlock, timeoutBtcHeight: GENESIS_BTC_H + 50, nonce: 2, fee: '0',
+    }, creator.sk);
+    const res = previewPending(state, [lockUsingRoyalty, feeBuy], GENESIS_BTC_H + 4, V1_TEST_PARAMS);
+    assert.equal(res.accepted.length, 2, 'Lower-pk BUY must credit creator fee before higher-pk creator HTLC_LOCK');
+    assert.deepEqual(res.accepted.map((t) => t.type), ['BUY', 'HTLC_LOCK']);
+    const { next: confirmed } = mineBlock(state, { miner: miner.pk, txs: res.accepted, btcHeight: GENESIS_BTC_H + 4 });
+    assert.equal(confirmed.htlcs.size, 1);
+  });
 });

@@ -1293,6 +1293,9 @@
         return { ok: false, reason: 'Invalid tokenId' };
       }
       if (tx.type === 'TRANSFER' && !E.isValidTokenId(tx.tokenId)) return { ok: false, reason: 'Invalid tokenId' };
+      if ((tx.type === 'LAUNCH' || tx.type === 'BUY' || tx.type === 'SELL') && typeof E.parseReferrerFields === 'function') {
+        try { E.parseReferrerFields(tx, PARAMS); } catch { return { ok: false, reason: 'Invalid referral fee fields' }; }
+      }
       const curNonce = s.accounts.get(tx.from)?.nonce ?? 0;
       if (tx.nonce <= curNonce) return { ok: false, reason: 'Nonce already confirmed on chain' };
       if (tx.nonce > curNonce + 8) {
@@ -1877,6 +1880,12 @@
       return { totalFee: PARAMS.launchFee, protocolFee: 0n, minerFee: PARAMS.launchFee };
     }
 
+    function tradeFeeSplitCompat(grossI0, refBps = ACTIVE_REFERRER?.refFeeBps ?? 0) {
+      if (typeof E.splitTradeFee === 'function') return E.splitTradeFee(grossI0, PARAMS, refBps);
+      const totalFee = (grossI0 * PARAMS.tradeFeeBps) / PARAMS.bpsDenom;
+      return { totalFee, totalBaseFee: totalFee, protocolFee: 0n, creatorFee: 0n, minerFee: totalFee, referrerFee: 0n, netI0: grossI0 - totalFee };
+    }
+
     // Backwards-compatible Launch metadata validation (rejects extended fields if pinned to legacy v1 G_rules!)
     function validateLaunchMetaCompat({ ticker, name, artId, desc = '', web = '', x = '' }, params) {
       if (!RULES_SUPPORT_LAUNCH_META && (desc || web || x)) {
@@ -1962,11 +1971,7 @@
         : `${fmtI0(lf.minerFee)} MN`;
       const fs = feeSplitPct();
       const ibVal = draft.initRes.ok ? draft.initRes.value : 0n;
-      const ibSplit = ibVal > 0n
-        ? (typeof E.splitTradeFee === 'function'
-            ? E.splitTradeFee(ibVal, PARAMS, ACTIVE_REFERRER?.refFeeBps ?? 0)
-            : (() => { const f = (ibVal * PARAMS.tradeFeeBps) / PARAMS.bpsDenom; return { totalFee: f, netI0: ibVal - f }; })())
-        : null;
+      const ibSplit = ibVal > 0n ? tradeFeeSplitCompat(ibVal) : null;
       const rows = [
         el('div', { class: 'kv' }, el('span', null, 'RESOLVED ART ID'), draft.artRes.ok
           ? el('strong', { class: 'cyan', id: 'launch-review-art' }, draft.artRes.artId)
@@ -1977,7 +1982,7 @@
         ibSplit
           ? el('div', { class: 'kv' },
               el('span', null, `INITIAL BUY FEE (${fs.totalPct}%: ${fs.label})`),
-              el('strong', null, `${fmtI0(ibSplit.totalFee)} I0 -> ${fmtI0(ibSplit.netI0)} I0 NET TO CURVE`))
+              el('strong', null, `${formatBaseUnitsExact(ibSplit.totalFee)} I0 -> ${formatBaseUnitsExact(ibSplit.netI0)} I0 NET TO CURVE`))
           : null,
         el('div', { class: 'kv' }, el('span', null, 'CREATOR ROYALTY'), el('strong', { class: 'ok' }, `${draft.creatorRoyaltyPct}% OF ALL TRADES FOREVER`)),
       ].filter(Boolean);
@@ -1996,10 +2001,7 @@
     }
 
     function computeBuyQuote(tok, i0In, slipRaw) {
-      const refBps = ACTIVE_REFERRER?.refFeeBps ?? 0;
-      const split = typeof E.splitTradeFee === 'function'
-        ? E.splitTradeFee(i0In, PARAMS, refBps)
-        : (() => { const fee = (i0In * PARAMS.tradeFeeBps) / PARAMS.bpsDenom; return { totalFee: fee, netI0: i0In - fee }; })();
+      const split = tradeFeeSplitCompat(i0In);
       const fee = split.totalFee;
       const netB = split.netI0;
       const estOut = (netB * tok.realTok) / (tok.virtualI0 + tok.realI0 + netB);
@@ -2011,10 +2013,7 @@
       const X = tok.virtualI0 + tok.realI0;
       const Y = tok.realTok;
       const grossI0 = (tokIn * X) / (Y + tokIn);
-      const refBps = ACTIVE_REFERRER?.refFeeBps ?? 0;
-      const split = typeof E.splitTradeFee === 'function'
-        ? E.splitTradeFee(grossI0, PARAMS, refBps)
-        : (() => { const fee = (grossI0 * PARAMS.tradeFeeBps) / PARAMS.bpsDenom; return { totalFee: fee, netI0: grossI0 - fee }; })();
+      const split = tradeFeeSplitCompat(grossI0);
       const fee = split.totalFee;
       const netI0 = split.netI0;
       const slip = parseSlippagePct(slipRaw);

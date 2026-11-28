@@ -658,12 +658,6 @@ export async function runMinerOnce(opts) {
     treasuryPubkey = t;
   }
   const baseParams = network === 'signet' ? V1_SIGNET_PARAMS : V1_TEST_PARAMS;
-  const params = {
-    ...baseParams,
-    ...(powBits !== undefined ? { powMinBits: powBits } : {}),
-    ...(cpInterval !== undefined ? { checkpointInterval: cpInterval } : {}),
-    ...(treasuryPubkey !== undefined ? { protocolTreasuryPubkey: treasuryPubkey } : {}),
-  };
 
   const hasCpFlag =
     'trusted-checkpoint-id' in opts ||
@@ -694,32 +688,52 @@ export async function runMinerOnce(opts) {
   const ordUrl = opts['ord-url'];
   const genesisId = opts.genesis;
 
-  // Verify & resolve protocolTreasuryPubkey from the pinned Genesis inscription before sync or mining!
-  let genesisDoc = null;
+  // Strictly load, parse, and validate the pinned Genesis inscription before sync or mining.
+  // Never fail open on HTTP errors, malformed JSON, wrong protocol/op/version/network, or bad treasury keys.
+  let rawGenesis;
   try {
-    const rawGenesis = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
-    const parsed = JSON.parse(rawGenesis.toString('utf8'));
-    if (parsed && typeof parsed === 'object' && parsed.p === 'eyezero' && parsed.op === 'genesis') {
-      genesisDoc = parsed;
-    }
+    rawGenesis = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
   } catch (err) {
-    // Allow minimal unit-test fixtures that omit /content/<genesisId> ONLY when no --treasury override was requested.
-    if (treasuryPubkey !== undefined) {
-      throw new Error(`Cannot verify --treasury without pinned Genesis JSON at /content/${genesisId}: ${err.message}`);
-    }
+    throw new Error(`Cannot load pinned Genesis inscription /content/${genesisId}: ${err.message}`);
   }
-  if (genesisDoc) {
-    const pinnedTreasury = genesisDoc.protocolTreasuryPubkey ?? null;
-    if (pinnedTreasury !== null && (typeof pinnedTreasury !== 'string' || !isValidXOnlyPubkey(pinnedTreasury))) {
-      throw new Error(`Invalid protocolTreasuryPubkey in Genesis inscription ${genesisId}: ${pinnedTreasury}`);
-    }
-    if (treasuryPubkey !== undefined && treasuryPubkey !== pinnedTreasury) {
-      throw new Error(
-        `--treasury (${treasuryPubkey}) conflicts with Genesis inscription protocolTreasuryPubkey (${pinnedTreasury ?? 'none'})`,
-      );
-    }
-    params.protocolTreasuryPubkey = pinnedTreasury;
+  let genesisDoc;
+  try {
+    genesisDoc = JSON.parse(rawGenesis.toString('utf8'));
+  } catch (err) {
+    throw new Error(`Invalid JSON in pinned Genesis inscription ${genesisId}: ${err.message}`);
   }
+  if (
+    !genesisDoc ||
+    typeof genesisDoc !== 'object' ||
+    Array.isArray(genesisDoc) ||
+    genesisDoc.p !== 'eyezero' ||
+    genesisDoc.op !== 'genesis' ||
+    genesisDoc.v !== 1 ||
+    genesisDoc.network !== network
+  ) {
+    throw new Error(
+      `Invalid Genesis inscription ${genesisId}: expected {p:"eyezero", v:1, op:"genesis", network:"${network}"}`,
+    );
+  }
+  const hasGenesisTreasury =
+    Object.prototype.hasOwnProperty.call(genesisDoc, 'protocolTreasuryPubkey') &&
+    genesisDoc.protocolTreasuryPubkey !== null &&
+    genesisDoc.protocolTreasuryPubkey !== undefined;
+  const pinnedTreasury = hasGenesisTreasury ? genesisDoc.protocolTreasuryPubkey : null;
+  if (pinnedTreasury !== null && (typeof pinnedTreasury !== 'string' || !isValidXOnlyPubkey(pinnedTreasury))) {
+    throw new Error(`Invalid protocolTreasuryPubkey in Genesis inscription ${genesisId}: ${pinnedTreasury}`);
+  }
+  if (treasuryPubkey !== undefined && treasuryPubkey !== pinnedTreasury) {
+    throw new Error(
+      `--treasury (${treasuryPubkey}) conflicts with Genesis inscription protocolTreasuryPubkey (${pinnedTreasury ?? 'none'})`,
+    );
+  }
+  const params = Object.freeze({
+    ...baseParams,
+    ...(powBits !== undefined ? { powMinBits: powBits } : {}),
+    ...(cpInterval !== undefined ? { checkpointInterval: cpInterval } : {}),
+    protocolTreasuryPubkey: pinnedTreasury,
+  });
   const candidateTips = [opts.tip ?? genesisId];
   if (typeof opts['tip-hints'] === 'string') {
     for (const t of opts['tip-hints'].split(',')) {

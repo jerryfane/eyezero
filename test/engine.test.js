@@ -815,6 +815,9 @@ describe('Signet production parameters and inscription build CLI', () => {
       if (req.url === '/r/blockhash/250000') return res.end(JSON.stringify(fakeBlockHash(250_000)));
       if (req.url === '/r/blockhash/250001') return res.end(JSON.stringify(fakeBlockHash(250_001)));
       if (req.url === `/r/inscription/${signetGenesis}`) return res.end(JSON.stringify({ height: 250_000, number: 499 }));
+      if (req.url === `/content/${signetGenesis}`) {
+        return res.end(JSON.stringify({ p: 'eyezero', v: 1, op: 'genesis', network: 'signet' }));
+      }
       if (req.url === `/r/inscription/${sigBlk.block.id}`) return res.end(JSON.stringify({ height: 250_001, number: 500 }));
       if (req.url === `/content/${sigBlk.block.id}`) return res.end(JSON.stringify(sigBlk.block));
       if (req.url === `/r/inscription/${weakBlk.block.id}`) return res.end(JSON.stringify({ height: 250_001, number: 501 }));
@@ -1370,13 +1373,36 @@ describe('Signet production parameters and inscription build CLI', () => {
       assert.equal(raced.accepted[0].sig, validPendingBuy.sig);
     }
 
-    // 4b. getFeeSchedule returns unified single-source bps
-    const sched = getFeeSchedule(hybridParams, 25n);
+    // 4b. getFeeSchedule returns unified single-source bps and caches base validation per params object;
+    //     computeBlockTradeStats rejects malformed SELL referral fields consistently with settlement!
+    let treasuryReads = 0;
+    const probeParams = {
+      ...hybridParams,
+      get protocolTreasuryPubkey() {
+        treasuryReads += 1;
+        return treasury.pk;
+      },
+    };
+    const sched = getFeeSchedule(probeParams, 25n);
     assert.equal(sched.protocolBps, 50n);
     assert.equal(sched.creatorBps, 50n);
     assert.equal(sched.minerBps, 25n);
     assert.equal(sched.referrerBps, 25n);
     assert.equal(sched.totalTradeBps, 150n);
+    splitLaunchFee(probeParams);
+    splitTradeFee(100n * UNIT, probeParams, 25n);
+    splitTradeFee(50n * UNIT, probeParams, 50n);
+    assert.equal(treasuryReads, 1, 'Base fee schedule & treasury curve check must run once per params object');
+
+    const badNullSell = signTx(afterSell.chainId, {
+      type: 'SELL', from: trader.pk, tokenId: tokId, tokIn: (10n * UNIT).toString(), minI0Out: '0',
+      referrer: null, refFeeBps: null, nonce: 3, fee: '5000',
+    }, trader.sk);
+    assert.throws(
+      () => computeBlockTradeStats(afterSell, [badNullSell], hybridParams),
+      /non-null valid values/,
+      'computeBlockTradeStats must reject malformed SELL referral fields consistently with settlement',
+    );
 
     // 5. Build CLI pins --treasury into g-rules.js & genesis.json and --referrer/--ref-fee-bps into index.html,
     //    and rejects incompatible --rules-id combinations!
@@ -1402,14 +1428,26 @@ describe('Signet production parameters and inscription build CLI', () => {
       assert.ok(indexHtml.includes(`"referrer":"${referrer.pk}"`) && indexHtml.includes('"refFeeBps":25'));
 
       const fakeRulesId = 'aa'.repeat(32) + 'i0';
+      const fakeGenesisId = 'bb'.repeat(32) + 'i0';
       assert.throws(
         () => execFileSync(process.execPath, ['scripts/build-inscriptions.mjs', '--rules-id', fakeRulesId, '--out', tmpOut], { stdio: 'pipe' }),
         /Cannot combine --rules-id with demo mode/,
       );
       assert.throws(
-        () => execFileSync(process.execPath, ['scripts/build-inscriptions.mjs', '--network', 'signet', '--offline', '--treasury', treasury.pk, '--rules-id', fakeRulesId, '--out', tmpOut], { stdio: 'pipe' }),
+        () => execFileSync(process.execPath, ['scripts/build-inscriptions.mjs', '--network', 'signet', '--offline', '--rules-id', fakeRulesId, '--out', tmpOut], { stdio: 'pipe' }),
+        /Cannot use --rules-id without --genesis/,
+      );
+      assert.throws(
+        () => execFileSync(process.execPath, ['scripts/build-inscriptions.mjs', '--network', 'signet', '--offline', '--genesis', fakeGenesisId, '--treasury', treasury.pk, '--rules-id', fakeRulesId, '--out', tmpOut], { stdio: 'pipe' }),
         /Cannot combine --treasury with --rules-id/,
       );
+      // Pinning BOTH --genesis and --rules-id succeeds and removes any stale genesis.json so it cannot emit a mismatched Genesis!
+      execFileSync(
+        process.execPath,
+        ['scripts/build-inscriptions.mjs', '--network', 'signet', '--offline', '--genesis', fakeGenesisId, '--rules-id', fakeRulesId, '--out', tmpOut],
+        { stdio: 'pipe' },
+      );
+      assert.equal(existsSync(join(tmpOut, 'genesis.json')), false, 'Pinned --rules-id build must not emit a fresh genesis.json');
     } finally {
       rmSync(tmpOut, { recursive: true, force: true });
     }
@@ -1429,10 +1467,13 @@ describe('Signet production parameters and inscription build CLI', () => {
     }, miner.sk);
     const b2 = mineBlock(s, { miner: miner.pk, txs: [launchTx], btcHeight: 260_002, inscriptionNumber: 601, params: sigParams });
 
-    const genesisDoc = {
-      p: 'eyezero', v: 1, op: 'genesis', network: 'signet',
-      powMinBits: sigParams.powMinBits, retargetInterval: sigParams.retargetInterval, checkpointInterval: sigParams.checkpointInterval,
-      protocolTreasuryPubkey: treasury.pk,
+    let genesisResponse = {
+      status: 200,
+      body: JSON.stringify({
+        p: 'eyezero', v: 1, op: 'genesis', network: 'signet',
+        powMinBits: sigParams.powMinBits, retargetInterval: sigParams.retargetInterval, checkpointInterval: sigParams.checkpointInterval,
+        protocolTreasuryPubkey: treasury.pk,
+      }),
     };
     const srv = createServer((req, res) => {
       res.setHeader('content-type', 'application/json');
@@ -1441,7 +1482,10 @@ describe('Signet production parameters and inscription build CLI', () => {
       if (req.url === '/r/blockhash/260001') return res.end(JSON.stringify(fakeBlockHash(260_001)));
       if (req.url === '/r/blockhash/260002') return res.end(JSON.stringify(fakeBlockHash(260_002)));
       if (req.url === `/r/inscription/${signetGenesis}`) return res.end(JSON.stringify({ height: 260_000, number: 599 }));
-      if (req.url === `/content/${signetGenesis}`) return res.end(JSON.stringify(genesisDoc));
+      if (req.url === `/content/${signetGenesis}`) {
+        res.statusCode = genesisResponse.status;
+        return res.end(genesisResponse.body);
+      }
       if (req.url === `/r/inscription/${b1.block.id}`) return res.end(JSON.stringify({ height: 260_001, number: 600 }));
       if (req.url === `/content/${b1.block.id}`) return res.end(JSON.stringify(b1.block));
       if (req.url === `/r/inscription/${b2.block.id}`) return res.end(JSON.stringify({ height: 260_002, number: 601 }));
@@ -1462,6 +1506,24 @@ describe('Signet production parameters and inscription build CLI', () => {
         () => runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: b2.block.id, treasury: wrongTreasury.pk }),
         /conflicts with Genesis inscription protocolTreasuryPubkey/,
       );
+      // 4. Fail-closed on HTTP 503, malformed JSON, wrong op, wrong version, and wrong network (both with and without --treasury)!
+      for (const bad of [
+        { status: 503, body: 'unavailable', pat: /Cannot load pinned Genesis inscription/ },
+        { status: 200, body: '{not json', pat: /Invalid JSON in pinned Genesis inscription/ },
+        { status: 200, body: JSON.stringify({ p: 'eyezero', v: 1, op: 'not-genesis', network: 'signet' }), pat: /Invalid Genesis inscription/ },
+        { status: 200, body: JSON.stringify({ p: 'eyezero', v: 2, op: 'genesis', network: 'signet' }), pat: /Invalid Genesis inscription/ },
+        { status: 200, body: JSON.stringify({ p: 'eyezero', v: 1, op: 'genesis', network: 'regtest' }), pat: /Invalid Genesis inscription/ },
+      ]) {
+        genesisResponse = bad;
+        await assert.rejects(
+          () => runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: signetGenesis }),
+          bad.pat,
+        );
+        await assert.rejects(
+          () => runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: signetGenesis, treasury: treasury.pk }),
+          bad.pat,
+        );
+      }
     } finally {
       srv.close();
     }

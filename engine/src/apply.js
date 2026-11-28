@@ -832,7 +832,7 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
   }
 }
 
-function parseReferrerFields(tx, params = V1_MAINNET_PARAMS) {
+export function parseReferrerFields(tx, params = V1_MAINNET_PARAMS) {
   const hasRef = Object.prototype.hasOwnProperty.call(tx, 'referrer') && tx.referrer !== undefined;
   const hasBps = Object.prototype.hasOwnProperty.call(tx, 'refFeeBps') && tx.refFeeBps !== undefined;
   if (!hasRef && !hasBps) return { referrer: null, refFeeBps: 0n };
@@ -840,21 +840,22 @@ function parseReferrerFields(tx, params = V1_MAINNET_PARAMS) {
     throw new Error('tx.referrer and tx.refFeeBps must both be non-null valid values when present');
   }
   assertPubkey(tx.referrer, 'tx.referrer');
-  const maxRef = Number(params.maxReferrerFeeBps ?? 50n);
+  const maxRef = Number(getBaseFeeSchedule(params).maxReferrerFeeBps);
   if (!Number.isInteger(tx.refFeeBps) || tx.refFeeBps < 1 || tx.refFeeBps > maxRef) {
     throw new Error(`Invalid tx.refFeeBps: ${tx.refFeeBps} (must be integer 1..${maxRef})`);
   }
   return { referrer: tx.referrer, refFeeBps: BigInt(tx.refFeeBps) };
 }
 
-// Single validated source of truth for the Hybrid fee schedule (shared by settlement, quotes, and UI display).
-export function getFeeSchedule(params = V1_MAINNET_PARAMS, refFeeBps = 0n) {
-  const refBps = BigInt(refFeeBps ?? 0n);
-  const maxRef = params.maxReferrerFeeBps ?? 50n;
-  if (refBps < 0n || refBps > maxRef) {
-    throw new Error(`Invalid refFeeBps ${refBps} (must be 0..${maxRef})`);
+const baseFeeScheduleCache = new WeakMap();
+
+function getBaseFeeSchedule(params = V1_MAINNET_PARAMS) {
+  if (params && typeof params === 'object') {
+    const cached = baseFeeScheduleCache.get(params);
+    if (cached) return cached;
   }
-  const hasTreasury = typeof params.protocolTreasuryPubkey === 'string' && isValidXOnlyPubkey(params.protocolTreasuryPubkey);
+  const rawTreasury = params.protocolTreasuryPubkey;
+  const hasTreasury = typeof rawTreasury === 'string' && isValidXOnlyPubkey(rawTreasury);
   const protocolBps = hasTreasury ? (params.protocolFeeBps ?? 0n) : 0n;
   const creatorBps = params.creatorFeeBps ?? 50n;
   const minerBps = params.tradeFeeBps - protocolBps - creatorBps;
@@ -866,40 +867,59 @@ export function getFeeSchedule(params = V1_MAINNET_PARAMS, refFeeBps = 0n) {
   if (launchMinerBps < 0n) {
     throw new Error('Launch fee split exceeds bpsDenom');
   }
-  return {
+  const base = Object.freeze({
     hasTreasury,
-    treasuryPubkey: hasTreasury ? params.protocolTreasuryPubkey : null,
+    treasuryPubkey: hasTreasury ? rawTreasury : null,
     bpsDenom: params.bpsDenom,
     baseTradeBps: params.tradeFeeBps,
     protocolBps,
     creatorBps,
     minerBps,
-    referrerBps: refBps,
-    totalTradeBps: params.tradeFeeBps + refBps,
+    maxReferrerFeeBps: params.maxReferrerFeeBps ?? 50n,
     launchFee: params.launchFee,
     launchProtocolBps,
     launchMinerBps,
+  });
+  if (params && typeof params === 'object') baseFeeScheduleCache.set(params, base);
+  return base;
+}
+
+// Single validated source of truth for the Hybrid fee schedule (shared by settlement, quotes, and UI display).
+export function getFeeSchedule(params = V1_MAINNET_PARAMS, refFeeBps = 0n) {
+  const base = getBaseFeeSchedule(params);
+  const refBps = BigInt(refFeeBps ?? 0n);
+  if (refBps < 0n || refBps > base.maxReferrerFeeBps) {
+    throw new Error(`Invalid refFeeBps ${refBps} (must be 0..${base.maxReferrerFeeBps})`);
+  }
+  return {
+    ...base,
+    referrerBps: refBps,
+    totalTradeBps: base.baseTradeBps + refBps,
   };
 }
 
 // Hybrid launch fee split: 50% protocol treasury / 50% block miner (100% miner if protocolTreasuryPubkey is unset).
 export function splitLaunchFee(params = V1_MAINNET_PARAMS) {
-  const sched = getFeeSchedule(params, 0n);
-  const protocolFee = sched.launchProtocolBps > 0n
-    ? (sched.launchFee * sched.launchProtocolBps) / sched.bpsDenom
+  const base = getBaseFeeSchedule(params);
+  const protocolFee = base.launchProtocolBps > 0n
+    ? (base.launchFee * base.launchProtocolBps) / base.bpsDenom
     : 0n;
-  const minerFee = sched.launchFee - protocolFee;
-  return { totalFee: sched.launchFee, protocolFee, minerFee };
+  const minerFee = base.launchFee - protocolFee;
+  return { totalFee: base.launchFee, protocolFee, minerFee };
 }
 
 // Shared hybrid fee split & uniform batch clearing arithmetic (single source of truth for settlement, UI quotes, and OHLC stats).
 export function splitTradeFee(grossI0, params = V1_MAINNET_PARAMS, refFeeBps = 0n) {
-  const sched = getFeeSchedule(params, refFeeBps);
-  const totalBaseFee = (grossI0 * sched.baseTradeBps) / sched.bpsDenom;
-  const protocolFee = sched.protocolBps > 0n ? (grossI0 * sched.protocolBps) / sched.bpsDenom : 0n;
-  const creatorFee = (grossI0 * sched.creatorBps) / sched.bpsDenom;
+  const base = getBaseFeeSchedule(params);
+  const refBps = BigInt(refFeeBps ?? 0n);
+  if (refBps < 0n || refBps > base.maxReferrerFeeBps) {
+    throw new Error(`Invalid refFeeBps ${refBps} (must be 0..${base.maxReferrerFeeBps})`);
+  }
+  const totalBaseFee = (grossI0 * base.baseTradeBps) / base.bpsDenom;
+  const protocolFee = base.protocolBps > 0n ? (grossI0 * base.protocolBps) / base.bpsDenom : 0n;
+  const creatorFee = (grossI0 * base.creatorBps) / base.bpsDenom;
   const minerFee = totalBaseFee - protocolFee - creatorFee;
-  const referrerFee = sched.referrerBps > 0n ? (grossI0 * sched.referrerBps) / sched.bpsDenom : 0n;
+  const referrerFee = refBps > 0n ? (grossI0 * refBps) / base.bpsDenom : 0n;
   const totalFee = totalBaseFee + referrerFee;
   return { totalFee, totalBaseFee, protocolFee, creatorFee, minerFee, referrerFee, netI0: grossI0 - totalFee };
 }
@@ -937,28 +957,29 @@ export function computeBlockTradeStats(prevState, txs, params = V1_MAINNET_PARAM
   };
   for (const tx of txs || []) {
     if (tx.type === 'LAUNCH') {
+      const ref = parseReferrerFields(tx, params);
       const tid = computeTokenId(prevState.chainId, tx);
       if (!preTokens.has(tid)) {
         preTokens.set(tid, { virtualI0: params.virtualI0, realI0: 0n, realTok: params.initialTokSupply });
       }
       const initialBuy = BigInt(tx.initialBuy || '0');
       if (initialBuy > 0n) {
-        const ref = parseReferrerFields(tx, params);
         const { netI0: netB } = splitTradeFee(initialBuy, params, ref.refFeeBps);
         const b = getBatch(tid);
         b.grossBuyI0 += initialBuy;
         b.netBuyI0 += netB;
       }
     } else if (tx.type === 'BUY' && preTokens.has(tx.tokenId)) {
+      const ref = parseReferrerFields(tx, params);
       const i0In = BigInt(tx.i0In || '0');
       if (i0In > 0n) {
-        const ref = parseReferrerFields(tx, params);
         const { netI0: netB } = splitTradeFee(i0In, params, ref.refFeeBps);
         const b = getBatch(tx.tokenId);
         b.grossBuyI0 += i0In;
         b.netBuyI0 += netB;
       }
     } else if (tx.type === 'SELL' && preTokens.has(tx.tokenId)) {
+      parseReferrerFields(tx, params);
       const tokIn = BigInt(tx.tokIn || '0');
       if (tokIn > 0n) getBatch(tx.tokenId).sells.push(tokIn);
     }

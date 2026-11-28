@@ -106,6 +106,11 @@ function parseBuildArgs(argv) {
   if (opts.network === 'demo' && 'rules-id' in opts) {
     throw new Error('Cannot combine --rules-id with demo mode: demo blocks are generated from the local engine bundle');
   }
+  if ('rules-id' in opts && !('genesis' in opts)) {
+    throw new Error(
+      'Cannot use --rules-id without --genesis: refusing to emit a new genesis.json that cannot be verified against an external rules inscription',
+    );
+  }
   if ('treasury' in opts && 'rules-id' in opts) {
     throw new Error(
       'Cannot combine --treasury with --rules-id: --rules-id imports an already-inscribed g-rules.js whose treasury cannot be modified locally',
@@ -255,24 +260,31 @@ const filesManifest = {
 };
 
 if (!isDemo) {
-  // Emit canonical Genesis JSON for Signet inscription!
-  const genesisObj = {
-    p: 'eyezero',
-    v: 1,
-    op: 'genesis',
-    network: opts.network,
-    powMinBits: V1_SIGNET_PARAMS.powMinBits,
-    retargetInterval: V1_SIGNET_PARAMS.retargetInterval,
-    checkpointInterval: V1_SIGNET_PARAMS.checkpointInterval,
-    ...(treasuryPubkey ? { protocolTreasuryPubkey: treasuryPubkey } : {}),
-  };
-  const genesisOut = JSON.stringify(genesisObj);
-  writeFileSync(join(OUT, 'genesis.json'), genesisOut, 'utf8');
-  filesManifest['genesis.json'] = { id: opts.genesis ?? null, role: 'asset', compress: null };
+  const emitLocalGenesis = !opts['rules-id'];
+  let genesisOut = null;
+  if (emitLocalGenesis) {
+    // Emit canonical Genesis JSON for Signet inscription when generating fresh consensus rules.
+    const genesisObj = {
+      p: 'eyezero',
+      v: 1,
+      op: 'genesis',
+      network: opts.network,
+      powMinBits: V1_SIGNET_PARAMS.powMinBits,
+      retargetInterval: V1_SIGNET_PARAMS.retargetInterval,
+      checkpointInterval: V1_SIGNET_PARAMS.checkpointInterval,
+      ...(treasuryPubkey ? { protocolTreasuryPubkey: treasuryPubkey } : {}),
+    };
+    genesisOut = JSON.stringify(genesisObj);
+    writeFileSync(join(OUT, 'genesis.json'), genesisOut, 'utf8');
+    filesManifest['genesis.json'] = { id: opts.genesis ?? null, role: 'asset', compress: null };
+  } else {
+    // Remove any stale genesis.json when targeting an already-inscribed external rules + genesis pair.
+    rmSync(join(OUT, 'genesis.json'), { force: true });
+  }
   writeFileSync(join(OUT, 'ordstudio.json'), JSON.stringify({ ordstudio: 1, files: filesManifest }, null, 2), 'utf8');
 
   const report = [
-    ['genesis.json', genesisOut],
+    ...(emitLocalGenesis ? [['genesis.json', genesisOut]] : []),
     ...(emitLocalEntmootCfg ? [['entmoot-config.json', entmootCfgOut]] : []),
     ['entmoot-lite.js', entmootOut],
     ['g-rules.js', rulesOut],
@@ -495,6 +507,7 @@ writeFileSync(
   'utf8',
 );
 writeFileSync(join(OUT, 'ordstudio.json'), JSON.stringify({ ordstudio: 1, files: filesManifest }, null, 2), 'utf8');
+mkdirSync(join(ROOT, 'dist'), { recursive: true });
 writeFileSync(join(ROOT, 'dist', 'chain-overrides.json'), JSON.stringify(overrides, null, 2), 'utf8');
 
 console.log(

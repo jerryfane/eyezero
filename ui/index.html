@@ -1270,11 +1270,13 @@
       return max + 1;
     }
 
-    // Automatically bump fee by 1 base unit if reusing a nonce slot occupied by a previously dropped tx
-    // (e.g., a same-block BUY dropped after the creator RBF-canceled their LAUNCH), so every peer & miner replaces it cleanly.
-    function feeForNonce(pk, nonce) {
+    // Automatically bump fee by 1 base unit if reusing/replacing an occupied nonce slot
+    // (including dropped same-block BUYs or explicit RBF CANCELs), so every peer & miner replaces it cleanly.
+    function feeForNonce(pk, nonce, minExistingFee = null) {
       const existing = pendingBySlot.get(`${pk}:${nonce}`);
-      return existing ? (existing.fee + 1n).toString() : '0';
+      let base = existing ? existing.fee : null;
+      if (minExistingFee !== null && (base === null || minExistingFee > base)) base = minExistingFee;
+      return base !== null ? (base + 1n).toString() : '0';
     }
 
     function validatePendingTxAdmission(rawTx) {
@@ -2231,7 +2233,7 @@
             style: 'height:21px;padding:0 6px;font-size:10px;color:var(--bad)',
             onclick: async () => {
               try {
-                const nextFee = (BigInt(tx.fee || '0') + 1000n).toString();
+                const nextFee = feeForNonce(activePersona.pk, tx.nonce, BigInt(tx.fee || '0'));
                 const cancelTx = E.signTx(s.chainId, { type: 'CANCEL', from: activePersona.pk, nonce: tx.nonce, fee: nextFee }, activePersona.sk);
                 const live = await broadcastTx(cancelTx);
                 showMsg('action-msg', `Replaced nonce ${tx.nonce} with CANCEL${live ? ' (gossiped over Entmoot)' : ''}`, 'ok-b');
@@ -2781,7 +2783,8 @@
                 try {
                   const preimage = preInput.value.trim().toLowerCase();
                   if (!HEX64_RE.test(preimage)) throw new Error('Preimage S must be 64 lowercase hex chars');
-                  const tx = E.signTx(s.chainId, { type: 'HTLC_CLAIM', from: activePersona.pk, swapId: h.id, preimage, nonce: nextNonceFor(activePersona.pk), fee: '0' }, activePersona.sk);
+                  const nonce = nextNonceFor(activePersona.pk);
+                  const tx = E.signTx(s.chainId, { type: 'HTLC_CLAIM', from: activePersona.pk, swapId: h.id, preimage, nonce, fee: feeForNonce(activePersona.pk, nonce) }, activePersona.sk);
                   await broadcastTx(tx);
                   showMsg('action-msg', `Signed HTLC_CLAIM for ${shortId(h.id)}`, 'ok-b');
                 } catch (err) { showMsg('action-msg', `Claim error: ${err.message}`, 'err-b'); }
@@ -3008,7 +3011,7 @@
             style: 'height:21px;padding:0 7px;font-size:10px;color:var(--bad);border-color:rgba(242,85,107,0.45)',
             onclick: async () => {
               try {
-                const nextFee = (BigInt(pendLaunchTx.fee || '0') + 1000n).toString();
+                const nextFee = feeForNonce(activePersona.pk, pendLaunchTx.nonce, BigInt(pendLaunchTx.fee || '0'));
                 const cancelTx = E.signTx(s.chainId, { type: 'CANCEL', from: activePersona.pk, nonce: pendLaunchTx.nonce, fee: nextFee }, activePersona.sk);
                 const live = await broadcastTx(cancelTx);
                 showMsg('action-msg', `Canceled pending LAUNCH $${selTok.ticker} (nonce ${pendLaunchTx.nonce} replaced via RBF)${live ? ' -> gossiped over Entmoot' : ''}`, 'ok-b');
@@ -3674,9 +3677,10 @@
       try {
         const s = activeState();
         const demoMiner = PERSONAS.find((p) => p.id === 'miner');
+        const nonce = nextNonceFor(demoMiner.pk);
         const tx = E.signTx(s.chainId, {
           type: 'TRANSFER', from: demoMiner.pk, to: localWallet.pk, tokenId: 0,
-          amount: (100n * UNIT).toString(), nonce: nextNonceFor(demoMiner.pk), fee: '0',
+          amount: (100n * UNIT).toString(), nonce, fee: feeForNonce(demoMiner.pk, nonce),
         }, demoMiner.sk);
         await broadcastTx(tx);
         activePersona = localWallet;

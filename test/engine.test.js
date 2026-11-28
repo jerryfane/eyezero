@@ -1182,5 +1182,41 @@ describe('Signet production parameters and inscription build CLI', () => {
     assert.equal(afterCancel.dropped[0].tx.sig, buyTx.sig);
     assert.equal(getBalance(afterCancel.projectedState, buyer.pk, I0_TOKEN_ID), 200n * UNIT);
     assert.equal(afterCancel.projectedState.tokens.has(tid), false);
+
+    // 5. LAUNCH behind a phase-2 BUY/SELL nonce on the launcher still unblocks a lower-pk same-block buyer!
+    const existingTokId = tid;
+    const stateWithExisting = confirmed; // launcher & buyer both hold existingTokId at nonce 1!
+    const launcherSell = signTx(stateWithExisting.chainId, {
+      type: 'SELL', from: launcher.pk, tokenId: existingTokId, tokIn: (100n * UNIT).toString(), minI0Out: '0', nonce: 2, fee: '0',
+    }, launcher.sk);
+    const launchBehindTrade = signTx(stateWithExisting.chainId, {
+      type: 'LAUNCH', from: launcher.pk, ticker: 'BEHIND', name: 'Behind Trade', artId: '', initialBuy: (5n * UNIT).toString(), nonce: 3, fee: '0',
+    }, launcher.sk);
+    const tidBehind = computeTokenId(stateWithExisting.chainId, launchBehindTrade);
+    const loBuyBehind = signTx(stateWithExisting.chainId, {
+      type: 'BUY', from: buyer.pk, tokenId: tidBehind, i0In: (5n * UNIT).toString(), minTokOut: '1', nonce: 2, fee: '0',
+    }, buyer.sk);
+    const behindRes = previewPending(stateWithExisting, [loBuyBehind, launcherSell, launchBehindTrade], GENESIS_BTC_H + 4, V1_TEST_PARAMS);
+    assert.equal(behindRes.accepted.length, 3, 'Lower-pk BUY must wait for launcher SELL -> LAUNCH instead of being dropped');
+    assert.deepEqual(behindRes.accepted.map((t) => t.type), ['SELL', 'LAUNCH', 'BUY']);
+    assert.ok(getBalance(behindRes.projectedState, buyer.pk, tidBehind) > 0n);
+
+    // 6. Same-block HTLC_LOCK -> HTLC_CLAIM settles even when claimer.pk < locker.pk!
+    const preimage = '33'.repeat(32);
+    const hashlock = sha256Hex(new Uint8Array(32).fill(0x33));
+    const lockTx = signTx(state.chainId, {
+      type: 'HTLC_LOCK', from: launcher.pk, recipient: buyer.pk, amount: (20n * UNIT).toString(),
+      hashlock, timeoutBtcHeight: GENESIS_BTC_H + 50, nonce: 1, fee: '0',
+    }, launcher.sk);
+    const sid = computeSwapId(state.chainId, launcher.pk, 1);
+    const claimTx = signTx(state.chainId, {
+      type: 'HTLC_CLAIM', from: buyer.pk, swapId: sid, preimage, nonce: 1, fee: '0',
+    }, buyer.sk);
+    const htlcRes = previewPending(state, [claimTx, lockTx], GENESIS_BTC_H + 3, V1_TEST_PARAMS);
+    assert.equal(htlcRes.accepted.length, 2, 'Same-block HTLC_CLAIM must wait for HTLC_LOCK even when claimer.pk < locker.pk');
+    assert.deepEqual(htlcRes.accepted.map((t) => t.type), ['HTLC_LOCK', 'HTLC_CLAIM']);
+    assert.equal(getBalance(htlcRes.projectedState, buyer.pk, I0_TOKEN_ID), 220n * UNIT);
+    const { next: htlcConfirmed } = mineBlock(state, { miner: miner.pk, txs: htlcRes.accepted, btcHeight: GENESIS_BTC_H + 3 });
+    assert.equal(getBalance(htlcConfirmed, buyer.pk, I0_TOKEN_ID), 220n * UNIT);
   });
 });

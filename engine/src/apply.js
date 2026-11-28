@@ -464,30 +464,76 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null }
     }
     if (contig.length > 0) queues.push({ sender, list: contig, idx: 0 });
   }
+  // Pre-index same-block token (LAUNCH) and HTLC (HTLC_LOCK) creators across all contiguous queues.
+  const knownTokens = new Set(state.tokens.keys());
+  const knownHtlcs = new Set(state.htlcs.keys());
+  const pendingTokenCreators = new Set();
+  const pendingHtlcCreators = new Set();
+  for (const q of queues) {
+    for (const tx of q.list) {
+      if (tx.type === 'LAUNCH') {
+        try {
+          const tid = computeTokenId(state.chainId, tx);
+          if (!knownTokens.has(tid)) pendingTokenCreators.add(tid);
+        } catch {}
+      } else if (tx.type === 'HTLC_LOCK') {
+        const sid = computeSwapId(state.chainId, tx.from, tx.nonce);
+        if (!knownHtlcs.has(sid)) pendingHtlcCreators.add(sid);
+      }
+    }
+  }
+  const isTxReady = (tx) => {
+    if (
+      (tx.type === 'BUY' || tx.type === 'SELL' || (tx.type === 'TRANSFER' && tx.tokenId !== I0_TOKEN_ID))
+      && !knownTokens.has(tx.tokenId)
+      && pendingTokenCreators.has(tx.tokenId)
+    ) {
+      return false;
+    }
+    if (
+      (tx.type === 'HTLC_CLAIM' || tx.type === 'HTLC_REFUND')
+      && !knownHtlcs.has(tx.swapId)
+      && pendingHtlcCreators.has(tx.swapId)
+    ) {
+      return false;
+    }
+    return true;
+  };
   // Deterministic dependency-aware drain (ties broken by sender pubkey, never violating per-sender nonce order):
-  //   phase 0: funding / state setup & cancels (TRANSFER, CANCEL, HTLC_CLAIM, HTLC_REFUND)
-  //   phase 1: LAUNCH (so newly created tokenIds exist before any same-block BUY regardless of pubkey order)
-  //   phase 2: trades & locks (BUY, SELL, HTLC_LOCK)
-  const txPhase = (type) => {
-    if (type === 'LAUNCH') return 1;
-    if (type === 'BUY' || type === 'SELL' || type === 'HTLC_LOCK') return 2;
+  //   - Never emit a BUY/SELL/token-TRANSFER before a queued LAUNCH that creates its tokenId,
+  //     nor an HTLC_CLAIM/REFUND before a queued HTLC_LOCK that creates its swapId.
+  //   - Among ready heads: phase 0 (TRANSFER/CANCEL/ready HTLC_CLAIM/REFUND) -> phase 1 (LAUNCH/HTLC_LOCK) -> phase 2 (BUY/SELL).
+  const readyPhase = (type) => {
+    if (type === 'LAUNCH' || type === 'HTLC_LOCK') return 1;
+    if (type === 'BUY' || type === 'SELL') return 2;
     return 0;
   };
   const selected = [];
   while (true) {
     let bestQ = null;
     let bestPhase = 3;
+    let fallbackQ = null;
     for (const q of queues) {
       if (q.idx >= q.list.length) continue;
-      const p = txPhase(q.list[q.idx].type);
+      if (!fallbackQ) fallbackQ = q;
+      const head = q.list[q.idx];
+      if (!isTxReady(head)) continue;
+      const p = readyPhase(head.type);
       if (p < bestPhase) {
         bestPhase = p;
         bestQ = q;
         if (bestPhase === 0) break;
       }
     }
-    if (!bestQ) break;
-    selected.push(bestQ.list[bestQ.idx++]);
+    const chosen = bestQ ?? fallbackQ;
+    if (!chosen) break;
+    const tx = chosen.list[chosen.idx++];
+    selected.push(tx);
+    if (tx.type === 'LAUNCH') {
+      try { knownTokens.add(computeTokenId(state.chainId, tx)); } catch {}
+    } else if (tx.type === 'HTLC_LOCK') {
+      knownHtlcs.add(computeSwapId(state.chainId, tx.from, tx.nonce));
+    }
   }
   return selected;
 }

@@ -1145,6 +1145,7 @@
     let ordBtcHeight = 924_110;
     let ordTipId = null;
     let ordConfirmationVerified = false;
+    let ordGenesisConfirmationVerified = false;
     let pinnedTrustedCheckpoint = null;
     const contentBodyCache = new Map();
     const verifiedBlockTxidsCache = new Map();
@@ -1542,6 +1543,7 @@
       const genesisMeta = await fetchJson(`/r/inscription/${genesisId}`);
       if (!Number.isInteger(genesisMeta?.height) || genesisMeta.height < 1) throw new Error('Genesis inscription unconfirmed on ord');
       await verifyMembershipInActiveBlock(genesisId, genesisMeta);
+      const genesisConfirmationVerified = confirmationVerified;
 
       let replayParams = BASE_PARAMS;
       let genesisDoc = null;
@@ -1628,7 +1630,7 @@
         contentBodyCache.set(blk.id, blkBody);
         blocks.push({ block: blk, meta });
       }
-      return { state: s, bootState, blocks, ohlcMap, launchMap, genesisBtcHeight: genesisMeta.height, confirmationVerified, genesisDoc, params: replayParams };
+      return { state: s, bootState, blocks, ohlcMap, launchMap, genesisBtcHeight: genesisMeta.height, confirmationVerified, genesisConfirmationVerified, genesisDoc, params: replayParams };
     }
 
     function updateSyncPill() {
@@ -1665,6 +1667,7 @@
                 ordOhlcByToken = rechecked.ohlcMap;
                 ordLaunchHeightByToken = rechecked.launchMap;
                 ordConfirmationVerified = rechecked.confirmationVerified;
+                ordGenesisConfirmationVerified = rechecked.genesisConfirmationVerified;
                 incumbentValid = true;
                 if (ordConfirmationVerified !== prevConf) { updateSyncPill(); renderAll(); }
               } catch (incErr) {
@@ -1681,6 +1684,7 @@
               ordLaunchHeightByToken = candidate.launchMap;
               ordGenesisBtcHeight = candidate.genesisBtcHeight;
               ordConfirmationVerified = candidate.confirmationVerified;
+              ordGenesisConfirmationVerified = candidate.genesisConfirmationVerified;
               if (candidate.params) PARAMS = candidate.params;
               if (candidate.genesisDoc) verifiedGenesisDoc = candidate.genesisDoc;
               ordTipId = tipId;
@@ -1801,6 +1805,7 @@
         ordLaunchHeightByToken = res.launchMap;
         ordGenesisBtcHeight = res.genesisBtcHeight;
         ordConfirmationVerified = res.confirmationVerified;
+        ordGenesisConfirmationVerified = res.genesisConfirmationVerified;
         if (res.params) PARAMS = res.params;
         if (res.genesisDoc) verifiedGenesisDoc = res.genesisDoc;
         ordTipId = tipInfo.tipId;
@@ -3244,7 +3249,7 @@
       if (inspectedHeight === 'genesis' && verifiedGenesisDoc) {
         const genProvenance = isSimulatedView()
           ? 'DEMO SANDBOX · SCHEMA OK'
-          : ordConfirmationVerified
+          : ordGenesisConfirmationVerified
             ? 'ORD HOST · TXID MERKLE OK · SCHEMA OK'
             : 'UNVERIFIED HOST · SCHEMA OK';
         $('block-json-title').textContent = `GENESIS I0 SPEC (${genProvenance})`;

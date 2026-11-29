@@ -1697,7 +1697,23 @@ describe('Signet production parameters and inscription build CLI', () => {
     const genCommitTxid = 'cc'.repeat(32);
     const genRevealTxid = customGenesisId.slice(0, 64);
     const genBlockHash = fakeBlockHash(300_000);
+    const bodylessEnv = Buffer.concat([
+      Buffer.from([0x00, 0x63, 0x03]),
+      Buffer.from('ord', 'ascii'),
+      Buffer.from([0x01, 0x01, 0x0a]),
+      Buffer.from('text/plain', 'ascii'),
+      Buffer.from([0x68]),
+    ]);
+    const bodylessThenGenTapscript = Buffer.concat([bodylessEnv, genTapscript]);
+    const bodylessLeafHash = taggedHash('TapLeaf', new Uint8Array([0xc0]), encodeVarInt(bodylessThenGenTapscript.length), bodylessThenGenTapscript);
+    const bodylessTweaked = taprootTweakPubkey(genInternalKey, bodylessLeafHash);
+    const bodylessControlBlock = Buffer.concat([Buffer.from([0xc0 | bodylessTweaked.parity]), Buffer.from(genInternalKey)]);
+    const multiInCommitTxid = 'dd'.repeat(32);
+    const bodylessCommitTxid = 'ee'.repeat(32);
+    const multiInGenesisId = '00000000000000000000000000000000000000000000000000000000000000bbi0';
+    const bodylessGenesisTxid = '00000000000000000000000000000000000000000000000000000000000000cc';
     let serveTamperedGenesis = false;
+    let genesisContentFetches = 0;
     const rpcOrdSrv = createServer((req, res) => {
       if (req.method === 'POST') {
         const parts = [];
@@ -1723,11 +1739,51 @@ describe('Signet production parameters and inscription build CLI', () => {
               error: null,
             }));
           }
-          if (body.method === 'getrawtransaction' && body.params[0] === genCommitTxid) {
+          if (body.method === 'getrawtransaction' && body.params[0] === multiInGenesisId.slice(0, 64)) {
             return res.end(JSON.stringify({
               result: {
-                txid: genCommitTxid,
+                txid: multiInGenesisId.slice(0, 64),
+                confirmations: 5,
+                blockhash: genBlockHash,
+                vin: [
+                  // vin[0]: P2WPKH key-spend (33-byte compressed pubkey starting with 0x02, zero envelopes)
+                  { txid: '11'.repeat(32), vout: 0, txinwitness: ['3044' + '00'.repeat(69), '02' + '22'.repeat(32)] },
+                  // vin[1]: P2TR script-path reveal containing Genesis envelope i0
+                  { txid: multiInCommitTxid, vout: 0, txinwitness: [genTapscript.toString('hex'), genControlBlock.toString('hex')] },
+                ],
+              },
+              error: null,
+            }));
+          }
+          if (body.method === 'getrawtransaction' && body.params[0] === bodylessGenesisTxid) {
+            return res.end(JSON.stringify({
+              result: {
+                txid: bodylessGenesisTxid,
+                confirmations: 5,
+                blockhash: genBlockHash,
+                vin: [{
+                  txid: bodylessCommitTxid,
+                  vout: 0,
+                  txinwitness: [bodylessThenGenTapscript.toString('hex'), bodylessControlBlock.toString('hex')],
+                }],
+              },
+              error: null,
+            }));
+          }
+          if (body.method === 'getrawtransaction' && (body.params[0] === genCommitTxid || body.params[0] === multiInCommitTxid)) {
+            return res.end(JSON.stringify({
+              result: {
+                txid: body.params[0],
                 vout: [{ scriptPubKey: { type: 'witness_v1_taproot', hex: `5120${bytesToHex(genTweaked.xOnly)}` } }],
+              },
+              error: null,
+            }));
+          }
+          if (body.method === 'getrawtransaction' && body.params[0] === bodylessCommitTxid) {
+            return res.end(JSON.stringify({
+              result: {
+                txid: bodylessCommitTxid,
+                vout: [{ scriptPubKey: { type: 'witness_v1_taproot', hex: `5120${bytesToHex(bodylessTweaked.xOnly)}` } }],
               },
               error: null,
             }));
@@ -1739,13 +1795,18 @@ describe('Signet production parameters and inscription build CLI', () => {
       res.setHeader('content-type', 'application/json');
       if (req.url === '/r/blockheight') return res.end('300000');
       if (req.url === '/r/blockhash/300000') return res.end(JSON.stringify(genBlockHash));
-      if (req.url === `/r/inscription/${customGenesisId}`) return res.end(JSON.stringify({ height: 300_000, number: 699 }));
-      if (req.url === `/content/${customGenesisId}`) return res.end(serveTamperedGenesis ? tamperedGenBytes : trueGenBytes);
+      if (req.url.startsWith('/r/inscription/')) return res.end(JSON.stringify({ height: 300_000, number: 699 }));
+      if (req.url.startsWith('/content/')) {
+        genesisContentFetches += 1;
+        return res.end(serveTamperedGenesis ? tamperedGenBytes : trueGenBytes);
+      }
       res.statusCode = 404; res.end('not found');
     });
     await new Promise((r) => rpcOrdSrv.listen(0, '127.0.0.1', r));
     try {
       const baseUrl = `http://127.0.0.1:${rpcOrdSrv.address().port}`;
+      // Simple i0 authenticates once (single /content fetch, no duplicate RPC pass)
+      genesisContentFetches = 0;
       const rpcOk = await runMinerOnce({
         network: 'regtest', 'sync-only': true,
         'ord-url': baseUrl, 'rpc-url': baseUrl,
@@ -1753,6 +1814,31 @@ describe('Signet production parameters and inscription build CLI', () => {
       });
       assert.equal(rpcOk.height, 0);
       assert.equal(rpcOk.trustModel, 'bitcoind-rpc-verified-p2tr-envelope');
+      assert.equal(genesisContentFetches, 1, 'Authenticated Genesis must be fetched once per sync');
+
+      // Multi-input reveal (Genesis in vin[1] after P2WPKH vin[0]) resolves tx-wide index i0 cleanly!
+      const multiInOk = await runMinerOnce({
+        network: 'regtest', 'sync-only': true,
+        'ord-url': baseUrl, 'rpc-url': baseUrl,
+        genesis: multiInGenesisId, tip: multiInGenesisId,
+      });
+      assert.equal(multiInOk.height, 0);
+
+      // Bodyless envelope #0 followed by Genesis envelope #1: i0 MUST be rejected, i1 MUST succeed!
+      await assert.rejects(
+        () => runMinerOnce({
+          network: 'regtest', 'sync-only': true,
+          'ord-url': baseUrl, 'rpc-url': baseUrl,
+          genesis: `${bodylessGenesisTxid}i0`, tip: `${bodylessGenesisTxid}i0`,
+        }),
+        /envelope #0 has no body/,
+      );
+      const bodylessI1Ok = await runMinerOnce({
+        network: 'regtest', 'sync-only': true,
+        'ord-url': baseUrl, 'rpc-url': baseUrl,
+        genesis: `${bodylessGenesisTxid}i1`, tip: `${bodylessGenesisTxid}i1`,
+      });
+      assert.equal(bodylessI1Ok.height, 0);
 
       serveTamperedGenesis = true;
       await assert.rejects(
@@ -1813,7 +1899,9 @@ describe('Signet production parameters and inscription build CLI', () => {
     const randInt = (min, max) => min + (nextRand() % (max - min + 1));
     const networks = ['mainnet', 'signet', 'regtest', 'testnet', 'testnet4', 'demo'];
 
-    // 150 randomized valid Genesis configurations round-trip identically
+    // 150 randomized valid Genesis configurations round-trip identically, AND each distinct generated
+    // document fails closed when mutated with a seeded invalid field/boundary!
+    const validGeneratedDocs = [];
     for (let i = 0; i < 150; i++) {
       const net = networks[i % networks.length];
       const protocolFeeBps = BigInt(randInt(0, 200));
@@ -1847,6 +1935,7 @@ describe('Signet production parameters and inscription build CLI', () => {
         protocolTreasuryPubkey: i % 2 === 0 ? treasury.pk : null,
       });
       const built = buildGenesisDoc(net, p);
+      validGeneratedDocs.push(built);
       const { params: decoded } = parseGenesisDoc(JSON.parse(JSON.stringify(built)), { expectedNetwork: net, baseParams: p });
       assert.deepEqual(decoded, p);
       assert.ok(blockRewardForHeight(1, decoded) > 0n);
@@ -1856,7 +1945,7 @@ describe('Signet production parameters and inscription build CLI', () => {
       assert.equal(tf.protocolFee + tf.creatorFee + tf.minerFee + tf.referrerFee, tf.totalFee);
     }
 
-    // Explicit lower & upper boundary table + 150 seeded randomized malformed Genesis documents MUST fail closed
+    // Explicit lower & upper boundary table + 150 distinct mutated generated documents MUST fail closed
     const baseDoc = buildGenesisDoc('signet', V1_SIGNET_PARAMS);
     const boundaryMutations = [
       ['extra top-level field', (m) => { m.extraField = 1; }],
@@ -1889,11 +1978,11 @@ describe('Signet production parameters and inscription build CLI', () => {
       mutate(m);
       assert.throws(() => parseGenesisDoc(m), `Boundary mutation "${label}" must fail closed`);
     }
-    for (let i = 0; i < 150; i++) {
-      const m = JSON.parse(JSON.stringify(baseDoc));
+    for (let i = 0; i < validGeneratedDocs.length; i++) {
+      const m = JSON.parse(JSON.stringify(validGeneratedDocs[i]));
       const [, mutate] = boundaryMutations[randInt(0, boundaryMutations.length - 1)];
       mutate(m);
-      assert.throws(() => parseGenesisDoc(m), `Seeded mutation #${i} must fail closed`);
+      assert.throws(() => parseGenesisDoc(m), `Mutated generated doc #${i} must fail closed`);
     }
   });
 });

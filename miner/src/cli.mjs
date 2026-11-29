@@ -203,7 +203,7 @@ function cmpBytesLex(a, b) {
 }
 
 // Decode Bitcoin script instructions matching rust-bitcoin Script::instructions() (enforce_minimal = false).
-// Stops cleanly on truncated push data and returns all valid instructions decoded before the error.
+// Returns null if any push instruction is truncated so Ord's from_tapscript drops the whole input (0 envelopes).
 function parseScriptInstructions(script) {
   const out = [];
   let i = 0;
@@ -212,27 +212,27 @@ function parseScriptInstructions(script) {
     if (op === 0x00) {
       out.push({ kind: 'push', data: Buffer.alloc(0) });
     } else if (op >= 0x01 && op <= 0x4b) {
-      if (i + op > script.length) break;
+      if (i + op > script.length) return null;
       out.push({ kind: 'push', data: Buffer.from(script.subarray(i, i + op)) });
       i += op;
     } else if (op === 0x4c) {
-      if (i + 1 > script.length) break;
+      if (i + 1 > script.length) return null;
       const len = script[i++];
-      if (i + len > script.length) break;
+      if (i + len > script.length) return null;
       out.push({ kind: 'push', data: Buffer.from(script.subarray(i, i + len)) });
       i += len;
     } else if (op === 0x4d) {
-      if (i + 2 > script.length) break;
+      if (i + 2 > script.length) return null;
       const len = script[i] | (script[i + 1] << 8);
       i += 2;
-      if (i + len > script.length) break;
+      if (i + len > script.length) return null;
       out.push({ kind: 'push', data: Buffer.from(script.subarray(i, i + len)) });
       i += len;
     } else if (op === 0x4e) {
-      if (i + 4 > script.length) break;
+      if (i + 4 > script.length) return null;
       const len = (script[i] | (script[i + 1] << 8) | (script[i + 2] << 16) | (script[i + 3] << 24)) >>> 0;
       i += 4;
-      if (i + len > script.length) break;
+      if (i + len > script.length) return null;
       out.push({ kind: 'push', data: Buffer.from(script.subarray(i, i + len)) });
       i += len;
     } else if (op === 0x4f) {
@@ -247,12 +247,14 @@ function parseScriptInstructions(script) {
 }
 
 // Parse ALL Ordinals inscription envelopes from a witness script matching Ord 0.29.1 envelope.rs:
+//   - Drops the entire input (returns []) if any instruction fails to decode (ignore_unparsable_scripts).
 //   - Starts on any empty push (OP_0 or non-minimal OP_PUSHDATA* 0) followed by OP_IF and push "ord".
 //   - Accepts push bytes and pushnum opcodes (OP_1NEGATE, OP_1..OP_16) inside the envelope.
 //   - Drops any envelope containing any other non-push opcode before OP_ENDIF (does NOT assign it an index).
 //   - Counts bodyless valid envelopes ({ body: null }) so transaction-wide indexing matches Ord exactly.
 export function parseOrdEnvelopes(scriptBytes) {
   const insts = parseScriptInstructions(scriptBytes);
+  if (insts === null) return [];
   const ORD_TAG = Buffer.from('ord', 'ascii');
   const envelopes = [];
   let i = 0;

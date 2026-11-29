@@ -1730,6 +1730,9 @@ describe('Signet production parameters and inscription build CLI', () => {
       Buffer.from([0x00, 0x63, 0x03]), Buffer.from('ord', 'ascii'), Buffer.from([0x00, 0x51, 0x68]),
     ]);
     assert.deepEqual(parseOrdEnvelopes(pushnumScript), [{ body: Buffer.from([0x01]) }]);
+    //  d) Truncated trailing push drops the ENTIRE input (matching Ord 0.29.1 ignore_unparsable_scripts)
+    assert.deepEqual(parseOrdEnvelopes(Buffer.concat([bodylessEnv, Buffer.from([0x01])])), []);
+    assert.deepEqual(parseOrdEnvelopes(Buffer.concat([genTapscript, Buffer.from([0x50, 0x01])])), []);
 
     const multiInCommitTxid = 'dd'.repeat(32);
     const bodylessCommitTxid = 'ee'.repeat(32);

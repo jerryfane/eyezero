@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import {
+  MAX_GENESIS_REFERRER_FEE_BPS,
   UNIT,
   V1_DEMO_PARAMS,
   V1_SIGNET_PARAMS,
@@ -98,8 +99,9 @@ function parseBuildArgs(argv) {
     if (!isCanonicalPubkey(r)) throw new Error(`Invalid x-only pubkey for --referrer: ${opts.referrer}`);
     if (!/^\d+$/.test(opts['ref-fee-bps'])) throw new Error(`Invalid --ref-fee-bps: ${opts['ref-fee-bps']}`);
     const bps = Number(opts['ref-fee-bps']);
-    if (bps < 1 || bps > Number(V1_SIGNET_PARAMS.maxReferrerFeeBps)) {
-      throw new Error(`--ref-fee-bps must be 1..${V1_SIGNET_PARAMS.maxReferrerFeeBps}`);
+    const maxBps = 'rules-id' in opts ? MAX_GENESIS_REFERRER_FEE_BPS : Number(V1_SIGNET_PARAMS.maxReferrerFeeBps);
+    if (bps < 1 || bps > maxBps) {
+      throw new Error(`--ref-fee-bps must be 1..${maxBps}`);
     }
     opts.referrer = r;
     opts.refFeeBps = bps;

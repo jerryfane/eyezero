@@ -10,6 +10,7 @@ const CANONICAL_UINT_STR_RE = /^(?:0|[1-9]\d*)$/;
 
 export const GENESIS_NETWORKS = Object.freeze(['mainnet', 'signet', 'regtest', 'testnet', 'testnet4', 'demo']);
 const GENESIS_NETWORK_SET = new Set(GENESIS_NETWORKS);
+export const MAX_GENESIS_REFERRER_FEE_BPS = 1_000;
 
 const TOP_KEYS = Object.freeze([
   'p', 'v', 'op', 'network', 'token', 'consensus', 'fees', 'curve', 'protocolTreasuryPubkey',
@@ -27,30 +28,6 @@ const FEES_KEYS = Object.freeze([
   'protocolFeeBps', 'creatorFeeBps', 'maxReferrerFeeBps', 'bpsDenom',
 ]);
 const CURVE_KEYS = Object.freeze(['virtualI0', 'initialTokSupply']);
-
-export const GENESIS_PARAM_KEYS = Object.freeze([
-  'initialBlockReward',
-  'halvingInterval',
-  'maxHalvings',
-  'checkpointRewardNum',
-  'checkpointRewardDen',
-  'powMinBits',
-  'retargetInterval',
-  'targetBtcBlocksPerBlock',
-  'retargetClampNum',
-  'btcRefMaxLag',
-  'checkpointInterval',
-  'launchFee',
-  'launchProtocolFeeBps',
-  'tradeFeeBps',
-  'protocolFeeBps',
-  'creatorFeeBps',
-  'maxReferrerFeeBps',
-  'bpsDenom',
-  'virtualI0',
-  'initialTokSupply',
-  'protocolTreasuryPubkey',
-]);
 
 // Canonical lowercase 64-hex x-only secp256k1 pubkey predicate shared across all boundaries.
 export function isCanonicalPubkey(pk) {
@@ -108,6 +85,28 @@ export function defaultParamsForNetwork(network) {
   return V1_TEST_PARAMS;
 }
 
+function requireBigIntParam(val, field) {
+  if (typeof val !== 'bigint') {
+    throw new Error(`Invalid Genesis param ${field}: expected bigint, got ${typeof val}`);
+  }
+  return val;
+}
+
+function requireSafeIntFromBigIntParam(val, field) {
+  const n = requireBigIntParam(val, field);
+  if (n < 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`Invalid Genesis param ${field}: bigint out of safe integer range (${n})`);
+  }
+  return Number(n);
+}
+
+function requireSafeIntParam(val, field) {
+  if (typeof val !== 'number' || !Number.isSafeInteger(val)) {
+    throw new Error(`Invalid Genesis param ${field}: expected safe integer number, got ${typeof val}`);
+  }
+  return val;
+}
+
 // Build the canonical self-describing Genesis inscription JSON object from consensus parameters.
 export function buildGenesisDoc(network, params = defaultParamsForNetwork(network)) {
   if (typeof network !== 'string' || !GENESIS_NETWORK_SET.has(network)) {
@@ -127,32 +126,32 @@ export function buildGenesisDoc(network, params = defaultParamsForNetwork(networ
       name: 'eyezero',
       decimals: 8,
       premine: '0',
-      initialBlockReward: BigInt(params.initialBlockReward).toString(),
-      halvingInterval: Number(params.halvingInterval),
-      maxHalvings: Number(params.maxHalvings),
-      checkpointRewardNum: Number(params.checkpointRewardNum),
-      checkpointRewardDen: Number(params.checkpointRewardDen),
+      initialBlockReward: requireBigIntParam(params.initialBlockReward, 'initialBlockReward').toString(),
+      halvingInterval: requireSafeIntParam(params.halvingInterval, 'halvingInterval'),
+      maxHalvings: requireSafeIntParam(params.maxHalvings, 'maxHalvings'),
+      checkpointRewardNum: requireSafeIntFromBigIntParam(params.checkpointRewardNum, 'checkpointRewardNum'),
+      checkpointRewardDen: requireSafeIntFromBigIntParam(params.checkpointRewardDen, 'checkpointRewardDen'),
     },
     consensus: {
-      powMinBits: Number(params.powMinBits),
-      retargetInterval: Number(params.retargetInterval),
-      targetBtcBlocksPerBlock: Number(params.targetBtcBlocksPerBlock),
-      retargetClampNum: Number(params.retargetClampNum),
-      btcRefMaxLag: Number(params.btcRefMaxLag),
-      checkpointInterval: Number(params.checkpointInterval),
+      powMinBits: requireSafeIntParam(params.powMinBits, 'powMinBits'),
+      retargetInterval: requireSafeIntParam(params.retargetInterval, 'retargetInterval'),
+      targetBtcBlocksPerBlock: requireSafeIntFromBigIntParam(params.targetBtcBlocksPerBlock, 'targetBtcBlocksPerBlock'),
+      retargetClampNum: requireSafeIntFromBigIntParam(params.retargetClampNum, 'retargetClampNum'),
+      btcRefMaxLag: requireSafeIntParam(params.btcRefMaxLag, 'btcRefMaxLag'),
+      checkpointInterval: requireSafeIntParam(params.checkpointInterval, 'checkpointInterval'),
     },
     fees: {
-      launchFee: BigInt(params.launchFee).toString(),
-      launchProtocolFeeBps: Number(params.launchProtocolFeeBps),
-      tradeFeeBps: Number(params.tradeFeeBps),
-      protocolFeeBps: Number(params.protocolFeeBps),
-      creatorFeeBps: Number(params.creatorFeeBps),
-      maxReferrerFeeBps: Number(params.maxReferrerFeeBps),
-      bpsDenom: Number(params.bpsDenom),
+      launchFee: requireBigIntParam(params.launchFee, 'launchFee').toString(),
+      launchProtocolFeeBps: requireSafeIntFromBigIntParam(params.launchProtocolFeeBps, 'launchProtocolFeeBps'),
+      tradeFeeBps: requireSafeIntFromBigIntParam(params.tradeFeeBps, 'tradeFeeBps'),
+      protocolFeeBps: requireSafeIntFromBigIntParam(params.protocolFeeBps, 'protocolFeeBps'),
+      creatorFeeBps: requireSafeIntFromBigIntParam(params.creatorFeeBps, 'creatorFeeBps'),
+      maxReferrerFeeBps: requireSafeIntFromBigIntParam(params.maxReferrerFeeBps, 'maxReferrerFeeBps'),
+      bpsDenom: requireSafeIntFromBigIntParam(params.bpsDenom, 'bpsDenom'),
     },
     curve: {
-      virtualI0: BigInt(params.virtualI0).toString(),
-      initialTokSupply: BigInt(params.initialTokSupply).toString(),
+      virtualI0: requireBigIntParam(params.virtualI0, 'virtualI0').toString(),
+      initialTokSupply: requireBigIntParam(params.initialTokSupply, 'initialTokSupply').toString(),
     },
     protocolTreasuryPubkey: treasury,
   };
@@ -214,7 +213,7 @@ export function parseGenesisDoc(doc, { expectedNetwork = null, baseParams = null
   if (protocolFeeBps + creatorFeeBps > tradeFeeBps) {
     throw new Error('Invalid Genesis fees: protocolFeeBps + creatorFeeBps exceeds tradeFeeBps');
   }
-  const maxReferrerFeeBps = BigInt(parseStrictInt(doc.fees.maxReferrerFeeBps, 'fees.maxReferrerFeeBps', 0, 1_000));
+  const maxReferrerFeeBps = BigInt(parseStrictInt(doc.fees.maxReferrerFeeBps, 'fees.maxReferrerFeeBps', 0, MAX_GENESIS_REFERRER_FEE_BPS));
   if (tradeFeeBps + maxReferrerFeeBps >= bpsDenom) {
     throw new Error('Invalid Genesis fees: tradeFeeBps + maxReferrerFeeBps must be < bpsDenom');
   }
@@ -262,14 +261,4 @@ export function parseGenesisDoc(doc, { expectedNetwork = null, baseParams = null
   });
 
   return { doc, params };
-}
-
-export function assertParamsMatchGenesis(localParams, genesisParams) {
-  for (const key of GENESIS_PARAM_KEYS) {
-    if (localParams[key] !== genesisParams[key]) {
-      throw new Error(
-        `Consensus parameter "${key}" (${String(localParams[key])}) disagrees with pinned Genesis (${String(genesisParams[key])})`,
-      );
-    }
-  }
 }

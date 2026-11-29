@@ -3242,7 +3242,12 @@
         ? null
         : (blocksArr.find((e) => e.block.h === inspectedHeight) ?? blocksArr[blocksArr.length - 1]);
       if (inspectedHeight === 'genesis' && verifiedGenesisDoc) {
-        $('block-json-title').textContent = 'GENESIS I0 SPEC (ON-CHAIN)';
+        const genProvenance = isSimulatedView()
+          ? 'DEMO SANDBOX · SCHEMA OK'
+          : ordConfirmationVerified
+            ? 'ORD HOST · TXID MERKLE OK · SCHEMA OK'
+            : 'UNVERIFIED HOST · SCHEMA OK';
+        $('block-json-title').textContent = `GENESIS I0 SPEC (${genProvenance})`;
         $('block-json').textContent = JSON.stringify(verifiedGenesisDoc, null, 2);
       } else if (inspectedEntry) {
         const b = inspectedEntry.block;
@@ -3254,12 +3259,14 @@
       }
       $('inspect-genesis-btn').hidden = !verifiedGenesisDoc;
 
+      const cpMult = Number(PARAMS.checkpointRewardNum ?? 3n) / Number(PARAMS.checkpointRewardDen ?? 2n);
+      const cpBadgeLabel = `CP ${Number.isInteger(cpMult) ? cpMult : Number(cpMult.toFixed(2))}X`;
       $('block-list').replaceChildren(...[...blocksArr].reverse().map((entry) => {
         const b = entry.block;
         const badge = entry.simulated
           ? el('span', { class: 'tag warn' }, 'SIMULATED')
           : b.checkpoint
-            ? el('span', { class: 'tag cyan' }, 'CP 1.5X')
+            ? el('span', { class: 'tag cyan' }, cpBadgeLabel)
             : el('span', { class: `tag ${ordConfirmationVerified && !isSimulatedView() ? 'ok' : 'warn'}` }, ordConfirmationVerified && !isSimulatedView() ? 'MERKLE OK' : 'UNVERIFIED');
         return el('tr', {
           class: `clickable ${inspectedHeight === b.h ? 'selected' : ''}`,

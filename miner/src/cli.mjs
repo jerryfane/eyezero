@@ -116,9 +116,9 @@ Options:
   --entmoot-data <path>                Optional entmootd -data directory
   --txs-file <path>                    Optional JSON file of signed pending txs
   --recovery-dir <path>                Private directory for exclusive fsynced recovery JSON (default: ~/.eyezero-miner/recovery)
-  --pow-bits <n>                       Override PoW minimum bits (1..255)
-  --checkpoint-interval <n>            Override checkpoint interval (>= 1)
-  --treasury <64-hex>                  Protocol treasury BIP-340 x-only pubkey (must match pinned G_rules)
+  --pow-bits <n>                       Optional assertion matching Genesis consensus.powMinBits (1..255)
+  --checkpoint-interval <n>            Optional assertion matching Genesis consensus.checkpointInterval (>= 1)
+  --treasury <64-hex>                  Optional assertion matching Genesis protocolTreasuryPubkey
   --fee-rate <sat/vB>                  Bitcoin fee rate (default: 3)
   --wait-confirm                       Wait for ord confirmation before publishing #i0-blk hint to Entmoot
   --announce <block_id>                Verify an existing block is confirmed on ord and publish #i0-blk to Entmoot
@@ -238,11 +238,12 @@ function parseScriptOpcodes(script) {
   return ops;
 }
 
-// Extract the first Ordinals inscription envelope body from a Tapscript:
+// Extract the Nth (default 0) Ordinals inscription envelope body from a Tapscript:
 //   OP_0 (0x00) OP_IF (0x63) <"ord"> ... OP_0 (0x00) <body chunks...> OP_ENDIF (0x68)
-export function extractOrdEnvelopeBody(tapscriptBytes) {
+export function extractOrdEnvelopeBody(tapscriptBytes, envelopeIndex = 0) {
   const ops = parseScriptOpcodes(tapscriptBytes);
   const ORD_TAG = Buffer.from('ord', 'ascii');
+  let found = 0;
   for (let i = 0; i + 2 < ops.length; i++) {
     if (
       ops[i].op === 0x00 &&
@@ -267,7 +268,9 @@ export function extractOrdEnvelopeBody(tapscriptBytes) {
         j++;
       }
       if (j < ops.length && ops[j].op === 0x68 && inBody) {
-        return Buffer.concat(bodyChunks);
+        if (found === envelopeIndex) return Buffer.concat(bodyChunks);
+        found += 1;
+        i = j;
       }
     }
   }
@@ -275,22 +278,24 @@ export function extractOrdEnvelopeBody(tapscriptBytes) {
 }
 
 // Full cryptographic verification on bitcoind:
-//   1. Active-chain confirmation of revealTx at expectedBtcHeight + active-chain btcRef hash match.
+//   1. Active-chain confirmation of revealTx at expectedBtcHeight (+ optional active-chain btcRef hash match).
 //   2. Real P2TR prevout (`5120<Q>`) spent via BIP-341 Taproot script-path witness whose control block
 //      and tapscript cryptographically tweak to Q with matching parity.
 //   3. Ordinals envelope extracted from that committed tapscript matches expectedBodyBytes bit-for-bit!
 export async function verifyRevealOnBitcoind(
   rpcUrl,
   rpcAuth,
-  { revealTxid, expectedBodyBytes, expectedBtcHeight, expectedRefH, expectedRefHash },
+  { revealTxid, envelopeIndex = 0, expectedBodyBytes, expectedBtcHeight, expectedRefH, expectedRefHash },
 ) {
   if (!HEX64_RE.test(revealTxid)) throw new Error(`Invalid reveal txid: ${revealTxid}`);
 
-  const [revealTx, activeBlockHash, activeRefHash] = await Promise.all([
+  const rpcQueries = [
     rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [revealTxid, true]),
     rpcCall(rpcUrl, rpcAuth, 'getblockhash', [expectedBtcHeight]),
-    rpcCall(rpcUrl, rpcAuth, 'getblockhash', [expectedRefH]),
-  ]);
+  ];
+  const checkRef = expectedRefH !== undefined;
+  if (checkRef) rpcQueries.push(rpcCall(rpcUrl, rpcAuth, 'getblockhash', [expectedRefH]));
+  const [revealTx, activeBlockHash, activeRefHash] = await Promise.all(rpcQueries);
 
   if (!revealTx?.confirmations || revealTx.confirmations < 1) {
     throw new Error(`Reveal tx ${revealTxid} is not confirmed on active bitcoind chain`);
@@ -300,7 +305,7 @@ export async function verifyRevealOnBitcoind(
       `Reveal tx ${revealTxid} blockhash (${revealTx.blockhash}) does not match active chain block #${expectedBtcHeight} (${activeBlockHash})`,
     );
   }
-  if (String(activeRefHash).toLowerCase() !== expectedRefHash.toLowerCase()) {
+  if (checkRef && String(activeRefHash).toLowerCase() !== expectedRefHash.toLowerCase()) {
     throw new Error(`Active chain blockhash at #${expectedRefH} (${activeRefHash}) mismatches btcRef (${expectedRefHash})`);
   }
 
@@ -348,9 +353,9 @@ export async function verifyRevealOnBitcoind(
     throw new Error(`Reveal tx ${revealTxid} Taproot script-path commitment does not match P2TR prevout ${prevOutputKeyHex}`);
   }
 
-  const envelopeBody = extractOrdEnvelopeBody(tapscript);
+  const envelopeBody = extractOrdEnvelopeBody(tapscript, envelopeIndex);
   if (!envelopeBody) {
-    throw new Error(`Reveal tx ${revealTxid} committed tapscript contains no Ordinals inscription envelope`);
+    throw new Error(`Reveal tx ${revealTxid} committed tapscript contains no Ordinals inscription envelope #${envelopeIndex}`);
   }
   if (!envelopeBody.equals(expectedBodyBytes)) {
     throw new Error(`Reveal tx ${revealTxid} committed Taproot envelope bytes do not match ord /content payload`);
@@ -406,13 +411,13 @@ export async function syncChainFromOrd({
     throw new Error(`Genesis inscription ${genesisId} is unconfirmed or missing Bitcoin height`);
   }
   if (rpcUrl) {
-    const [gTx, gActiveHash] = await Promise.all([
-      rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [genesisId.slice(0, 64), true]),
-      rpcCall(rpcUrl, rpcAuth, 'getblockhash', [genesisMeta.height]),
-    ]);
-    if (!gTx?.confirmations || gTx.confirmations < 1 || gTx.blockhash !== gActiveHash) {
-      throw new Error(`Genesis inscription ${genesisId} is not confirmed on active bitcoind chain at #${genesisMeta.height}`);
-    }
+    const genesisBodyBytes = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
+    await verifyRevealOnBitcoind(rpcUrl, rpcAuth, {
+      revealTxid: genesisId.slice(0, 64),
+      envelopeIndex: Number(genesisId.slice(65)),
+      expectedBodyBytes: genesisBodyBytes,
+      expectedBtcHeight: genesisMeta.height,
+    });
   }
 
   const fetched = [];
@@ -692,13 +697,25 @@ export async function runMinerOnce(opts) {
     throw new Error(`Invalid --genesis inscription ID: ${genesisId}`);
   }
 
-  // Strictly load, parse, and validate the canonical Genesis inscription before sync or mining.
-  // All I0 monetary, PoW, fee, curve, and treasury consensus parameters come from Genesis JSON.
+  // Strictly load, authenticate (against active Bitcoin P2TR envelope when rpcUrl is set),
+  // and validate the canonical Genesis inscription BEFORE adopting any consensus parameters.
   let rawGenesis;
   try {
     rawGenesis = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
   } catch (err) {
     throw new Error(`Cannot load pinned Genesis inscription /content/${genesisId}: ${err.message}`);
+  }
+  if (opts['rpc-url']) {
+    const genesisMeta = await ordJson(ordUrl, `/r/inscription/${genesisId}`);
+    if (!Number.isInteger(genesisMeta?.height) || genesisMeta.height < 1) {
+      throw new Error(`Genesis inscription ${genesisId} is unconfirmed or missing Bitcoin height`);
+    }
+    await verifyRevealOnBitcoind(opts['rpc-url'], opts['rpc-auth'] ?? null, {
+      revealTxid: genesisId.slice(0, 64),
+      envelopeIndex: Number(genesisId.slice(65)),
+      expectedBodyBytes: rawGenesis,
+      expectedBtcHeight: genesisMeta.height,
+    });
   }
   let rawGenesisDoc;
   try {

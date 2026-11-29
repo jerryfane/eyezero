@@ -861,11 +861,9 @@ const FEE_SCHEDULE_KEYS = Object.freeze([
 
 function isImmutableDataParams(params) {
   if (!params || typeof params !== 'object' || !Object.isFrozen(params)) return false;
-  const proto = Object.getPrototypeOf(params);
-  if (proto !== Object.prototype && proto !== null) return false;
   for (const key of FEE_SCHEDULE_KEYS) {
     const desc = Object.getOwnPropertyDescriptor(params, key);
-    if (desc && (desc.get || desc.set)) return false;
+    if (!desc || !Object.prototype.hasOwnProperty.call(desc, 'value')) return false;
   }
   return true;
 }

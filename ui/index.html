@@ -1939,15 +1939,17 @@
     const xverseState = {
       connected: false,
       busy: false,
+      provider: null,
       network: null,
       paymentAddress: null,
       paymentPubkey: null,
       ordinalsAddress: null,
       ordinalsPubkey: null,
       lastTxid: null,
-      lastSwapId: null,
     };
+    const xverseFundedBySwap = new Map();
     let xverseBoundProvider = null;
+    let xverseUnsubs = [];
 
     function isInEmbeddedFrame() {
       try { return window.self !== window.top; } catch { return true; }
@@ -1966,6 +1968,7 @@
           p?.id === 'BitcoinProvider' ||
           /xverse/i.test(String(p?.name || ''))
         ));
+        if (entry?.provider && typeof entry.provider.request === 'function') return entry.provider;
         if (entry?.id && typeof entry.id === 'string') {
           const resolved = entry.id.split('.').reduce((acc, k) => acc?.[k], window);
           if (resolved && typeof resolved.request === 'function') return resolved;
@@ -1974,9 +1977,11 @@
       return null;
     }
 
-    async function xverseRpc(method, params = null) {
-      const prov = getXverseProvider();
-      if (!prov) return { ok: false, code: -1, message: 'Xverse browser extension not detected' };
+    async function xverseRpc(method, params = null, explicitProv = null) {
+      const prov = explicitProv || xverseState.provider || getXverseProvider();
+      if (!prov || typeof prov.request !== 'function') {
+        return { ok: false, code: -1, message: 'Xverse browser extension not detected' };
+      }
       try {
         const res = await prov.request(method, params);
         if (res && typeof res === 'object') {
@@ -2013,39 +2018,74 @@
       xverseState.ordinalsPubkey = typeof ord?.publicKey === 'string' ? ord.publicKey : null;
     }
 
+    function detachXverseListeners() {
+      for (const unsub of xverseUnsubs) {
+        try { if (typeof unsub === 'function') unsub(); } catch {}
+      }
+      xverseUnsubs = [];
+      xverseBoundProvider = null;
+    }
+
+    function resetXverseSession() {
+      detachXverseListeners();
+      xverseState.connected = false;
+      xverseState.provider = null;
+      xverseState.network = null;
+      xverseState.paymentAddress = null;
+      xverseState.paymentPubkey = null;
+      xverseState.ordinalsAddress = null;
+      xverseState.ordinalsPubkey = null;
+    }
+
     function bindXverseListeners(prov) {
       if (!prov || typeof prov.addListener !== 'function' || xverseBoundProvider === prov) return;
-      xverseBoundProvider = prov;
+      detachXverseListeners();
       const onNetChange = (ev) => {
+        if (!xverseState.connected || xverseState.provider !== prov) return;
         const nextNet = normalizeXverseNetwork(ev);
         if (nextNet) xverseState.network = nextNet;
-        if (xverseState.connected) {
-          xverseRpc('getAddresses', { purposes: ['payment', 'ordinals'] }).then((r) => {
-            if (r.ok) applyXverseAddresses(r.result?.addresses ?? r.result);
-            renderXverseUi();
-            if (ordState) renderAll();
-          }).catch(() => { renderXverseUi(); });
-        } else {
+        xverseRpc('getAddresses', { purposes: ['payment', 'ordinals'] }, prov).then((r) => {
+          if (!xverseState.connected || xverseState.provider !== prov) return;
+          if (r.ok) applyXverseAddresses(r.result?.addresses ?? r.result);
           renderXverseUi();
-        }
+          if (ordState) renderAll();
+        }).catch(() => { renderXverseUi(); });
       };
       const onAccChange = () => {
-        if (!xverseState.connected) return;
-        xverseRpc('getAddresses', { purposes: ['payment', 'ordinals'] }).then((r) => {
+        if (!xverseState.connected || xverseState.provider !== prov) return;
+        xverseRpc('getAddresses', { purposes: ['payment', 'ordinals'] }, prov).then((r) => {
+          if (!xverseState.connected || xverseState.provider !== prov) return;
           if (r.ok) applyXverseAddresses(r.result?.addresses ?? r.result);
           renderXverseUi();
           if (ordState) renderAll();
         }).catch(() => {});
       };
-      try {
-        prov.addListener({ eventName: 'networkChange', cb: onNetChange });
-        prov.addListener({ eventName: 'accountChange', cb: onAccChange });
-      } catch {
+      const onDisconnect = () => {
+        if (xverseState.provider !== prov) return;
+        resetXverseSession();
+        renderXverseUi();
+        if (ordState) renderAll();
+      };
+      const entries = [
+        ['networkChange', onNetChange],
+        ['accountChange', onAccChange],
+        ['accountDisconnected', onDisconnect],
+      ];
+      let boundAny = false;
+      for (const [eventName, cb] of entries) {
+        let unsub = null;
         try {
-          prov.addListener('networkChange', onNetChange);
-          prov.addListener('accountChange', onAccChange);
-        } catch {}
+          unsub = prov.addListener({ eventName, cb });
+          boundAny = true;
+        } catch {
+          try {
+            unsub = prov.addListener(eventName, cb);
+            boundAny = true;
+          } catch {}
+        }
+        if (typeof unsub === 'function') xverseUnsubs.push(unsub);
       }
+      if (boundAny) xverseBoundProvider = prov;
     }
 
     function desiredXverseNetwork() {
@@ -2058,7 +2098,7 @@
       const prov = getXverseProvider();
       if (!prov) {
         if (isInEmbeddedFrame()) {
-          if (!quiet) showMsg('action-msg', 'Xverse cannot inject inside an explorer iframe. Open EyeZero in a full browser tab (Wallet tab -> Open Full Page) to connect Xverse.', 'err-b');
+          if (!quiet) showMsg('action-msg', 'Xverse cannot inject inside an explorer iframe. Open EyeZero in a full browser tab (Wallet tab -> Copy Full-Tab URL) to connect Xverse.', 'err-b');
         } else if (!quiet) {
           showMsg('action-msg', 'Xverse extension not detected in this browser. Unlock or install Xverse and click Connect Xverse again.', 'err-b');
         }
@@ -2072,12 +2112,12 @@
           addresses: ['payment', 'ordinals'],
           message: 'Connect Xverse BTC wallet to EyeZero',
           network: targetNetwork,
-        });
+        }, prov);
         if (!res.ok && res.code === -32601) {
           res = await xverseRpc('getAddresses', {
             purposes: ['payment', 'ordinals'],
             message: 'Connect Xverse BTC wallet to EyeZero',
-          });
+          }, prov);
         }
         if (!res.ok) {
           if (!quiet) showMsg('action-msg', `Xverse connect failed: ${res.message}`, 'err-b');
@@ -2088,18 +2128,20 @@
         applyXverseAddresses(list);
         let netName = normalizeXverseNetwork(payload.network);
         if (!netName) {
-          const netRes = await xverseRpc('wallet_getNetwork', null);
+          const netRes = await xverseRpc('wallet_getNetwork', null, prov);
           if (netRes.ok) netName = normalizeXverseNetwork(netRes.result);
         }
+        const connected = Boolean(xverseState.paymentAddress || xverseState.ordinalsAddress);
         xverseState.network = netName;
-        xverseState.connected = Boolean(xverseState.paymentAddress || xverseState.ordinalsAddress);
-        bindXverseListeners(prov);
-        if (!quiet && xverseState.connected) {
+        xverseState.connected = connected;
+        xverseState.provider = connected ? prov : null;
+        if (connected) bindXverseListeners(prov);
+        if (!quiet && connected) {
           const addrPreview = shortId(xverseState.ordinalsAddress || xverseState.paymentAddress || '');
           const netWarn = netName && netName !== targetNetwork ? ` (currently on ${netName} - click Switch to ${targetNetwork})` : '';
           showMsg('action-msg', `Xverse connected (${netName || 'unknown network'} · ${addrPreview})${netWarn}`, netName === targetNetwork ? 'ok-b' : 'err-b');
         }
-        return xverseState.connected;
+        return connected;
       } finally {
         xverseState.busy = false;
         renderXverseUi();
@@ -2107,29 +2149,29 @@
       }
     }
 
-    async function switchXverseToSignet({ quiet = false } = {}) {
+    async function switchXverseNetwork(targetNetwork = desiredXverseNetwork(), { quiet = false } = {}) {
       if (xverseState.busy) return false;
-      const prov = getXverseProvider();
+      const prov = xverseState.provider || getXverseProvider();
       if (!prov) return false;
       xverseState.busy = true;
       renderXverseUi();
       try {
-        const ch = await xverseRpc('wallet_changeNetwork', { name: 'Signet' });
+        const ch = await xverseRpc('wallet_changeNetwork', { name: targetNetwork }, prov);
         if (!ch.ok) {
-          if (!quiet) showMsg('action-msg', `Could not switch Xverse to Signet: ${ch.message}. Switch manually in Xverse Settings -> Network -> Signet.`, 'err-b');
+          if (!quiet) showMsg('action-msg', `Could not switch Xverse to ${targetNetwork}: ${ch.message}. Switch manually in Xverse Settings -> Network -> ${targetNetwork}.`, 'err-b');
           return false;
         }
-        const netRes = await xverseRpc('wallet_getNetwork', null);
-        if (netRes.ok) xverseState.network = normalizeXverseNetwork(netRes.result);
-        const addrRes = await xverseRpc('getAddresses', { purposes: ['payment', 'ordinals'] });
+        const netRes = await xverseRpc('wallet_getNetwork', null, prov);
+        xverseState.network = netRes.ok ? normalizeXverseNetwork(netRes.result) : null;
+        const addrRes = await xverseRpc('getAddresses', { purposes: ['payment', 'ordinals'] }, prov);
         if (addrRes.ok) applyXverseAddresses(addrRes.result?.addresses ?? addrRes.result);
-        const onSignet = xverseState.network === 'Signet';
+        const matched = xverseState.network === targetNetwork;
         if (!quiet) {
-          showMsg('action-msg', onSignet
-            ? `Xverse switched to Signet (${shortId(xverseState.ordinalsAddress || xverseState.paymentAddress || '')})`
-            : `Xverse reports network ${xverseState.network || 'unknown'} (expected Signet).`, onSignet ? 'ok-b' : 'err-b');
+          showMsg('action-msg', matched
+            ? `Xverse switched to ${targetNetwork} (${shortId(xverseState.ordinalsAddress || xverseState.paymentAddress || '')})`
+            : `Xverse reports network ${xverseState.network || 'unknown'} (expected ${targetNetwork}).`, matched ? 'ok-b' : 'err-b');
         }
-        return onSignet;
+        return matched;
       } finally {
         xverseState.busy = false;
         renderXverseUi();
@@ -2139,18 +2181,14 @@
 
     async function disconnectXverse() {
       if (xverseState.busy) return;
+      const prov = xverseState.provider;
       xverseState.busy = true;
       try {
-        await xverseRpc('wallet_renouncePermissions', null);
+        if (prov) await xverseRpc('wallet_renouncePermissions', null, prov);
       } catch {}
-      xverseState.connected = false;
-      xverseState.network = null;
-      xverseState.paymentAddress = null;
-      xverseState.paymentPubkey = null;
-      xverseState.ordinalsAddress = null;
-      xverseState.ordinalsPubkey = null;
+      resetXverseSession();
       xverseState.lastTxid = null;
-      xverseState.lastSwapId = null;
+      xverseFundedBySwap.clear();
       xverseState.busy = false;
       renderXverseUi();
       if (ordState) renderAll();
@@ -2159,12 +2197,21 @@
 
     async function fundHtlcWithXverse({ address, amountSats, swapId, expectedNet }) {
       if (xverseState.busy) return;
+      if (swapId && xverseFundedBySwap.has(swapId)) {
+        showMsg('action-msg', `HTLC ${shortId(swapId)} was already funded via Xverse in this session (txid ${shortId(xverseFundedBySwap.get(swapId))}).`, 'ok-b');
+        return;
+      }
       if (expectedNet !== 'signet') {
         showMsg('action-msg', 'One-click Xverse funding is enabled for Bitcoin Signet only. Use bitcoin-cli for local Regtest.', 'err-b');
         return;
       }
-      if (typeof address !== 'string' || !/^tb1p[0-9a-z]{58}$/.test(address)) {
-        showMsg('action-msg', 'Invalid Signet Taproot HTLC address format.', 'err-b');
+      try {
+        const decoded = E.decodeSegwitAddress(address, 'signet');
+        if (decoded.witnessVersion !== 1 || decoded.program?.length !== 32) {
+          throw new Error('Not a P2TR Taproot address');
+        }
+      } catch {
+        showMsg('action-msg', 'Invalid Signet Taproot HTLC address format or checksum.', 'err-b');
         return;
       }
       if (!Number.isSafeInteger(amountSats) || amountSats < 546) {
@@ -2178,34 +2225,49 @@
           return;
         }
       }
+      const prov = xverseState.provider;
+      if (!prov) {
+        showMsg('action-msg', 'No bound Xverse wallet provider available.', 'err-b');
+        return;
+      }
       xverseState.busy = true;
       renderXverseUi();
       try {
-        let netRes = await xverseRpc('wallet_getNetwork', null);
-        let liveNet = netRes.ok ? normalizeXverseNetwork(netRes.result) : xverseState.network;
-        if (liveNet !== 'Signet') {
-          const ch = await xverseRpc('wallet_changeNetwork', { name: 'Signet' });
+        // Fail closed: require an authoritative live wallet_getNetwork === 'Signet' on this exact provider.
+        let netRes = await xverseRpc('wallet_getNetwork', null, prov);
+        let liveNet = netRes.ok ? normalizeXverseNetwork(netRes.result) : null;
+        if (netRes.ok && liveNet !== 'Signet') {
+          const ch = await xverseRpc('wallet_changeNetwork', { name: 'Signet' }, prov);
           if (ch.ok) {
-            netRes = await xverseRpc('wallet_getNetwork', null);
+            netRes = await xverseRpc('wallet_getNetwork', null, prov);
             liveNet = netRes.ok ? normalizeXverseNetwork(netRes.result) : null;
           }
         }
         xverseState.network = liveNet;
         if (liveNet !== 'Signet') {
-          showMsg('action-msg', `Refused BTC send: Xverse must be confirmed on Signet (active: ${liveNet || 'unknown'}). Switch Xverse to Signet and retry.`, 'err-b');
+          showMsg('action-msg', `Refused BTC send: Xverse must confirm active network is Signet (live check: ${liveNet || 'unverified'}). Switch Xverse to Signet and retry.`, 'err-b');
+          return;
+        }
+        const curState = activeState();
+        if (swapId && curState && !curState.htlcs.has(swapId)) {
+          showMsg('action-msg', `Refused BTC send: HTLC ${shortId(swapId)} is no longer active on-chain.`, 'err-b');
           return;
         }
         const txRes = await xverseRpc('sendTransfer', {
           recipients: [{ address, amount: amountSats }],
           broadcast: true,
-        });
+        }, prov);
         if (!txRes.ok) {
           showMsg('action-msg', `Xverse Signet send failed: ${txRes.message}`, 'err-b');
           return;
         }
-        const txid = txRes.result?.txid || '';
-        xverseState.lastTxid = txid || null;
-        xverseState.lastSwapId = swapId || null;
+        const txid = typeof txRes.result?.txid === 'string' ? txRes.result.txid.trim().toLowerCase() : '';
+        if (!HEX64_RE.test(txid)) {
+          showMsg('action-msg', 'Xverse sendTransfer did not return a valid 64-hex txid — check Xverse activity before retrying.', 'err-b');
+          return;
+        }
+        xverseState.lastTxid = txid;
+        if (swapId) xverseFundedBySwap.set(swapId, txid);
         showMsg('action-msg', `Signet HTLC funded via Xverse (${amountSats.toLocaleString()} sats -> ${shortId(address)} · txid ${shortId(txid)})`, 'ok-b');
       } finally {
         xverseState.busy = false;
@@ -2215,9 +2277,10 @@
     }
 
     function renderXverseUi() {
-      const prov = getXverseProvider();
+      const prov = xverseState.provider || getXverseProvider();
       const inFrame = isInEmbeddedFrame();
       const targetNet = desiredXverseNetwork();
+      const targetUpper = targetNet.toUpperCase();
       const netMatches = xverseState.network === targetNet;
       const pill = $('xverse-pill');
       if (pill) {
@@ -2241,11 +2304,12 @@
       if (swapBtn) {
         swapBtn.disabled = xverseState.busy;
         if (xverseState.connected) {
+          const activeNetUpper = String(xverseState.network || '?').toUpperCase();
           swapBtn.textContent = netMatches
-            ? `XVERSE SIGNET · ${shortId(xverseState.paymentAddress || xverseState.ordinalsAddress || '')}`
-            : `SWITCH XVERSE -> ${targetNet.toUpperCase()} (NOW ${String(xverseState.network || '?').toUpperCase()})`;
+            ? `XVERSE ${activeNetUpper} · ${shortId(xverseState.paymentAddress || xverseState.ordinalsAddress || '')}`
+            : `SWITCH XVERSE -> ${targetUpper} (NOW ${activeNetUpper})`;
         } else {
-          swapBtn.textContent = !prov && inFrame ? 'OPEN FULL PAGE FOR XVERSE' : `CONNECT XVERSE (${targetNet.toUpperCase()})`;
+          swapBtn.textContent = !prov && inFrame ? 'COPY FULL-TAB URL FOR XVERSE' : `CONNECT XVERSE (${targetUpper})`;
         }
       }
 
@@ -2258,7 +2322,7 @@
         const actions = [];
         if (xverseState.connected) {
           if (!netMatches) {
-            actions.push(el('button', { class: 'btn-pri cyan-f', style: 'height:26px;font-size:11px', disabled: xverseState.busy, onclick: () => switchXverseToSignet() }, 'SWITCH TO SIGNET'));
+            actions.push(el('button', { class: 'btn-pri cyan-f', style: 'height:26px;font-size:11px', disabled: xverseState.busy, onclick: () => switchXverseNetwork(targetNet) }, `SWITCH TO ${targetUpper}`));
           }
           actions.push(el('button', { class: 'btn-ghost', style: 'height:26px', disabled: xverseState.busy, onclick: () => disconnectXverse() }, 'DISCONNECT'));
         } else if (!prov && inFrame) {
@@ -2278,7 +2342,7 @@
           }, 'COPY FULL-TAB URL'));
           actions.push(el('button', { class: 'btn-ghost', style: 'height:26px', disabled: xverseState.busy, onclick: () => connectXverse() }, 'RETRY CONNECT'));
         } else {
-          actions.push(el('button', { class: 'btn-pri cyan-f', style: 'height:26px;font-size:11px', disabled: xverseState.busy, onclick: () => connectXverse() }, xverseState.busy ? 'CONNECTING...' : `CONNECT XVERSE (${targetNet.toUpperCase()})`));
+          actions.push(el('button', { class: 'btn-pri cyan-f', style: 'height:26px;font-size:11px', disabled: xverseState.busy, onclick: () => connectXverse() }, xverseState.busy ? 'CONNECTING...' : `CONNECT XVERSE (${targetUpper})`));
         }
 
         const bodyChildren = [];
@@ -2299,7 +2363,7 @@
         } else {
           const hint = !prov && inFrame
             ? 'Explorer preview iframes sandbox browser extensions. Open EyeZero directly in a top-level browser tab (/content/<id> or direct demo URL) to connect Xverse on Signet.'
-            : 'Connect Xverse on Bitcoin Signet to verify your BTC wallet and 1-click fund verified BTC <-> I0 Taproot HTLC escrows. Fast EyeZero L2 trades continue using your instant BIP-340 session key below.';
+            : `Connect Xverse on Bitcoin ${targetNet} to verify your BTC wallet and 1-click fund verified BTC <-> I0 Taproot HTLC escrows. Fast EyeZero L2 trades continue using your instant BIP-340 session key below.`;
           bodyChildren.push(el('div', { class: 'dim', style: 'font-size:11.5px' }, hint));
           if (!prov && inFrame) {
             bodyChildren.push(el('span', { class: 'code-box' }, location.href));
@@ -2309,7 +2373,7 @@
         card.replaceChildren(
           el('div', { class: 'pane-h' },
             el('div', { style: 'display:flex;align-items:center;gap:7px;flex-wrap:wrap' },
-              el('span', null, 'BITCOIN L1 WALLET (XVERSE · SIGNET)'),
+              el('span', null, `BITCOIN L1 WALLET (XVERSE · ${targetUpper})`),
               statusTag,
             ),
             el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' }, ...actions),
@@ -3347,15 +3411,16 @@
               const rawSats = bound.fill?.btcSats;
               const agreedSats = Number(rawSats);
               if (net === 'signet' && Number.isSafeInteger(agreedSats) && agreedSats >= 546 && String(agreedSats) === String(rawSats)) {
-                const isFundedHere = xverseState.lastSwapId === h.id && xverseState.lastTxid;
+                const fundedTxid = xverseFundedBySwap.get(h.id) || null;
                 card.appendChild(el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px' },
-                  el('button', {
-                    class: 'btn-pri cyan-f',
-                    style: 'height:26px;font-size:10.5px',
-                    disabled: xverseState.busy,
-                    onclick: () => fundHtlcWithXverse({ address: btcHtlc.address, amountSats: agreedSats, swapId: h.id, expectedNet: net }),
-                  }, xverseState.connected ? `FUND ${agreedSats.toLocaleString()} SATS WITH XVERSE (SIGNET)` : `CONNECT XVERSE & FUND ${agreedSats.toLocaleString()} SATS`),
-                  isFundedHere ? el('span', { class: 'tag ok num' }, `SENT · ${shortId(xverseState.lastTxid)}`) : null,
+                  fundedTxid
+                    ? el('span', { class: 'tag ok num' }, `SENT VIA XVERSE · ${shortId(fundedTxid)}`)
+                    : el('button', {
+                        class: 'btn-pri cyan-f',
+                        style: 'height:26px;font-size:10.5px',
+                        disabled: xverseState.busy,
+                        onclick: () => fundHtlcWithXverse({ address: btcHtlc.address, amountSats: agreedSats, swapId: h.id, expectedNet: net }),
+                      }, xverseState.connected ? `FUND ${agreedSats.toLocaleString()} SATS WITH XVERSE (SIGNET)` : `CONNECT XVERSE & FUND ${agreedSats.toLocaleString()} SATS`),
                 ));
               }
             } catch {}
@@ -3842,7 +3907,8 @@
     };
     $('swap-xverse-btn').onclick = () => {
       if (xverseState.connected) {
-        if (xverseState.network !== desiredXverseNetwork()) switchXverseToSignet();
+        const target = desiredXverseNetwork();
+        if (xverseState.network !== target) switchXverseNetwork(target);
         else setPage('wallet');
       } else if (!getXverseProvider() && isInEmbeddedFrame()) {
         setPage('wallet');
@@ -4449,7 +4515,6 @@
 
     renderXverseUi();
     window.addEventListener('load', () => renderXverseUi());
-    setTimeout(() => renderXverseUi(), 600);
     connectEntmoot();
     syncFromOrd();
   </script>

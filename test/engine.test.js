@@ -58,7 +58,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runMinerOnce, syncChainFromOrd } from '../miner/src/cli.mjs';
+import { parseOrdEnvelopes, runMinerOnce, syncChainFromOrd } from '../miner/src/cli.mjs';
 
 const GENESIS_ID = '0000000000000000000000000000000000000000000000000000000000000001i0';
 const GENESIS_BTC_H = 900_000;
@@ -1708,10 +1708,38 @@ describe('Signet production parameters and inscription build CLI', () => {
     const bodylessLeafHash = taggedHash('TapLeaf', new Uint8Array([0xc0]), encodeVarInt(bodylessThenGenTapscript.length), bodylessThenGenTapscript);
     const bodylessTweaked = taprootTweakPubkey(genInternalKey, bodylessLeafHash);
     const bodylessControlBlock = Buffer.concat([Buffer.from([0xc0 | bodylessTweaked.parity]), Buffer.from(genInternalKey)]);
+    // Ord 0.29.1 edge cases:
+    //  a) OP_NOP inside an envelope drops it completely (does NOT consume i0!) -> Genesis stays i0, no i1
+    const nopEnvThenGenTapscript = Buffer.concat([
+      Buffer.from([0x00, 0x63, 0x03]), Buffer.from('ord', 'ascii'), Buffer.from([0x61, 0x68]),
+      genTapscript,
+    ]);
+    const nopLeafHash = taggedHash('TapLeaf', new Uint8Array([0xc0]), encodeVarInt(nopEnvThenGenTapscript.length), nopEnvThenGenTapscript);
+    const nopTweaked = taprootTweakPubkey(genInternalKey, nopLeafHash);
+    const nopControlBlock = Buffer.concat([Buffer.from([0xc0 | nopTweaked.parity]), Buffer.from(genInternalKey)]);
+    //  b) Non-minimal OP_PUSHDATA1 0 start prefix counts as a valid empty-push envelope start (i0) -> Genesis is i1
+    const pushdata0EnvThenGenTapscript = Buffer.concat([
+      Buffer.from([0x4c, 0x00, 0x63, 0x03]), Buffer.from('ord', 'ascii'), Buffer.from([0x68]),
+      genTapscript,
+    ]);
+    const pd0LeafHash = taggedHash('TapLeaf', new Uint8Array([0xc0]), encodeVarInt(pushdata0EnvThenGenTapscript.length), pushdata0EnvThenGenTapscript);
+    const pd0Tweaked = taprootTweakPubkey(genInternalKey, pd0LeafHash);
+    const pd0ControlBlock = Buffer.concat([Buffer.from([0xc0 | pd0Tweaked.parity]), Buffer.from(genInternalKey)]);
+    //  c) Pushnum opcode OP_1 in body decodes as byte 0x01 (matching Ord pushnum test)
+    const pushnumScript = Buffer.concat([
+      Buffer.from([0x00, 0x63, 0x03]), Buffer.from('ord', 'ascii'), Buffer.from([0x00, 0x51, 0x68]),
+    ]);
+    assert.deepEqual(parseOrdEnvelopes(pushnumScript), [{ body: Buffer.from([0x01]) }]);
+
     const multiInCommitTxid = 'dd'.repeat(32);
     const bodylessCommitTxid = 'ee'.repeat(32);
+    const nopCommitTxid = 'f1'.repeat(32);
+    const pd0CommitTxid = 'f2'.repeat(32);
     const multiInGenesisId = '00000000000000000000000000000000000000000000000000000000000000bbi0';
     const bodylessGenesisTxid = '00000000000000000000000000000000000000000000000000000000000000cc';
+    const nopGenesisTxid = '00000000000000000000000000000000000000000000000000000000000000dd';
+    const pd0GenesisTxid = '00000000000000000000000000000000000000000000000000000000000000ee';
+    const p2wshPrefixTxid = '00000000000000000000000000000000000000000000000000000000000000ff';
     let serveTamperedGenesis = false;
     let genesisContentFetches = 0;
     const rpcOrdSrv = createServer((req, res) => {
@@ -1755,6 +1783,22 @@ describe('Signet production parameters and inscription build CLI', () => {
               error: null,
             }));
           }
+          if (body.method === 'getrawtransaction' && body.params[0] === p2wshPrefixTxid) {
+            return res.end(JSON.stringify({
+              result: {
+                txid: p2wshPrefixTxid,
+                confirmations: 5,
+                blockhash: genBlockHash,
+                vin: [
+                  // vin[0]: non-P2TR witness carrying a bodyless envelope (Ord Witness::tapscript() still counts it as i0!)
+                  { txid: '12'.repeat(32), vout: 0, txinwitness: [bodylessEnv.toString('hex'), '51'] },
+                  // vin[1]: P2TR Genesis -> Ord index i1!
+                  { txid: multiInCommitTxid, vout: 0, txinwitness: [genTapscript.toString('hex'), genControlBlock.toString('hex')] },
+                ],
+              },
+              error: null,
+            }));
+          }
           if (body.method === 'getrawtransaction' && body.params[0] === bodylessGenesisTxid) {
             return res.end(JSON.stringify({
               result: {
@@ -1765,6 +1809,36 @@ describe('Signet production parameters and inscription build CLI', () => {
                   txid: bodylessCommitTxid,
                   vout: 0,
                   txinwitness: [bodylessThenGenTapscript.toString('hex'), bodylessControlBlock.toString('hex')],
+                }],
+              },
+              error: null,
+            }));
+          }
+          if (body.method === 'getrawtransaction' && body.params[0] === nopGenesisTxid) {
+            return res.end(JSON.stringify({
+              result: {
+                txid: nopGenesisTxid,
+                confirmations: 5,
+                blockhash: genBlockHash,
+                vin: [{
+                  txid: nopCommitTxid,
+                  vout: 0,
+                  txinwitness: [nopEnvThenGenTapscript.toString('hex'), nopControlBlock.toString('hex')],
+                }],
+              },
+              error: null,
+            }));
+          }
+          if (body.method === 'getrawtransaction' && body.params[0] === pd0GenesisTxid) {
+            return res.end(JSON.stringify({
+              result: {
+                txid: pd0GenesisTxid,
+                confirmations: 5,
+                blockhash: genBlockHash,
+                vin: [{
+                  txid: pd0CommitTxid,
+                  vout: 0,
+                  txinwitness: [pushdata0EnvThenGenTapscript.toString('hex'), pd0ControlBlock.toString('hex')],
                 }],
               },
               error: null,
@@ -1784,6 +1858,24 @@ describe('Signet production parameters and inscription build CLI', () => {
               result: {
                 txid: bodylessCommitTxid,
                 vout: [{ scriptPubKey: { type: 'witness_v1_taproot', hex: `5120${bytesToHex(bodylessTweaked.xOnly)}` } }],
+              },
+              error: null,
+            }));
+          }
+          if (body.method === 'getrawtransaction' && body.params[0] === nopCommitTxid) {
+            return res.end(JSON.stringify({
+              result: {
+                txid: nopCommitTxid,
+                vout: [{ scriptPubKey: { type: 'witness_v1_taproot', hex: `5120${bytesToHex(nopTweaked.xOnly)}` } }],
+              },
+              error: null,
+            }));
+          }
+          if (body.method === 'getrawtransaction' && body.params[0] === pd0CommitTxid) {
+            return res.end(JSON.stringify({
+              result: {
+                txid: pd0CommitTxid,
+                vout: [{ scriptPubKey: { type: 'witness_v1_taproot', hex: `5120${bytesToHex(pd0Tweaked.xOnly)}` } }],
               },
               error: null,
             }));
@@ -1824,6 +1916,54 @@ describe('Signet production parameters and inscription build CLI', () => {
       });
       assert.equal(multiInOk.height, 0);
 
+      // Non-P2TR vin[0] witness carrying a bodyless envelope consumes i0 -> Genesis in vin[1] is i1 (not i0)!
+      await assert.rejects(
+        () => runMinerOnce({
+          network: 'regtest', 'sync-only': true,
+          'ord-url': baseUrl, 'rpc-url': baseUrl,
+          genesis: `${p2wshPrefixTxid}i0`, tip: `${p2wshPrefixTxid}i0`,
+        }),
+        /invalid Taproot control block length/,
+      );
+      const p2wshI1Ok = await runMinerOnce({
+        network: 'regtest', 'sync-only': true,
+        'ord-url': baseUrl, 'rpc-url': baseUrl,
+        genesis: `${p2wshPrefixTxid}i1`, tip: `${p2wshPrefixTxid}i1`,
+      });
+      assert.equal(p2wshI1Ok.height, 0);
+
+      // OP_NOP inside preceding envelope drops it without indexing -> Genesis is i0, and i1 does NOT exist!
+      const nopI0Ok = await runMinerOnce({
+        network: 'regtest', 'sync-only': true,
+        'ord-url': baseUrl, 'rpc-url': baseUrl,
+        genesis: `${nopGenesisTxid}i0`, tip: `${nopGenesisTxid}i0`,
+      });
+      assert.equal(nopI0Ok.height, 0);
+      await assert.rejects(
+        () => runMinerOnce({
+          network: 'regtest', 'sync-only': true,
+          'ord-url': baseUrl, 'rpc-url': baseUrl,
+          genesis: `${nopGenesisTxid}i1`, tip: `${nopGenesisTxid}i1`,
+        }),
+        /no Ordinals inscription envelope at tx-wide index #1/,
+      );
+
+      // Non-minimal OP_PUSHDATA1 0 start counts as i0 (bodyless) -> Genesis is i1, i0 rejected!
+      await assert.rejects(
+        () => runMinerOnce({
+          network: 'regtest', 'sync-only': true,
+          'ord-url': baseUrl, 'rpc-url': baseUrl,
+          genesis: `${pd0GenesisTxid}i0`, tip: `${pd0GenesisTxid}i0`,
+        }),
+        /envelope #0 has no body/,
+      );
+      const pd0I1Ok = await runMinerOnce({
+        network: 'regtest', 'sync-only': true,
+        'ord-url': baseUrl, 'rpc-url': baseUrl,
+        genesis: `${pd0GenesisTxid}i1`, tip: `${pd0GenesisTxid}i1`,
+      });
+      assert.equal(pd0I1Ok.height, 0);
+
       // Bodyless envelope #0 followed by Genesis envelope #1: i0 MUST be rejected, i1 MUST succeed!
       await assert.rejects(
         () => runMinerOnce({
@@ -1839,6 +1979,18 @@ describe('Signet production parameters and inscription build CLI', () => {
         genesis: `${bodylessGenesisTxid}i1`, tip: `${bodylessGenesisTxid}i1`,
       });
       assert.equal(bodylessI1Ok.height, 0);
+
+      // Forged unbranded verifiedGenesis passed to syncChainFromOrd cannot skip bitcoind RPC authentication!
+      await assert.rejects(
+        () => syncChainFromOrd({
+          ordUrl: baseUrl,
+          rpcUrl: 'http://127.0.0.1:1',
+          genesisId: customGenesisId,
+          tipId: customGenesisId,
+          params: customParams,
+          verifiedGenesis: { genesisId: customGenesisId, genesisBtcHeight: 123, params: customParams },
+        }),
+      );
 
       serveTamperedGenesis = true;
       await assert.rejects(

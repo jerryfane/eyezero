@@ -1494,19 +1494,63 @@
       if (!E.isValidInscriptionId(genesisId)) throw new Error('Invalid genesis ID');
       if (!E.isValidInscriptionId(tipId)) throw new Error('Invalid tip ID');
       const freshHashes = new Map();
-      let confirmationVerified = true;
+      const freshHashPromises = new Map();
+      const inFlightRawBlocks = new Map();
 
-      async function getFreshBlockHash(height) {
-        if (freshHashes.has(height)) return freshHashes.get(height);
-        const h = await fetchJson(`/r/blockhash/${height}`);
-        if (typeof h !== 'string' || !HEX64_RE.test(h.toLowerCase())) {
-          const e = new Error(`Malformed active blockhash response at height ${height}`);
-          e.isTransient = true;
-          throw e;
-        }
-        const norm = h.toLowerCase();
-        freshHashes.set(height, norm);
-        return norm;
+      function trackBg(promise) {
+        promise.catch(() => {});
+        return promise;
+      }
+
+      function getFreshBlockHash(height) {
+        if (freshHashes.has(height)) return Promise.resolve(freshHashes.get(height));
+        if (freshHashPromises.has(height)) return freshHashPromises.get(height);
+        const p = (async () => {
+          try {
+            const h = await fetchJson(`/r/blockhash/${height}`);
+            if (typeof h !== 'string' || !HEX64_RE.test(h.toLowerCase())) {
+              const e = new Error(`Malformed active blockhash response at height ${height}`);
+              e.isTransient = true;
+              throw e;
+            }
+            const norm = h.toLowerCase();
+            freshHashes.set(height, norm);
+            return norm;
+          } catch (err) {
+            freshHashPromises.delete(height);
+            throw err;
+          }
+        })();
+        freshHashPromises.set(height, p);
+        return trackBg(p);
+      }
+
+      async function getVerifiedBlockTxids(activeConfHash) {
+        if (verifiedBlockTxidsCache.has(activeConfHash)) return verifiedBlockTxidsCache.get(activeConfHash);
+        if (inFlightRawBlocks.has(activeConfHash)) return inFlightRawBlocks.get(activeConfHash);
+        const p = (async () => {
+          try {
+            let rawBlockHex;
+            try { rawBlockHex = await fetchJson(`/r/block/${activeConfHash}`, MAX_RAW_BLOCK_BYTES); }
+            catch (blkErr) {
+              if (blkErr?.status === 404) return null;
+              blkErr.isTransient = true;
+              throw blkErr;
+            }
+            let txids;
+            try { txids = E.extractBitcoinBlockTxids(rawBlockHex, activeConfHash).txids; }
+            catch (parseErr) { parseErr.isTransient = true; throw parseErr; }
+            if (verifiedBlockTxidsCache.size >= MAX_VERIFIED_BLOCKS_CACHE) {
+              verifiedBlockTxidsCache.delete(verifiedBlockTxidsCache.keys().next().value);
+            }
+            verifiedBlockTxidsCache.set(activeConfHash, txids);
+            return txids;
+          } finally {
+            inFlightRawBlocks.delete(activeConfHash);
+          }
+        })();
+        inFlightRawBlocks.set(activeConfHash, p);
+        return trackBg(p);
       }
 
       async function verifyMembershipInActiveBlock(inscriptionId, meta) {
@@ -1518,38 +1562,38 @@
             throw e;
           }
         }
-        let txids = verifiedBlockTxidsCache.get(activeConfHash);
-        if (!txids) {
-          let rawBlockHex;
-          try { rawBlockHex = await fetchJson(`/r/block/${activeConfHash}`, MAX_RAW_BLOCK_BYTES); }
-          catch (blkErr) {
-            if (blkErr?.status === 404) { confirmationVerified = false; return; }
-            blkErr.isTransient = true;
-            throw blkErr;
-          }
-          try { txids = E.extractBitcoinBlockTxids(rawBlockHex, activeConfHash).txids; }
-          catch (parseErr) { parseErr.isTransient = true; throw parseErr; }
-          if (verifiedBlockTxidsCache.size >= MAX_VERIFIED_BLOCKS_CACHE) {
-            verifiedBlockTxidsCache.delete(verifiedBlockTxidsCache.keys().next().value);
-          }
-          verifiedBlockTxidsCache.set(activeConfHash, txids);
-        }
+        const txids = await getVerifiedBlockTxids(activeConfHash);
+        if (txids === null) return false;
         const revealTxid = inscriptionId.slice(0, 64).toLowerCase();
         if (!txids.has(revealTxid)) {
           throw new Error(`Inscription ${inscriptionId} reveal tx is not included in active Bitcoin block #${meta.height}`);
         }
+        return true;
       }
 
-      const genesisMeta = await fetchJson(`/r/inscription/${genesisId}`);
+      // Pipeline Round-Trip #1: fetch Genesis metadata + Genesis JSON + Tip block/metadata all in parallel!
+      const needGenesisDoc = typeof E.parseGenesisDoc === 'function';
+      const cachedGenesis = needGenesisDoc ? contentBodyCache.get(genesisId) : null;
+      const prefetchTip = tipId !== genesisId && E.isValidBlockInscriptionId(tipId);
+      const cachedTipBody = prefetchTip ? contentBodyCache.get(tipId) : null;
+      const tipFetchPromise = prefetchTip
+        ? trackBg(
+            cachedTipBody
+              ? fetchJson(`/r/inscription/${tipId}`).then((m) => [cachedTipBody, m])
+              : Promise.all([fetchJson(`/content/${tipId}`), fetchJson(`/r/inscription/${tipId}`)]),
+          )
+        : null;
+
+      const [genesisMeta, rawGenesisDoc] = await Promise.all([
+        fetchJson(`/r/inscription/${genesisId}`),
+        needGenesisDoc ? (cachedGenesis ? Promise.resolve(cachedGenesis) : fetchJson(`/content/${genesisId}`)) : Promise.resolve(null),
+      ]);
       if (!Number.isInteger(genesisMeta?.height) || genesisMeta.height < 1) throw new Error('Genesis inscription unconfirmed on ord');
-      await verifyMembershipInActiveBlock(genesisId, genesisMeta);
-      const genesisConfirmationVerified = confirmationVerified;
+      const genesisVerifyPromise = trackBg(verifyMembershipInActiveBlock(genesisId, genesisMeta));
 
       let replayParams = BASE_PARAMS;
       let genesisDoc = null;
-      if (typeof E.parseGenesisDoc === 'function') {
-        const cachedGenesis = contentBodyCache.get(genesisId);
-        const rawGenesisDoc = cachedGenesis ?? await fetchJson(`/content/${genesisId}`);
+      if (needGenesisDoc) {
         const parsedGen = E.parseGenesisDoc(rawGenesisDoc, {
           expectedNetwork: BOOT.network ?? (DEMO_MODE ? 'demo' : null),
           baseParams: BASE_PARAMS,
@@ -1560,16 +1604,18 @@
         ) {
           throw new Error('Pinned G_rules protocolTreasuryPubkey conflicts with Genesis inscription');
         }
-        contentBodyCache.set(genesisId, rawGenesisDoc);
         genesisDoc = parsedGen.doc;
         replayParams = parsedGen.params;
       }
 
       const rawChain = [];
       const visited = new Set([genesisId]);
+      const childHashPromises = [];
+      const childVerifyPromises = [];
       let cursor = tipId;
       let checkpointBoot = null;
       let checkpointEntry = null;
+      let checkpointBody = null;
 
       while (cursor && cursor !== genesisId) {
         if (!E.isValidBlockInscriptionId(cursor)) throw new Error(`Invalid block ID in ancestry: ${cursor}`);
@@ -1578,14 +1624,17 @@
         visited.add(cursor);
 
         const cachedBody = contentBodyCache.get(cursor);
-        const [blkBody, meta] = cachedBody
-          ? [cachedBody, await fetchJson(`/r/inscription/${cursor}`)]
-          : await Promise.all([fetchJson(`/content/${cursor}`), fetchJson(`/r/inscription/${cursor}`)]);
+        const [blkBody, meta] = cursor === tipId && tipFetchPromise
+          ? await tipFetchPromise
+          : cachedBody
+            ? [cachedBody, await fetchJson(`/r/inscription/${cursor}`)]
+            : await Promise.all([fetchJson(`/content/${cursor}`), fetchJson(`/r/inscription/${cursor}`)]);
         if (!Number.isInteger(meta?.height) || meta.height < 1) throw new Error(`Block ${cursor} is unconfirmed on ord`);
         if (!Number.isInteger(blkBody?.btcRef?.h) || blkBody.btcRef.h < 0) throw new Error(`Invalid btcRef.h in ${cursor}`);
         if (typeof blkBody?.prev !== 'string' || !E.isValidInscriptionId(blkBody.prev)) throw new Error(`Invalid prev in ${cursor}`);
-        await getFreshBlockHash(blkBody.btcRef.h);
-        await verifyMembershipInActiveBlock(cursor, meta);
+        // Pipeline blockhash & active-block Merkle checks in background while walking blk.prev!
+        childHashPromises.push(trackBg(getFreshBlockHash(blkBody.btcRef.h)));
+        childVerifyPromises.push(trackBg(verifyMembershipInActiveBlock(cursor, meta)));
 
         const blk = { ...blkBody, id: cursor };
         if (pinnedTrustedCheckpoint && cursor === pinnedTrustedCheckpoint.blockId) {
@@ -1598,23 +1647,32 @@
           else if (cp.mode === 'paged') {
             const companionIds = pinnedTrustedCheckpoint.pageIds ?? [];
             if (!Array.isArray(companionIds) || companionIds.length !== cp.totalPages - 1) throw new Error(`Pinned paged checkpoint ${cursor} missing pageIds`);
-            const pages = [cp.page0];
             for (const pid of companionIds) {
               if (!E.isValidInscriptionId(pid)) throw new Error(`Invalid companion page ID: ${pid}`);
-              pages.push(await fetchJson(`/content/${pid}`));
             }
-            restored = E.importCheckpointPages(pages, bootHeader);
+            const fetchedPages = await Promise.all(companionIds.map((pid) => fetchJson(`/content/${pid}`)));
+            restored = E.importCheckpointPages([cp.page0, ...fetchedPages], bootHeader);
           } else throw new Error(`Unsupported checkpoint mode: ${cp.mode}`);
           E.assertStateConservation(restored, replayParams);
-          contentBodyCache.set(cursor, blkBody);
           checkpointBoot = restored;
           checkpointEntry = { block: blk, meta };
+          checkpointBody = blkBody;
           break;
         }
         rawChain.push({ blk, blkBody, meta });
         cursor = blk.prev;
       }
       if (!checkpointBoot && cursor !== genesisId) throw new Error('Ancestry did not reach pinned genesis');
+
+      // Await ALL pipelined active-chain hash & raw-block Merkle membership checks before replaying or caching!
+      const [genesisConfirmationVerified, , childVerifyResults] = await Promise.all([
+        genesisVerifyPromise,
+        Promise.all(childHashPromises),
+        Promise.all(childVerifyPromises),
+      ]);
+      const confirmationVerified = genesisConfirmationVerified && childVerifyResults.every(Boolean);
+      if (needGenesisDoc) contentBodyCache.set(genesisId, rawGenesisDoc);
+      if (checkpointEntry && checkpointBody) contentBodyCache.set(checkpointEntry.block.id, checkpointBody);
       rawChain.reverse();
 
       const bootState = checkpointBoot ?? E.createGenesisState(genesisId, replayParams, genesisMeta.height);
@@ -1712,6 +1770,61 @@
       for (const [tipId, info] of retryHints.entries()) if (now >= info.nextAt) enqueueTipHint(tipId);
     }, 15_000);
 
+    const MAX_PRE_SYNC_BUFFER = 200;
+    const preSyncTxs = [];
+    const preSyncSwaps = [];
+    const preSyncTipHints = [];
+
+    function handleIncomingTx(rawTx) {
+      if (!ordState) {
+        if (preSyncTxs.length < MAX_PRE_SYNC_BUFFER) preSyncTxs.push(rawTx);
+        return false;
+      }
+      return ingestPendingTx(rawTx);
+    }
+
+    function handleIncomingSwap(rawMsg) {
+      if (!ordState) {
+        if (preSyncSwaps.length < MAX_PRE_SYNC_BUFFER) preSyncSwaps.push(rawMsg);
+        return false;
+      }
+      return ingestSwapMessage(rawMsg);
+    }
+
+    function handleIncomingTipHint(tipId) {
+      if (!E.isValidBlockInscriptionId(tipId)) return;
+      if (!genesisIdPinned || !ordState) {
+        if (preSyncTipHints.length < MAX_PRE_SYNC_BUFFER) preSyncTipHints.push(tipId);
+        return;
+      }
+      enqueueTipHint(tipId);
+    }
+
+    function flushPreSyncEntmootBuffers() {
+      let changed = false;
+      while (preSyncTxs.length > 0) {
+        if (ingestPendingTx(preSyncTxs.shift())) changed = true;
+      }
+      if (preSyncSwaps.length > 0) {
+        const queuedSwaps = preSyncSwaps.splice(0, preSyncSwaps.length);
+        const queuedFills = [];
+        for (const msg of queuedSwaps) {
+          if (msg && typeof msg === 'object' && (msg.kind === 'SWAP_FILL' || typeof msg.quoteId === 'string')) {
+            queuedFills.push(msg);
+          } else if (ingestSwapMessage(msg)) {
+            changed = true;
+          }
+        }
+        for (const fill of queuedFills) {
+          if (ingestSwapMessage(fill)) changed = true;
+        }
+      }
+      while (preSyncTipHints.length > 0) {
+        enqueueTipHint(preSyncTipHints.shift());
+      }
+      return changed;
+    }
+
     async function connectEntmoot() {
       if (BOOT.entmootConfigPath === null) {
         setPill('net-pill', 'warn', 'Entmoot offline (no config)');
@@ -1729,46 +1842,46 @@
         setPill('net-pill', 'ok', 'Entmoot P2P live');
 
         net.on('i0-tx', (msg) => {
-          try { if (typeof msg.text === 'string' && msg.text.length <= 8192 && ingestPendingTx(JSON.parse(msg.text))) scheduleRender(); } catch {}
+          try { if (typeof msg.text === 'string' && msg.text.length <= 8192 && handleIncomingTx(JSON.parse(msg.text))) scheduleRender(); } catch {}
         });
         net.on('i0-blk', (msg) => {
           try {
             if (typeof msg.text !== 'string' || msg.text.length > 1024) return;
             const hint = JSON.parse(msg.text);
-            if (hint && typeof hint.id === 'string' && E.isValidBlockInscriptionId(hint.id)) enqueueTipHint(hint.id);
+            if (hint && typeof hint.id === 'string') handleIncomingTipHint(hint.id);
           } catch {}
         });
         net.on('i0-swap', (msg) => {
-          try { if (typeof msg.text === 'string' && msg.text.length <= 2048 && ingestSwapMessage(JSON.parse(msg.text))) scheduleRender(); } catch {}
+          try { if (typeof msg.text === 'string' && msg.text.length <= 2048 && handleIncomingSwap(JSON.parse(msg.text))) scheduleRender(); } catch {}
         });
 
-        try {
-          const blkHist = await net.history('i0-blk', 32);
-          for (const msg of blkHist) {
+        const [blkHistRes, txHistRes, swHistRes] = await Promise.allSettled([
+          net.history('i0-blk', 32),
+          net.history('i0-tx', 40),
+          net.history('i0-swap', 40),
+        ]);
+        if (blkHistRes.status === 'fulfilled') {
+          for (const msg of blkHistRes.value) {
             try {
               if (typeof msg.text === 'string' && msg.text.length <= 1024) {
                 const hint = JSON.parse(msg.text);
-                if (hint && typeof hint.id === 'string' && E.isValidBlockInscriptionId(hint.id)) enqueueTipHint(hint.id);
+                if (hint && typeof hint.id === 'string') handleIncomingTipHint(hint.id);
               }
             } catch {}
           }
-        } catch {}
-        try {
-          const txHist = await net.history('i0-tx', 40);
-          let loaded = 0;
-          for (const msg of txHist) {
-            try { if (typeof msg.text === 'string' && msg.text.length <= 8192 && ingestPendingTx(JSON.parse(msg.text))) loaded++; } catch {}
+        }
+        let loaded = 0;
+        if (txHistRes.status === 'fulfilled') {
+          for (const msg of txHistRes.value) {
+            try { if (typeof msg.text === 'string' && msg.text.length <= 8192 && handleIncomingTx(JSON.parse(msg.text))) loaded++; } catch {}
           }
-          if (loaded > 0) renderAll();
-        } catch {}
-        try {
-          const swHist = await net.history('i0-swap', 40);
-          let loadedQ = 0;
-          for (const msg of swHist) {
-            try { if (typeof msg.text === 'string' && msg.text.length <= 2048 && ingestSwapMessage(JSON.parse(msg.text))) loadedQ++; } catch {}
+        }
+        if (swHistRes.status === 'fulfilled') {
+          for (const msg of swHistRes.value) {
+            try { if (typeof msg.text === 'string' && msg.text.length <= 2048 && handleIncomingSwap(JSON.parse(msg.text))) loaded++; } catch {}
           }
-          if (loadedQ > 0) renderAll();
-        } catch {}
+        }
+        if (loaded > 0) renderAll();
       } catch (err) {
         setPill('net-pill', 'warn', 'Entmoot offline (local)');
         console.warn('Entmoot connect unavailable, running local mempool:', err?.message || err);
@@ -1786,7 +1899,6 @@
             ordBtcHeight = Number(btcH);
             isSimulatedSeed = false;
             setPill('sync-pill', 'warn', `Signet (${BOOT.network}) · awaiting Genesis pin`);
-            connectEntmoot();
             return;
           }
           tipInfo = { genesisId: BOOT.genesisId, tipId: BOOT.initialTipId || BOOT.genesisId, trustedCheckpoint: BOOT.trustedCheckpoint ?? null, simulated: false };
@@ -1811,10 +1923,10 @@
         ordTipId = tipInfo.tipId;
         inspectedHeight = res.state.height;
         seedDemoSwapQuotes(ordState);
+        flushPreSyncEntmootBuffers();
         invalidateProjection();
         updateSyncPill();
         renderAll();
-        connectEntmoot();
       } catch (err) {
         setPill('sync-pill', 'err', `Sync error: ${err?.message || err}`);
       }
@@ -3918,6 +4030,7 @@
       } catch (err) { showMsg('mev-result', `Shuffle error: ${err.message}`, 'err-b'); }
     };
 
+    connectEntmoot();
     syncFromOrd();
   </script>
 </body>

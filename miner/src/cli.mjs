@@ -37,10 +37,11 @@ import {
   hexToBytes,
   importCheckpoint,
   importCheckpointPages,
+  isCanonicalPubkey,
   isValidBlockInscriptionId,
   isValidInscriptionId,
-  isValidXOnlyPubkey,
   nextTarget,
+  parseGenesisDoc,
   previewPending,
   taggedHash,
   taprootTweakPubkey,
@@ -115,9 +116,9 @@ Options:
   --entmoot-data <path>                Optional entmootd -data directory
   --txs-file <path>                    Optional JSON file of signed pending txs
   --recovery-dir <path>                Private directory for exclusive fsynced recovery JSON (default: ~/.eyezero-miner/recovery)
-  --pow-bits <n>                       Override PoW minimum bits (1..255)
-  --checkpoint-interval <n>            Override checkpoint interval (>= 1)
-  --treasury <64-hex>                  Protocol treasury BIP-340 x-only pubkey (must match pinned G_rules)
+  --pow-bits <n>                       Optional assertion matching Genesis consensus.powMinBits (1..255)
+  --checkpoint-interval <n>            Optional assertion matching Genesis consensus.checkpointInterval (>= 1)
+  --treasury <64-hex>                  Optional assertion matching Genesis protocolTreasuryPubkey
   --fee-rate <sat/vB>                  Bitcoin fee rate (default: 3)
   --wait-confirm                       Wait for ord confirmation before publishing #i0-blk hint to Entmoot
   --announce <block_id>                Verify an existing block is confirmed on ord and publish #i0-blk to Entmoot
@@ -201,95 +202,155 @@ function cmpBytesLex(a, b) {
   return a.length - b.length;
 }
 
-function parseScriptOpcodes(script) {
-  const ops = [];
+// Decode Bitcoin script instructions matching rust-bitcoin Script::instructions() (enforce_minimal = false).
+// Returns null if any push instruction is truncated so Ord's from_tapscript drops the whole input (0 envelopes).
+function parseScriptInstructions(script) {
+  const out = [];
   let i = 0;
   while (i < script.length) {
     const op = script[i++];
-    if (op >= 1 && op <= 0x4b) {
-      if (i + op > script.length) throw new Error('Truncated tapscript push');
-      ops.push({ op, data: script.subarray(i, i + op) });
+    if (op === 0x00) {
+      out.push({ kind: 'push', data: Buffer.alloc(0) });
+    } else if (op >= 0x01 && op <= 0x4b) {
+      if (i + op > script.length) return null;
+      out.push({ kind: 'push', data: Buffer.from(script.subarray(i, i + op)) });
       i += op;
     } else if (op === 0x4c) {
-      if (i + 1 > script.length) throw new Error('Truncated OP_PUSHDATA1');
+      if (i + 1 > script.length) return null;
       const len = script[i++];
-      if (i + len > script.length) throw new Error('Truncated OP_PUSHDATA1 data');
-      ops.push({ op, data: script.subarray(i, i + len) });
+      if (i + len > script.length) return null;
+      out.push({ kind: 'push', data: Buffer.from(script.subarray(i, i + len)) });
       i += len;
     } else if (op === 0x4d) {
-      if (i + 2 > script.length) throw new Error('Truncated OP_PUSHDATA2');
+      if (i + 2 > script.length) return null;
       const len = script[i] | (script[i + 1] << 8);
       i += 2;
-      if (i + len > script.length) throw new Error('Truncated OP_PUSHDATA2 data');
-      ops.push({ op, data: script.subarray(i, i + len) });
+      if (i + len > script.length) return null;
+      out.push({ kind: 'push', data: Buffer.from(script.subarray(i, i + len)) });
       i += len;
     } else if (op === 0x4e) {
-      if (i + 4 > script.length) throw new Error('Truncated OP_PUSHDATA4');
+      if (i + 4 > script.length) return null;
       const len = (script[i] | (script[i + 1] << 8) | (script[i + 2] << 16) | (script[i + 3] << 24)) >>> 0;
       i += 4;
-      if (i + len > script.length) throw new Error('Truncated OP_PUSHDATA4 data');
-      ops.push({ op, data: script.subarray(i, i + len) });
+      if (i + len > script.length) return null;
+      out.push({ kind: 'push', data: Buffer.from(script.subarray(i, i + len)) });
       i += len;
+    } else if (op === 0x4f) {
+      out.push({ kind: 'op', op, pushNumByte: 0x81 });
+    } else if (op >= 0x51 && op <= 0x60) {
+      out.push({ kind: 'op', op, pushNumByte: op - 0x50 });
     } else {
-      ops.push({ op, data: null });
+      out.push({ kind: 'op', op, pushNumByte: null });
     }
   }
-  return ops;
+  return out;
 }
 
-// Extract the first Ordinals inscription envelope body from a Tapscript:
-//   OP_0 (0x00) OP_IF (0x63) <"ord"> ... OP_0 (0x00) <body chunks...> OP_ENDIF (0x68)
-export function extractOrdEnvelopeBody(tapscriptBytes) {
-  const ops = parseScriptOpcodes(tapscriptBytes);
+// Parse ALL Ordinals inscription envelopes from a witness script matching Ord 0.29.1 envelope.rs:
+//   - Drops the entire input (returns []) if any instruction fails to decode (ignore_unparsable_scripts).
+//   - Starts on any empty push (OP_0 or non-minimal OP_PUSHDATA* 0) followed by OP_IF and push "ord".
+//   - Accepts push bytes and pushnum opcodes (OP_1NEGATE, OP_1..OP_16) inside the envelope.
+//   - Drops any envelope containing any other non-push opcode before OP_ENDIF (does NOT assign it an index).
+//   - Counts bodyless valid envelopes ({ body: null }) so transaction-wide indexing matches Ord exactly.
+export function parseOrdEnvelopes(scriptBytes) {
+  const insts = parseScriptInstructions(scriptBytes);
+  if (insts === null) return [];
   const ORD_TAG = Buffer.from('ord', 'ascii');
-  for (let i = 0; i + 2 < ops.length; i++) {
+  const envelopes = [];
+  let i = 0;
+  while (i + 2 < insts.length) {
     if (
-      ops[i].op === 0x00 &&
-      ops[i + 1].op === 0x63 &&
-      ops[i + 2].data &&
-      Buffer.from(ops[i + 2].data).equals(ORD_TAG)
+      insts[i].kind === 'push' &&
+      insts[i].data.length === 0 &&
+      insts[i + 1].kind === 'op' &&
+      insts[i + 1].op === 0x63 &&
+      insts[i + 2].kind === 'push' &&
+      insts[i + 2].data.equals(ORD_TAG)
     ) {
       let j = i + 3;
-      let inBody = false;
-      const bodyChunks = [];
-      while (j < ops.length && ops[j].op !== 0x68) {
-        if (!inBody) {
-          if (ops[j].op === 0x00) {
-            inBody = true;
-          } else {
-            // Skip tag + value pair (e.g. content-type tag 0x51/0x01 + mime bytes)
-            j++;
-          }
-        } else if (ops[j].data) {
-          bodyChunks.push(Buffer.from(ops[j].data));
+      const payload = [];
+      let valid = false;
+      while (j < insts.length) {
+        const cur = insts[j++];
+        if (cur.kind === 'op' && cur.op === 0x68) {
+          valid = true;
+          break;
         }
-        j++;
+        if (cur.kind === 'push') {
+          payload.push(cur.data);
+        } else if (cur.pushNumByte !== null) {
+          payload.push(Buffer.from([cur.pushNumByte]));
+        } else {
+          // Non-push opcode inside envelope -> Ord drops this envelope without indexing it.
+          valid = false;
+          break;
+        }
       }
-      if (j < ops.length && ops[j].op === 0x68 && inBody) {
-        return Buffer.concat(bodyChunks);
+      if (valid) {
+        let body = null;
+        for (let k = 0; k < payload.length; ) {
+          if (payload[k].length === 0) {
+            body = Buffer.concat(payload.slice(k + 1));
+            break;
+          }
+          k += 2;
+        }
+        envelopes.push({ body });
       }
+      i = j;
+    } else {
+      i += 1;
     }
   }
-  return null;
+  return envelopes;
+}
+
+// Extract the candidate tapscript item from a witness matching rust-bitcoin Witness::tapscript():
+// second-to-last item (or third-to-last if the last item starts with annex byte 0x50),
+// with no control-block or leaf-version pre-filtering so tx-wide Ord indexing matches Ord 0.29.1.
+function extractWitnessTapscriptParts(vin) {
+  const raw = Array.isArray(vin?.txinwitness) ? vin.txinwitness : [];
+  if (raw.length < 2) return null;
+  let len = raw.length;
+  const lastHex = raw[len - 1];
+  if (typeof lastHex === 'string' && lastHex.length >= 2 && lastHex.slice(0, 2).toLowerCase() === '50') {
+    len -= 1;
+  }
+  if (len < 2) return null;
+  try {
+    return {
+      tapscript: hexToBytes(raw[len - 2]),
+      controlBlock: hexToBytes(raw[len - 1]),
+    };
+  } catch {
+    return null;
+  }
 }
 
 // Full cryptographic verification on bitcoind:
-//   1. Active-chain confirmation of revealTx at expectedBtcHeight + active-chain btcRef hash match.
-//   2. Real P2TR prevout (`5120<Q>`) spent via BIP-341 Taproot script-path witness whose control block
-//      and tapscript cryptographically tweak to Q with matching parity.
-//   3. Ordinals envelope extracted from that committed tapscript matches expectedBodyBytes bit-for-bit!
+//   1. Active-chain confirmation of revealTx at expectedBtcHeight (+ optional active-chain btcRef hash match).
+//   2. Transaction-wide Ord 0.29.1 envelope index resolution across ALL inputs (via Witness::tapscript()
+//      and parseOrdEnvelopes, matching Ord's exact handling of bodyless envelopes, non-push drops, and pushnums).
+//   3. Real P2TR prevout (`5120<Q>`) on the selected input spent via BIP-341 Taproot script-path witness
+//      whose control block and tapscript cryptographically tweak to Q with matching parity.
+//   4. Selected envelope carries a body matching expectedBodyBytes bit-for-bit!
 export async function verifyRevealOnBitcoind(
   rpcUrl,
   rpcAuth,
-  { revealTxid, expectedBodyBytes, expectedBtcHeight, expectedRefH, expectedRefHash },
+  { revealTxid, envelopeIndex = 0, expectedBodyBytes, expectedBtcHeight, expectedRefH, expectedRefHash },
 ) {
   if (!HEX64_RE.test(revealTxid)) throw new Error(`Invalid reveal txid: ${revealTxid}`);
+  if (!Number.isInteger(envelopeIndex) || envelopeIndex < 0) {
+    throw new Error(`Invalid inscription envelope index: ${envelopeIndex}`);
+  }
 
-  const [revealTx, activeBlockHash, activeRefHash] = await Promise.all([
+  const rpcQueries = [
     rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [revealTxid, true]),
     rpcCall(rpcUrl, rpcAuth, 'getblockhash', [expectedBtcHeight]),
-    rpcCall(rpcUrl, rpcAuth, 'getblockhash', [expectedRefH]),
-  ]);
+  ];
+  const checkRef = expectedRefH !== undefined;
+  if (checkRef) rpcQueries.push(rpcCall(rpcUrl, rpcAuth, 'getblockhash', [expectedRefH]));
+  const [revealTx, activeBlockHash, activeRefHash] = await Promise.all(rpcQueries);
 
   if (!revealTx?.confirmations || revealTx.confirmations < 1) {
     throw new Error(`Reveal tx ${revealTxid} is not confirmed on active bitcoind chain`);
@@ -299,38 +360,51 @@ export async function verifyRevealOnBitcoind(
       `Reveal tx ${revealTxid} blockhash (${revealTx.blockhash}) does not match active chain block #${expectedBtcHeight} (${activeBlockHash})`,
     );
   }
-  if (String(activeRefHash).toLowerCase() !== expectedRefHash.toLowerCase()) {
+  if (checkRef && String(activeRefHash).toLowerCase() !== expectedRefHash.toLowerCase()) {
     throw new Error(`Active chain blockhash at #${expectedRefH} (${activeRefHash}) mismatches btcRef (${expectedRefHash})`);
   }
 
-  const vin0 = revealTx.vin?.[0];
-  if (!vin0?.txid || !Number.isInteger(vin0.vout)) {
-    throw new Error(`Reveal tx ${revealTxid} vin[0] missing outpoint`);
+  const vins = Array.isArray(revealTx.vin) ? revealTx.vin : [];
+  let txWideIdx = 0;
+  let match = null;
+  for (let vinIdx = 0; vinIdx < vins.length; vinIdx++) {
+    const vin = vins[vinIdx];
+    const parts = extractWitnessTapscriptParts(vin);
+    if (!parts) continue;
+    const envelopes = parseOrdEnvelopes(parts.tapscript);
+    if (txWideIdx + envelopes.length > envelopeIndex) {
+      match = {
+        vin,
+        vinIdx,
+        controlBlock: parts.controlBlock,
+        tapscript: parts.tapscript,
+        envelope: envelopes[envelopeIndex - txWideIdx],
+      };
+      break;
+    }
+    txWideIdx += envelopes.length;
   }
-  const prevTx = await rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [vin0.txid, true]);
-  const prevOut = prevTx?.vout?.[vin0.vout];
+
+  if (!match) {
+    throw new Error(`Reveal tx ${revealTxid} contains no Ordinals inscription envelope at tx-wide index #${envelopeIndex}`);
+  }
+  const { vin: targetVin, vinIdx, controlBlock, tapscript, envelope } = match;
+  if (!targetVin?.txid || !Number.isInteger(targetVin.vout)) {
+    throw new Error(`Reveal tx ${revealTxid} vin[${vinIdx}] missing outpoint`);
+  }
+  if (controlBlock.length < 33 || (controlBlock.length - 33) % 32 !== 0) {
+    throw new Error(`Reveal tx ${revealTxid} vin[${vinIdx}] has invalid Taproot control block length (${controlBlock.length})`);
+  }
+  const prevTx = await rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [targetVin.txid, true]);
+  const prevOut = prevTx?.vout?.[targetVin.vout];
   const spkHex = prevOut?.scriptPubKey?.hex?.toLowerCase();
   if (!prevOut || prevOut.scriptPubKey?.type !== 'witness_v1_taproot' || !spkHex || !/^5120[0-9a-f]{64}$/.test(spkHex)) {
     throw new Error(
-      `Reveal tx ${revealTxid} prevout is ${prevOut?.scriptPubKey?.type ?? 'unknown'}, expected witness_v1_taproot`,
+      `Reveal tx ${revealTxid} vin[${vinIdx}] prevout is ${prevOut?.scriptPubKey?.type ?? 'unknown'}, expected witness_v1_taproot`,
     );
   }
   const prevOutputKeyHex = spkHex.slice(4);
 
-  let witness = Array.isArray(vin0.txinwitness) ? vin0.txinwitness.slice() : [];
-  // Strip optional BIP-341 annex (last item starting with 0x50 when >= 2 items)
-  if (witness.length >= 2 && typeof witness[witness.length - 1] === 'string' && witness[witness.length - 1].startsWith('50')) {
-    witness.pop();
-  }
-  if (witness.length < 2) {
-    throw new Error(`Reveal tx ${revealTxid} is not a Taproot script-path spend`);
-  }
-
-  const controlBlock = hexToBytes(witness[witness.length - 1]);
-  const tapscript = hexToBytes(witness[witness.length - 2]);
-  if (controlBlock.length < 33 || (controlBlock.length - 33) % 32 !== 0) {
-    throw new Error(`Reveal tx ${revealTxid} has invalid Taproot control block length (${controlBlock.length})`);
-  }
   const leafVersion = controlBlock[0] & 0xfe;
   const expectedParity = controlBlock[0] & 1;
   const internalKey = controlBlock.subarray(1, 33);
@@ -344,14 +418,13 @@ export async function verifyRevealOnBitcoind(
   }
   const tweaked = taprootTweakPubkey(internalKey, curHash);
   if (bytesToHex(tweaked.xOnly) !== prevOutputKeyHex || tweaked.parity !== expectedParity) {
-    throw new Error(`Reveal tx ${revealTxid} Taproot script-path commitment does not match P2TR prevout ${prevOutputKeyHex}`);
+    throw new Error(`Reveal tx ${revealTxid} vin[${vinIdx}] Taproot script-path commitment does not match P2TR prevout ${prevOutputKeyHex}`);
   }
 
-  const envelopeBody = extractOrdEnvelopeBody(tapscript);
-  if (!envelopeBody) {
-    throw new Error(`Reveal tx ${revealTxid} committed tapscript contains no Ordinals inscription envelope`);
+  if (envelope.body === null) {
+    throw new Error(`Reveal tx ${revealTxid} Ordinals envelope #${envelopeIndex} has no body`);
   }
-  if (!envelopeBody.equals(expectedBodyBytes)) {
+  if (!envelope.body.equals(expectedBodyBytes)) {
     throw new Error(`Reveal tx ${revealTxid} committed Taproot envelope bytes do not match ord /content payload`);
   }
   return true;
@@ -376,6 +449,49 @@ function validateTrustedCheckpointPin(pin) {
   return { blockId, stateRoot, ...(pageIds ? { pageIds } : {}) };
 }
 
+const AUTH_GENESIS_BRAND = Symbol('authenticatedGenesis');
+
+// Load, authenticate (against active Bitcoin P2TR envelope when rpcUrl is set), and parse Genesis ONCE per sync.
+async function loadAuthenticatedGenesis({ ordUrl, genesisId, expectedNetwork, baseParams, rpcUrl = null, rpcAuth = null }) {
+  if (!isValidInscriptionId(genesisId)) {
+    throw new Error(`Invalid --genesis inscription ID: ${genesisId}`);
+  }
+  let rawGenesis;
+  try {
+    rawGenesis = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
+  } catch (err) {
+    throw new Error(`Cannot load pinned Genesis inscription /content/${genesisId}: ${err.message}`);
+  }
+  const genesisMeta = await ordJson(ordUrl, `/r/inscription/${genesisId}`);
+  if (!Number.isInteger(genesisMeta?.height) || genesisMeta.height < 1) {
+    throw new Error(`Genesis inscription ${genesisId} is unconfirmed or missing Bitcoin height`);
+  }
+  const rpcVerified = Boolean(rpcUrl);
+  if (rpcVerified) {
+    await verifyRevealOnBitcoind(rpcUrl, rpcAuth, {
+      revealTxid: genesisId.slice(0, 64),
+      envelopeIndex: Number(genesisId.slice(65)),
+      expectedBodyBytes: rawGenesis,
+      expectedBtcHeight: genesisMeta.height,
+    });
+  }
+  let rawGenesisDoc;
+  try {
+    rawGenesisDoc = JSON.parse(rawGenesis.toString('utf8'));
+  } catch (err) {
+    throw new Error(`Invalid JSON in pinned Genesis inscription ${genesisId}: ${err.message}`);
+  }
+  const { doc, params } = parseGenesisDoc(rawGenesisDoc, { expectedNetwork, baseParams });
+  return Object.freeze({
+    [AUTH_GENESIS_BRAND]: true,
+    genesisId,
+    genesisBtcHeight: genesisMeta.height,
+    rpcVerified,
+    doc,
+    params,
+  });
+}
+
 export async function syncChainFromOrd({
   ordUrl,
   genesisId,
@@ -388,6 +504,7 @@ export async function syncChainFromOrd({
   // Unpinned candidate checkpoints are NEVER trusted to certify their own ledger or cumulative work!
   trustedCheckpoint = null,
   sharedBlockCache = null,
+  verifiedGenesis = null,
   deadlineMs = 0,
 }) {
   if (!isValidInscriptionId(genesisId)) {
@@ -400,18 +517,32 @@ export async function syncChainFromOrd({
     trustedCheckpoint = validateTrustedCheckpointPin(trustedCheckpoint);
   }
 
-  const genesisMeta = await ordJson(ordUrl, `/r/inscription/${genesisId}`);
-  if (!Number.isInteger(genesisMeta?.height) || genesisMeta.height < 1) {
-    throw new Error(`Genesis inscription ${genesisId} is unconfirmed or missing Bitcoin height`);
-  }
-  if (rpcUrl) {
-    const [gTx, gActiveHash] = await Promise.all([
-      rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [genesisId.slice(0, 64), true]),
-      rpcCall(rpcUrl, rpcAuth, 'getblockhash', [genesisMeta.height]),
-    ]);
-    if (!gTx?.confirmations || gTx.confirmations < 1 || gTx.blockhash !== gActiveHash) {
-      throw new Error(`Genesis inscription ${genesisId} is not confirmed on active bitcoind chain at #${genesisMeta.height}`);
+  const hasTrustedGenesis = Boolean(
+    verifiedGenesis &&
+    verifiedGenesis[AUTH_GENESIS_BRAND] === true &&
+    verifiedGenesis.genesisId === genesisId &&
+    (!rpcUrl || verifiedGenesis.rpcVerified === true),
+  );
+  let genesisBtcHeight;
+  let replayParams = params;
+  if (hasTrustedGenesis) {
+    genesisBtcHeight = verifiedGenesis.genesisBtcHeight;
+    replayParams = verifiedGenesis.params;
+  } else {
+    const genesisMeta = await ordJson(ordUrl, `/r/inscription/${genesisId}`);
+    if (!Number.isInteger(genesisMeta?.height) || genesisMeta.height < 1) {
+      throw new Error(`Genesis inscription ${genesisId} is unconfirmed or missing Bitcoin height`);
     }
+    if (rpcUrl) {
+      const genesisBodyBytes = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
+      await verifyRevealOnBitcoind(rpcUrl, rpcAuth, {
+        revealTxid: genesisId.slice(0, 64),
+        envelopeIndex: Number(genesisId.slice(65)),
+        expectedBodyBytes: genesisBodyBytes,
+        expectedBtcHeight: genesisMeta.height,
+      });
+    }
+    genesisBtcHeight = genesisMeta.height;
   }
 
   const fetched = [];
@@ -511,7 +642,7 @@ export async function syncChainFromOrd({
       } else {
         throw new Error(`Unsupported checkpoint mode: ${cp.mode}`);
       }
-      assertStateConservation(restored, params);
+      assertStateConservation(restored, replayParams);
       checkpointBoot = restored;
       break;
     }
@@ -526,13 +657,13 @@ export async function syncChainFromOrd({
 
   fetched.reverse();
 
-  let state = checkpointBoot ?? createGenesisState(genesisId, params, genesisMeta.height);
+  let state = checkpointBoot ?? createGenesisState(genesisId, replayParams, genesisBtcHeight);
   for (const { block, meta } of fetched) {
     state = applyBlock(
       state,
       block,
       { btcHeight: meta.height, inscriptionNumber: meta.number, getBlockHash: (h) => hashCache.get(h) ?? null },
-      params,
+      replayParams,
     );
   }
   return {
@@ -540,7 +671,7 @@ export async function syncChainFromOrd({
     blockCount: state.height,
     replayedBlocks: fetched.length,
     bootedFromCheckpoint: Boolean(checkpointBoot),
-    genesisBtcHeight: genesisMeta.height,
+    genesisBtcHeight,
     trustModel: rpcUrl ? 'bitcoind-rpc-verified-p2tr-envelope' : 'ord-trusted-dual-pow',
   };
 }
@@ -553,6 +684,7 @@ export async function syncBestTipFromOrd({
   rpcUrl = null,
   rpcAuth = null,
   trustedCheckpoint = null,
+  verifiedGenesis = null,
   totalBudgetMs = 60_000,
 }) {
   const uniqueTips = [...new Set(candidateTipIds.filter((id) => isValidInscriptionId(id)))];
@@ -564,7 +696,7 @@ export async function syncBestTipFromOrd({
     if (Date.now() > deadlineMs) break;
     try {
       const res = await syncChainFromOrd({
-        ordUrl, genesisId, tipId, params, rpcUrl, rpcAuth, trustedCheckpoint, sharedBlockCache, deadlineMs,
+        ordUrl, genesisId, tipId, params, rpcUrl, rpcAuth, trustedCheckpoint, sharedBlockCache, verifiedGenesis, deadlineMs,
       });
       if (!best || compareChainTips(res.state, best.state) > 0) {
         best = res;
@@ -654,7 +786,7 @@ export async function runMinerOnce(opts) {
   let treasuryPubkey;
   if (opts.treasury !== undefined) {
     const t = String(opts.treasury).trim().toLowerCase();
-    if (!isValidXOnlyPubkey(t)) throw new Error(`Invalid --treasury x-only pubkey: ${opts.treasury}`);
+    if (!isCanonicalPubkey(t)) throw new Error(`Invalid --treasury x-only pubkey: ${opts.treasury}`);
     treasuryPubkey = t;
   }
   const baseParams = network === 'signet' ? V1_SIGNET_PARAMS : V1_TEST_PARAMS;
@@ -687,59 +819,30 @@ export async function runMinerOnce(opts) {
 
   const ordUrl = opts['ord-url'];
   const genesisId = opts.genesis;
-  if (!isValidInscriptionId(genesisId)) {
-    throw new Error(`Invalid --genesis inscription ID: ${genesisId}`);
-  }
-
-  // Strictly load, parse, and validate the pinned Genesis inscription before sync or mining.
-  // Never fail open on HTTP errors, malformed JSON, wrong protocol/op/version/network, or non-canonical treasury keys.
-  let rawGenesis;
-  try {
-    rawGenesis = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
-  } catch (err) {
-    throw new Error(`Cannot load pinned Genesis inscription /content/${genesisId}: ${err.message}`);
-  }
-  let genesisDoc;
-  try {
-    genesisDoc = JSON.parse(rawGenesis.toString('utf8'));
-  } catch (err) {
-    throw new Error(`Invalid JSON in pinned Genesis inscription ${genesisId}: ${err.message}`);
-  }
-  if (
-    !genesisDoc ||
-    typeof genesisDoc !== 'object' ||
-    Array.isArray(genesisDoc) ||
-    genesisDoc.p !== 'eyezero' ||
-    genesisDoc.op !== 'genesis' ||
-    genesisDoc.v !== 1 ||
-    genesisDoc.network !== network
-  ) {
-    throw new Error(
-      `Invalid Genesis inscription ${genesisId}: expected {p:"eyezero", v:1, op:"genesis", network:"${network}"}`,
-    );
-  }
-  const hasGenesisTreasury =
-    Object.prototype.hasOwnProperty.call(genesisDoc, 'protocolTreasuryPubkey') &&
-    genesisDoc.protocolTreasuryPubkey !== null &&
-    genesisDoc.protocolTreasuryPubkey !== undefined;
-  const pinnedTreasury = hasGenesisTreasury ? genesisDoc.protocolTreasuryPubkey : null;
-  if (
-    pinnedTreasury !== null &&
-    (typeof pinnedTreasury !== 'string' || !/^[0-9a-f]{64}$/.test(pinnedTreasury) || !isValidXOnlyPubkey(pinnedTreasury))
-  ) {
-    throw new Error(`Invalid canonical lowercase protocolTreasuryPubkey in Genesis inscription ${genesisId}: ${pinnedTreasury}`);
-  }
-  if (treasuryPubkey !== undefined && treasuryPubkey !== pinnedTreasury) {
-    throw new Error(
-      `--treasury (${treasuryPubkey}) conflicts with Genesis inscription protocolTreasuryPubkey (${pinnedTreasury ?? 'none'})`,
-    );
-  }
-  const params = Object.freeze({
-    ...baseParams,
-    ...(powBits !== undefined ? { powMinBits: powBits } : {}),
-    ...(cpInterval !== undefined ? { checkpointInterval: cpInterval } : {}),
-    protocolTreasuryPubkey: pinnedTreasury,
+  const verifiedGenesis = await loadAuthenticatedGenesis({
+    ordUrl,
+    genesisId,
+    expectedNetwork: network,
+    baseParams,
+    rpcUrl: opts['rpc-url'] ?? null,
+    rpcAuth: opts['rpc-auth'] ?? null,
   });
+  const { params } = verifiedGenesis;
+  if (treasuryPubkey !== undefined && treasuryPubkey !== params.protocolTreasuryPubkey) {
+    throw new Error(
+      `--treasury (${treasuryPubkey}) conflicts with Genesis inscription protocolTreasuryPubkey (${params.protocolTreasuryPubkey ?? 'none'})`,
+    );
+  }
+  if (powBits !== undefined && powBits !== params.powMinBits) {
+    throw new Error(
+      `--pow-bits (${powBits}) conflicts with Genesis inscription consensus.powMinBits (${params.powMinBits})`,
+    );
+  }
+  if (cpInterval !== undefined && cpInterval !== params.checkpointInterval) {
+    throw new Error(
+      `--checkpoint-interval (${cpInterval}) conflicts with Genesis inscription consensus.checkpointInterval (${params.checkpointInterval})`,
+    );
+  }
   const candidateTips = [opts.tip ?? genesisId];
   if (typeof opts['tip-hints'] === 'string') {
     for (const t of opts['tip-hints'].split(',')) {
@@ -773,6 +876,7 @@ export async function runMinerOnce(opts) {
     rpcUrl: opts['rpc-url'] ?? null,
     rpcAuth: opts['rpc-auth'] ?? null,
     trustedCheckpoint,
+    verifiedGenesis,
   });
 
   if (opts['sync-only']) {

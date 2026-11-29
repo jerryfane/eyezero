@@ -878,7 +878,13 @@
         </section>
 
         <section class="pane" id="block-json-card">
-          <div class="pane-h"><span id="block-json-title">BLOCK INSPECTOR</span><span class="ok num">JSON</span></div>
+          <div class="pane-h">
+            <span id="block-json-title">BLOCK INSPECTOR</span>
+            <div style="display:flex;align-items:center;gap:6px">
+              <button class="btn-ghost" id="inspect-genesis-btn" style="height:22px;padding:0 7px;font-size:10px">GENESIS SPEC</button>
+              <span class="ok num">JSON</span>
+            </div>
+          </div>
           <div class="pane-b">
             <pre class="json-pre" id="block-json">Click any block row to inspect its exact signed JSON, stateRoot, and diffs.</pre>
           </div>
@@ -894,11 +900,13 @@
 
     const BOOT = JSON.parse(document.getElementById('eyezero-boot')?.textContent || '{}');
     const DEMO_MODE = BOOT.demoMode !== false;
-    const PARAMS = BOOT.network === 'mainnet'
+    const BASE_PARAMS = BOOT.network === 'mainnet'
       ? E.V1_MAINNET_PARAMS
       : BOOT.network === 'signet'
         ? E.V1_SIGNET_PARAMS
         : E.V1_DEMO_PARAMS;
+    let PARAMS = BASE_PARAMS;
+    let verifiedGenesisDoc = null;
     const UNIT = E.UNIT;
     const MAX_MEMPOOL_SLOTS = 200;
     const MAX_SEEN_SIGS = 1000;
@@ -1137,6 +1145,7 @@
     let ordBtcHeight = 924_110;
     let ordTipId = null;
     let ordConfirmationVerified = false;
+    let ordGenesisConfirmationVerified = false;
     let pinnedTrustedCheckpoint = null;
     const contentBodyCache = new Map();
     const verifiedBlockTxidsCache = new Map();
@@ -1220,18 +1229,18 @@
       return out;
     }
 
-    function recordBlockOhlc(ohlcMap, launchMap, prevState, nextState, block, btcHeight) {
+    function recordBlockOhlc(ohlcMap, launchMap, prevState, nextState, block, btcHeight, params = PARAMS) {
       for (const tx of block.txs || []) {
         if (tx.type === 'LAUNCH') {
           const tid = E.computeTokenId(prevState.chainId, tx);
           if (!launchMap.has(tid)) launchMap.set(tid, block.h);
         }
       }
-      const statsByTok = computeBlockTradeStatsCompat(prevState, block.txs || [], PARAMS);
+      const statsByTok = computeBlockTradeStatsCompat(prevState, block.txs || [], params);
       for (const [tid, tokAfter] of nextState.tokens.entries()) {
         if (!launchMap.has(tid)) launchMap.set(tid, block.h);
         const tokBefore = prevState.tokens.get(tid);
-        const open = tokBefore ? spotPriceOf(tokBefore) : Number(PARAMS.virtualI0) / Number(PARAMS.initialTokSupply);
+        const open = tokBefore ? spotPriceOf(tokBefore) : Number(params.virtualI0) / Number(params.initialTokSupply);
         const close = spotPriceOf(tokAfter);
         const st = statsByTok.get(tid);
         const volI0 = !st ? 0 : st.grossVolI0 === null ? null : Number(st.grossVolI0) / Number(UNIT);
@@ -1534,6 +1543,27 @@
       const genesisMeta = await fetchJson(`/r/inscription/${genesisId}`);
       if (!Number.isInteger(genesisMeta?.height) || genesisMeta.height < 1) throw new Error('Genesis inscription unconfirmed on ord');
       await verifyMembershipInActiveBlock(genesisId, genesisMeta);
+      const genesisConfirmationVerified = confirmationVerified;
+
+      let replayParams = BASE_PARAMS;
+      let genesisDoc = null;
+      if (typeof E.parseGenesisDoc === 'function') {
+        const cachedGenesis = contentBodyCache.get(genesisId);
+        const rawGenesisDoc = cachedGenesis ?? await fetchJson(`/content/${genesisId}`);
+        const parsedGen = E.parseGenesisDoc(rawGenesisDoc, {
+          expectedNetwork: BOOT.network ?? (DEMO_MODE ? 'demo' : null),
+          baseParams: BASE_PARAMS,
+        });
+        if (
+          BASE_PARAMS.protocolTreasuryPubkey !== null &&
+          BASE_PARAMS.protocolTreasuryPubkey !== parsedGen.params.protocolTreasuryPubkey
+        ) {
+          throw new Error('Pinned G_rules protocolTreasuryPubkey conflicts with Genesis inscription');
+        }
+        contentBodyCache.set(genesisId, rawGenesisDoc);
+        genesisDoc = parsedGen.doc;
+        replayParams = parsedGen.params;
+      }
 
       const rawChain = [];
       const visited = new Set([genesisId]);
@@ -1575,7 +1605,7 @@
             }
             restored = E.importCheckpointPages(pages, bootHeader);
           } else throw new Error(`Unsupported checkpoint mode: ${cp.mode}`);
-          E.assertStateConservation(restored, PARAMS);
+          E.assertStateConservation(restored, replayParams);
           contentBodyCache.set(cursor, blkBody);
           checkpointBoot = restored;
           checkpointEntry = { block: blk, meta };
@@ -1587,7 +1617,7 @@
       if (!checkpointBoot && cursor !== genesisId) throw new Error('Ancestry did not reach pinned genesis');
       rawChain.reverse();
 
-      const bootState = checkpointBoot ?? E.createGenesisState(genesisId, PARAMS, genesisMeta.height);
+      const bootState = checkpointBoot ?? E.createGenesisState(genesisId, replayParams, genesisMeta.height);
       let s = E.cloneState(bootState);
       const blocks = checkpointEntry ? [checkpointEntry] : [];
       const ohlcMap = new Map();
@@ -1595,12 +1625,12 @@
       for (const { blk, blkBody, meta } of rawChain) {
         const prev = s;
         const ctx = { btcHeight: meta.height, inscriptionNumber: meta.number, getBlockHash: (h) => freshHashes.get(h) ?? null };
-        s = E.applyBlock(s, blk, ctx, PARAMS);
-        recordBlockOhlc(ohlcMap, launchMap, prev, s, blk, meta.height);
+        s = E.applyBlock(s, blk, ctx, replayParams);
+        recordBlockOhlc(ohlcMap, launchMap, prev, s, blk, meta.height, replayParams);
         contentBodyCache.set(blk.id, blkBody);
         blocks.push({ block: blk, meta });
       }
-      return { state: s, bootState, blocks, ohlcMap, launchMap, genesisBtcHeight: genesisMeta.height, confirmationVerified };
+      return { state: s, bootState, blocks, ohlcMap, launchMap, genesisBtcHeight: genesisMeta.height, confirmationVerified, genesisConfirmationVerified, genesisDoc, params: replayParams };
     }
 
     function updateSyncPill() {
@@ -1637,6 +1667,7 @@
                 ordOhlcByToken = rechecked.ohlcMap;
                 ordLaunchHeightByToken = rechecked.launchMap;
                 ordConfirmationVerified = rechecked.confirmationVerified;
+                ordGenesisConfirmationVerified = rechecked.genesisConfirmationVerified;
                 incumbentValid = true;
                 if (ordConfirmationVerified !== prevConf) { updateSyncPill(); renderAll(); }
               } catch (incErr) {
@@ -1653,6 +1684,9 @@
               ordLaunchHeightByToken = candidate.launchMap;
               ordGenesisBtcHeight = candidate.genesisBtcHeight;
               ordConfirmationVerified = candidate.confirmationVerified;
+              ordGenesisConfirmationVerified = candidate.genesisConfirmationVerified;
+              if (candidate.params) PARAMS = candidate.params;
+              if (candidate.genesisDoc) verifiedGenesisDoc = candidate.genesisDoc;
               ordTipId = tipId;
               simActive = false;
               ordBtcHeight = Math.max(ordBtcHeight, ordState.tipBtcHeight);
@@ -1771,6 +1805,9 @@
         ordLaunchHeightByToken = res.launchMap;
         ordGenesisBtcHeight = res.genesisBtcHeight;
         ordConfirmationVerified = res.confirmationVerified;
+        ordGenesisConfirmationVerified = res.genesisConfirmationVerified;
+        if (res.params) PARAMS = res.params;
+        if (res.genesisDoc) verifiedGenesisDoc = res.genesisDoc;
         ordTipId = tipInfo.tipId;
         inspectedHeight = res.state.height;
         seedDemoSwapQuotes(ordState);
@@ -1830,22 +1867,24 @@
       }
     }
 
-    const RULES_SUPPORT_REFERRER = typeof PARAMS.maxReferrerFeeBps === 'bigint' && typeof E.splitLaunchFee === 'function';
-    const ACTIVE_REFERRER = (() => {
+    const RULES_SUPPORT_REFERRER = typeof BASE_PARAMS.maxReferrerFeeBps === 'bigint' && typeof E.splitLaunchFee === 'function';
+    function activeReferrer() {
       if (!RULES_SUPPORT_REFERRER) return null;
       const r = typeof BOOT.referrer === 'string' ? BOOT.referrer.trim().toLowerCase() : '';
       const bps = BOOT.refFeeBps;
       const maxBps = Number(PARAMS.maxReferrerFeeBps ?? 50n);
-      if (!r || !E.isValidXOnlyPubkey?.(r) || !Number.isInteger(bps) || bps < 1 || bps > maxBps) return null;
+      const pkOk = typeof E.isCanonicalPubkey === 'function' ? E.isCanonicalPubkey(r) : E.isValidXOnlyPubkey?.(r);
+      if (!r || !pkOk || !Number.isInteger(bps) || bps < 1 || bps > maxBps) return null;
       return { referrer: r, refFeeBps: bps };
-    })();
+    }
 
     function referrerTxFields() {
-      return ACTIVE_REFERRER ? { referrer: ACTIVE_REFERRER.referrer, refFeeBps: ACTIVE_REFERRER.refFeeBps } : {};
+      const ref = activeReferrer();
+      return ref ? { referrer: ref.referrer, refFeeBps: ref.refFeeBps } : {};
     }
 
     function feeSplitPct() {
-      const refBps = ACTIVE_REFERRER?.refFeeBps ?? 0;
+      const refBps = activeReferrer()?.refFeeBps ?? 0;
       if (typeof E.getFeeSchedule === 'function') {
         const sc = E.getFeeSchedule(PARAMS, refBps);
         const toPct = (b) => Number(((Number(b) / Number(sc.bpsDenom)) * 100).toFixed(4));
@@ -1880,7 +1919,7 @@
       return { totalFee: PARAMS.launchFee, protocolFee: 0n, minerFee: PARAMS.launchFee };
     }
 
-    function tradeFeeSplitCompat(grossI0, refBps = ACTIVE_REFERRER?.refFeeBps ?? 0) {
+    function tradeFeeSplitCompat(grossI0, refBps = activeReferrer()?.refFeeBps ?? 0) {
       if (typeof E.splitTradeFee === 'function') return E.splitTradeFee(grossI0, PARAMS, refBps);
       const totalFee = (grossI0 * PARAMS.tradeFeeBps) / PARAMS.bpsDenom;
       return { totalFee, totalBaseFee: totalFee, protocolFee: 0n, creatorFee: 0n, minerFee: totalFee, referrerFee: 0n, netI0: grossI0 - totalFee };
@@ -3204,8 +3243,18 @@
         el('div', { class: 'kpi-c' }, el('div', { class: 'kpi-k' }, 'ENTMOOT P2P'), el('div', { class: 'kpi-v' }, entmootNet?.connected ? 'LIVE' : 'LOCAL'), el('div', { class: 'kpi-s' }, `${accepted.length} pending`)),
       );
 
-      const inspectedEntry = blocksArr.find((e) => e.block.h === inspectedHeight) ?? blocksArr[blocksArr.length - 1];
-      if (inspectedEntry) {
+      const inspectedEntry = inspectedHeight === 'genesis'
+        ? null
+        : (blocksArr.find((e) => e.block.h === inspectedHeight) ?? blocksArr[blocksArr.length - 1]);
+      if (inspectedHeight === 'genesis' && verifiedGenesisDoc) {
+        const genProvenance = isSimulatedView()
+          ? 'DEMO SANDBOX · SCHEMA OK'
+          : ordGenesisConfirmationVerified
+            ? 'ORD HOST · TXID MERKLE OK · SCHEMA OK'
+            : 'UNVERIFIED HOST · SCHEMA OK';
+        $('block-json-title').textContent = `GENESIS I0 SPEC (${genProvenance})`;
+        $('block-json').textContent = JSON.stringify(verifiedGenesisDoc, null, 2);
+      } else if (inspectedEntry) {
         const b = inspectedEntry.block;
         $('block-json-title').textContent = `BLOCK #${b.h} INSPECTOR`;
         $('block-json').textContent = JSON.stringify({
@@ -3213,13 +3262,16 @@
           diffCount: b.diff.length, hasCheckpoint: Boolean(b.checkpoint), txs: b.txs,
         }, null, 2);
       }
+      $('inspect-genesis-btn').hidden = !verifiedGenesisDoc;
 
+      const cpMult = Number(PARAMS.checkpointRewardNum ?? 3n) / Number(PARAMS.checkpointRewardDen ?? 2n);
+      const cpBadgeLabel = `CP ${Number.isInteger(cpMult) ? cpMult : Number(cpMult.toFixed(2))}X`;
       $('block-list').replaceChildren(...[...blocksArr].reverse().map((entry) => {
         const b = entry.block;
         const badge = entry.simulated
           ? el('span', { class: 'tag warn' }, 'SIMULATED')
           : b.checkpoint
-            ? el('span', { class: 'tag cyan' }, 'CP 1.5X')
+            ? el('span', { class: 'tag cyan' }, cpBadgeLabel)
             : el('span', { class: `tag ${ordConfirmationVerified && !isSimulatedView() ? 'ok' : 'warn'}` }, ordConfirmationVerified && !isSimulatedView() ? 'MERKLE OK' : 'UNVERIFIED');
         return el('tr', {
           class: `clickable ${inspectedHeight === b.h ? 'selected' : ''}`,
@@ -3297,6 +3349,7 @@
       };
     }
     $('explore-search').oninput = () => renderAll();
+    $('inspect-genesis-btn').onclick = () => { inspectedHeight = 'genesis'; renderAll(); };
 
     // OHLC Chart Controls + Hover Crosshair
     for (const btn of $('chart-mode-seg').querySelectorAll('[data-cmode]')) {

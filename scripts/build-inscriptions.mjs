@@ -19,17 +19,19 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import {
+  MAX_GENESIS_REFERRER_FEE_BPS,
   UNIT,
   V1_DEMO_PARAMS,
   V1_SIGNET_PARAMS,
   applyBlock,
   buildCandidateBlock,
+  buildGenesisDoc,
   computeTokenId,
   createGenesisState,
   getPublicKeyHex,
+  isCanonicalPubkey,
   isValidBlockInscriptionId,
   isValidInscriptionId,
-  isValidXOnlyPubkey,
   meetsTarget,
   nextTarget,
   sha256Hex,
@@ -86,7 +88,7 @@ function parseBuildArgs(argv) {
   }
   if ('treasury' in opts) {
     const t = opts.treasury.trim().toLowerCase();
-    if (!isValidXOnlyPubkey(t)) throw new Error(`Invalid x-only pubkey for --treasury: ${opts.treasury}`);
+    if (!isCanonicalPubkey(t)) throw new Error(`Invalid x-only pubkey for --treasury: ${opts.treasury}`);
     opts.treasury = t;
   }
   if ('referrer' in opts || 'ref-fee-bps' in opts) {
@@ -94,11 +96,12 @@ function parseBuildArgs(argv) {
       throw new Error('--referrer and --ref-fee-bps must be provided together');
     }
     const r = opts.referrer.trim().toLowerCase();
-    if (!isValidXOnlyPubkey(r)) throw new Error(`Invalid x-only pubkey for --referrer: ${opts.referrer}`);
+    if (!isCanonicalPubkey(r)) throw new Error(`Invalid x-only pubkey for --referrer: ${opts.referrer}`);
     if (!/^\d+$/.test(opts['ref-fee-bps'])) throw new Error(`Invalid --ref-fee-bps: ${opts['ref-fee-bps']}`);
     const bps = Number(opts['ref-fee-bps']);
-    if (bps < 1 || bps > Number(V1_SIGNET_PARAMS.maxReferrerFeeBps)) {
-      throw new Error(`--ref-fee-bps must be 1..${V1_SIGNET_PARAMS.maxReferrerFeeBps}`);
+    const maxBps = 'rules-id' in opts ? MAX_GENESIS_REFERRER_FEE_BPS : Number(V1_SIGNET_PARAMS.maxReferrerFeeBps);
+    if (bps < 1 || bps > maxBps) {
+      throw new Error(`--ref-fee-bps must be 1..${maxBps}`);
     }
     opts.referrer = r;
     opts.refFeeBps = bps;
@@ -161,7 +164,7 @@ const DEMO_TREASURY_SK = '000000000000000000000000000000000000000000000000000000
 const treasuryPubkey = opts.treasury ?? (isDemo ? getPublicKeyHex(DEMO_TREASURY_SK) : null);
 
 // 1. Bundle engine/src/*.js into one clean zero-dependency ES module (g-rules.js).
-const ORDER = ['constants.js', 'crypto.js', 'pow.js', 'state.js', 'apply.js', 'btc-htlc.js'];
+const ORDER = ['constants.js', 'crypto.js', 'genesis.js', 'pow.js', 'state.js', 'apply.js', 'btc-htlc.js'];
 const parts = [
   '// eyezero (i0) G_rules v1 — zero-dependency deterministic consensus & BIP-340 engine.',
   '',
@@ -263,17 +266,12 @@ if (!isDemo) {
   const emitLocalGenesis = !opts['rules-id'];
   let genesisOut = null;
   if (emitLocalGenesis) {
-    // Emit canonical Genesis JSON for Signet inscription when generating fresh consensus rules.
-    const genesisObj = {
-      p: 'eyezero',
-      v: 1,
-      op: 'genesis',
-      network: opts.network,
-      powMinBits: V1_SIGNET_PARAMS.powMinBits,
-      retargetInterval: V1_SIGNET_PARAMS.retargetInterval,
-      checkpointInterval: V1_SIGNET_PARAMS.checkpointInterval,
-      ...(treasuryPubkey ? { protocolTreasuryPubkey: treasuryPubkey } : {}),
-    };
+    // Emit canonical self-describing Genesis JSON (I0 emission, PoW, Hybrid fees, curve, treasury).
+    const signetParams = Object.freeze({
+      ...V1_SIGNET_PARAMS,
+      protocolTreasuryPubkey: treasuryPubkey,
+    });
+    const genesisObj = buildGenesisDoc(opts.network, signetParams);
     genesisOut = JSON.stringify(genesisObj);
     writeFileSync(join(OUT, 'genesis.json'), genesisOut, 'utf8');
     filesManifest['genesis.json'] = { id: opts.genesis ?? null, role: 'asset', compress: null };
@@ -330,6 +328,9 @@ const DEMO_PARAMS = Object.freeze({
   ...V1_DEMO_PARAMS,
   protocolTreasuryPubkey: treasuryPubkey,
 });
+const demoGenesisDoc = buildGenesisDoc('demo', DEMO_PARAMS);
+writeFileSync(join(OUT, 'genesis.json'), JSON.stringify(demoGenesisDoc), 'utf8');
+filesManifest['genesis.json'] = { id: DEMO_GENESIS_ID, role: 'asset', compress: null };
 
 let state = createGenesisState(DEMO_GENESIS_ID, DEMO_PARAMS, DEMO_GENESIS_BTC_HEIGHT);
 const blocks = [];

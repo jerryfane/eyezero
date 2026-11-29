@@ -5,12 +5,12 @@ import { I0_TOKEN_ID, UNIT, V1_MAINNET_PARAMS, blockRewardForHeight } from './co
 import {
   bytesToHex,
   hexToBytes,
-  isValidXOnlyPubkey,
   schnorrSign,
   schnorrVerify,
   sha256,
   sha256Hex,
 } from './crypto.js';
+import { isCanonicalPubkey, resolveCanonicalTreasuryPubkey } from './genesis.js';
 import {
   grindBlockWorkNonce,
   isValidInscriptionId,
@@ -60,7 +60,7 @@ function parseAmount(val, field, allowZero = false) {
 }
 
 function assertPubkey(pk, label = 'pubkey') {
-  if (typeof pk !== 'string' || !HEX64_RE.test(pk) || !isValidXOnlyPubkey(pk)) {
+  if (!isCanonicalPubkey(pk)) {
     throw new Error(`Invalid secp256k1 x-only ${label}`);
   }
 }
@@ -848,15 +848,34 @@ export function parseReferrerFields(tx, params = V1_MAINNET_PARAMS) {
 }
 
 const baseFeeScheduleCache = new WeakMap();
+const FEE_SCHEDULE_KEYS = Object.freeze([
+  'protocolTreasuryPubkey',
+  'protocolFeeBps',
+  'creatorFeeBps',
+  'tradeFeeBps',
+  'launchProtocolFeeBps',
+  'bpsDenom',
+  'maxReferrerFeeBps',
+  'launchFee',
+]);
+
+function isImmutableDataParams(params) {
+  if (!params || typeof params !== 'object' || !Object.isFrozen(params)) return false;
+  for (const key of FEE_SCHEDULE_KEYS) {
+    const desc = Object.getOwnPropertyDescriptor(params, key);
+    if (!desc || !Object.prototype.hasOwnProperty.call(desc, 'value')) return false;
+  }
+  return true;
+}
 
 function getBaseFeeSchedule(params = V1_MAINNET_PARAMS) {
-  const isImmutable = Boolean(params && typeof params === 'object' && Object.isFrozen(params));
+  const isImmutable = isImmutableDataParams(params);
   if (isImmutable) {
     const cached = baseFeeScheduleCache.get(params);
     if (cached) return cached;
   }
-  const rawTreasury = params.protocolTreasuryPubkey;
-  const hasTreasury = typeof rawTreasury === 'string' && HEX64_RE.test(rawTreasury) && isValidXOnlyPubkey(rawTreasury);
+  const treasuryPubkey = resolveCanonicalTreasuryPubkey(params.protocolTreasuryPubkey, 'protocolTreasuryPubkey');
+  const hasTreasury = treasuryPubkey !== null;
   const protocolBps = hasTreasury ? (params.protocolFeeBps ?? 0n) : 0n;
   const creatorBps = params.creatorFeeBps ?? 50n;
   const minerBps = params.tradeFeeBps - protocolBps - creatorBps;
@@ -870,7 +889,7 @@ function getBaseFeeSchedule(params = V1_MAINNET_PARAMS) {
   }
   const base = Object.freeze({
     hasTreasury,
-    treasuryPubkey: hasTreasury ? rawTreasury : null,
+    treasuryPubkey,
     bpsDenom: params.bpsDenom,
     baseTradeBps: params.tradeFeeBps,
     protocolBps,

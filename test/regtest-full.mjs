@@ -23,6 +23,7 @@ import {
   assertStateConservation,
   buildAndSignHtlcClaimTx,
   buildAndSignHtlcRefundTx,
+  buildGenesisDoc,
   computeSwapId,
   deriveTaprootHtlc,
   getBalance,
@@ -176,7 +177,7 @@ const provider = new BitcoindProvider({ url: rpcUrl, auth: `${rpcUser}:${rpcPass
 // Inscribe Genesis
 const gFunding = await fundingUtxos(provider, addrs.payment);
 const gMined = await mineVanityInscription({
-  bodyBytes: Buffer.from(JSON.stringify({ p: 'eyezero', v: 1, op: 'genesis', network: 'regtest' })),
+  bodyBytes: Buffer.from(JSON.stringify(buildGenesisDoc('regtest', { ...V1_TEST_PARAMS, powMinBits: 12, checkpointInterval: 4 }))),
   target: (1n << 256n) - 1n,
   currentBtcHeight: btcH,
   funding: gFunding,

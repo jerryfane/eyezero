@@ -8,12 +8,14 @@ import {
   V1_SIGNET_PARAMS,
   V1_TEST_PARAMS,
   applyBlock,
+  assertParamsMatchGenesis,
   assertStateConservation,
   bitsToTarget,
   blockRewardForHeight,
   buildAndSignHtlcClaimTx,
   buildAndSignHtlcRefundTx,
   buildCandidateBlock,
+  buildGenesisDoc,
   bytesToHex,
   compareChainTips,
   computeBlockTradeStats,
@@ -33,8 +35,10 @@ import {
   grindBlockWorkNonce,
   importCheckpoint,
   importCheckpointPages,
+  isCanonicalPubkey,
   meetsTarget,
   nextTarget,
+  parseGenesisDoc,
   previewPending,
   resolvePendingMempool,
   sha256,
@@ -816,7 +820,7 @@ describe('Signet production parameters and inscription build CLI', () => {
       if (req.url === '/r/blockhash/250001') return res.end(JSON.stringify(fakeBlockHash(250_001)));
       if (req.url === `/r/inscription/${signetGenesis}`) return res.end(JSON.stringify({ height: 250_000, number: 499 }));
       if (req.url === `/content/${signetGenesis}`) {
-        return res.end(JSON.stringify({ p: 'eyezero', v: 1, op: 'genesis', network: 'signet' }));
+        return res.end(JSON.stringify(buildGenesisDoc('signet', V1_SIGNET_PARAMS)));
       }
       if (req.url === `/r/inscription/${sigBlk.block.id}`) return res.end(JSON.stringify({ height: 250_001, number: 500 }));
       if (req.url === `/content/${sigBlk.block.id}`) return res.end(JSON.stringify(sigBlk.block));
@@ -1373,27 +1377,28 @@ describe('Signet production parameters and inscription build CLI', () => {
       assert.equal(raced.accepted[0].sig, validPendingBuy.sig);
     }
 
-    // 4b. getFeeSchedule returns unified single-source bps, caches frozen configs (single read),
-    //     never caches stale mutable configs, rejects non-canonical uppercase treasury,
+    // 4b. getFeeSchedule returns unified single-source bps, caches frozen data configs (not getters or mutable objects),
+    //     rejects non-canonical uppercase treasury at configuration boundary,
     //     and computeBlockTradeStats rejects malformed SELL referral fields consistently with settlement!
-    let treasuryReads = 0;
-    const probeParams = Object.freeze({
-      ...hybridParams,
-      get protocolTreasuryPubkey() {
-        treasuryReads += 1;
-        return treasury.pk;
-      },
-    });
-    const sched = getFeeSchedule(probeParams, 25n);
+    const sched = getFeeSchedule(hybridParams, 25n);
     assert.equal(sched.protocolBps, 50n);
     assert.equal(sched.creatorBps, 50n);
     assert.equal(sched.minerBps, 25n);
     assert.equal(sched.referrerBps, 25n);
     assert.equal(sched.totalTradeBps, 150n);
-    splitLaunchFee(probeParams);
-    splitTradeFee(100n * UNIT, probeParams, 25n);
-    splitTradeFee(50n * UNIT, probeParams, 50n);
-    assert.equal(treasuryReads, 1, 'Base fee schedule & treasury curve check must run once per frozen params object');
+
+    // Frozen accessor-backed getter params must NOT cache stale values across getter mutations!
+    let dynamicTreasury = treasury.pk;
+    const getterParams = Object.freeze({
+      ...hybridParams,
+      get protocolTreasuryPubkey() {
+        return dynamicTreasury;
+      },
+    });
+    assert.equal(splitLaunchFee(getterParams).protocolFee, 5n * UNIT);
+    dynamicTreasury = null;
+    assert.equal(splitLaunchFee(getterParams).protocolFee, 0n);
+    assert.equal(splitLaunchFee(getterParams).treasuryPubkey, null);
 
     // Mutable params object must NEVER return stale cached treasury after mutation!
     const mutableParams = { ...hybridParams };
@@ -1402,10 +1407,9 @@ describe('Signet production parameters and inscription build CLI', () => {
     assert.equal(splitLaunchFee(mutableParams).protocolFee, 0n);
     assert.equal(splitLaunchFee(mutableParams).treasuryPubkey, null);
 
-    // Non-canonical uppercase treasury key is ignored (cannot create unspendable uppercase account alias)
+    // Non-canonical uppercase treasury key is explicitly rejected (distinguishes invalid supplied key from absent null)!
     const upperParams = Object.freeze({ ...hybridParams, protocolTreasuryPubkey: treasury.pk.toUpperCase() });
-    assert.equal(splitLaunchFee(upperParams).protocolFee, 0n);
-    assert.equal(splitLaunchFee(upperParams).treasuryPubkey, null);
+    assert.throws(() => splitLaunchFee(upperParams), /Invalid canonical lowercase protocolTreasuryPubkey/);
 
     const badNullSell = signTx(afterSell.chainId, {
       type: 'SELL', from: trader.pk, tokenId: tokId, tokIn: (10n * UNIT).toString(), minI0Out: '0',
@@ -1438,6 +1442,14 @@ describe('Signet production parameters and inscription build CLI', () => {
       const indexHtml = readFileSync(join(tmpOut, 'index.html'), 'utf8');
       assert.ok(rulesSrc.includes(`protocolTreasuryPubkey: '${treasury.pk}'`));
       assert.equal(genesisJson.protocolTreasuryPubkey, treasury.pk);
+      assert.equal(genesisJson.token.ticker, 'I0');
+      assert.equal(genesisJson.token.premine, '0');
+      assert.equal(genesisJson.token.initialBlockReward, V1_SIGNET_PARAMS.initialBlockReward.toString());
+      assert.equal(genesisJson.token.halvingInterval, V1_SIGNET_PARAMS.halvingInterval);
+      assert.equal(genesisJson.fees.tradeFeeBps, Number(V1_SIGNET_PARAMS.tradeFeeBps));
+      assert.equal(genesisJson.curve.initialTokSupply, V1_SIGNET_PARAMS.initialTokSupply.toString());
+      const parsedOut = parseGenesisDoc(genesisJson, { expectedNetwork: 'signet', baseParams: V1_SIGNET_PARAMS });
+      assertParamsMatchGenesis(parsedOut.params, Object.freeze({ ...V1_SIGNET_PARAMS, protocolTreasuryPubkey: treasury.pk }));
       assert.ok(indexHtml.includes(`"referrer":"${referrer.pk}"`) && indexHtml.includes('"refFeeBps":25'));
 
       const fakeRulesId = 'aa'.repeat(32) + 'i0';
@@ -1480,13 +1492,10 @@ describe('Signet production parameters and inscription build CLI', () => {
     }, miner.sk);
     const b2 = mineBlock(s, { miner: miner.pk, txs: [launchTx], btcHeight: 260_002, inscriptionNumber: 601, params: sigParams });
 
+    const validGenesisDoc = buildGenesisDoc('signet', sigParams);
     let genesisResponse = {
       status: 200,
-      body: JSON.stringify({
-        p: 'eyezero', v: 1, op: 'genesis', network: 'signet',
-        powMinBits: sigParams.powMinBits, retargetInterval: sigParams.retargetInterval, checkpointInterval: sigParams.checkpointInterval,
-        protocolTreasuryPubkey: treasury.pk,
-      }),
+      body: JSON.stringify(validGenesisDoc),
     };
     let reqCount = 0;
     const srv = createServer((req, res) => {
@@ -1516,10 +1525,18 @@ describe('Signet production parameters and inscription build CLI', () => {
       // 2. Matching --treasury succeeds!
       const exact = await runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: b2.block.id, treasury: treasury.pk });
       assert.equal(exact.height, 2);
-      // 3. Conflicting --treasury is rejected BEFORE sync!
+      // 3. Conflicting --treasury, --pow-bits, or --checkpoint-interval is rejected BEFORE sync!
       await assert.rejects(
         () => runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: b2.block.id, treasury: wrongTreasury.pk }),
         /conflicts with Genesis inscription protocolTreasuryPubkey/,
+      );
+      await assert.rejects(
+        () => runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: b2.block.id, 'pow-bits': 8 }),
+        /conflicts with Genesis inscription consensus\.powMinBits/,
+      );
+      await assert.rejects(
+        () => runMinerOnce({ network: 'signet', 'sync-only': true, 'ord-url': ordUrl, genesis: signetGenesis, tip: b2.block.id, 'checkpoint-interval': 6 }),
+        /conflicts with Genesis inscription consensus\.checkpointInterval/,
       );
       // 4. Fail-closed on malformed --genesis (zero HTTP requests!), uppercase treasury, HTTP 503, malformed JSON, wrong op, wrong version, and wrong network!
       const reqsBeforeBadGenesis = reqCount;
@@ -1530,12 +1547,13 @@ describe('Signet production parameters and inscription build CLI', () => {
       assert.equal(reqCount, reqsBeforeBadGenesis, 'Malformed --genesis must fail BEFORE hitting ord HTTP');
 
       for (const bad of [
-        { status: 200, body: JSON.stringify({ p: 'eyezero', v: 1, op: 'genesis', network: 'signet', protocolTreasuryPubkey: treasury.pk.toUpperCase() }), pat: /Invalid canonical lowercase protocolTreasuryPubkey/ },
+        { status: 200, body: JSON.stringify({ ...validGenesisDoc, protocolTreasuryPubkey: treasury.pk.toUpperCase() }), pat: /Invalid canonical lowercase Genesis protocolTreasuryPubkey/ },
         { status: 503, body: 'unavailable', pat: /Cannot load pinned Genesis inscription/ },
         { status: 200, body: '{not json', pat: /Invalid JSON in pinned Genesis inscription/ },
-        { status: 200, body: JSON.stringify({ p: 'eyezero', v: 1, op: 'not-genesis', network: 'signet' }), pat: /Invalid Genesis inscription/ },
-        { status: 200, body: JSON.stringify({ p: 'eyezero', v: 2, op: 'genesis', network: 'signet' }), pat: /Invalid Genesis inscription/ },
-        { status: 200, body: JSON.stringify({ p: 'eyezero', v: 1, op: 'genesis', network: 'regtest' }), pat: /Invalid Genesis inscription/ },
+        { status: 200, body: JSON.stringify({ ...validGenesisDoc, op: 'not-genesis' }), pat: /Invalid Genesis header/ },
+        { status: 200, body: JSON.stringify({ ...validGenesisDoc, v: 2 }), pat: /Invalid Genesis header/ },
+        { status: 200, body: JSON.stringify({ ...validGenesisDoc, network: 'regtest' }), pat: /does not match expected network/ },
+        { status: 200, body: JSON.stringify({ ...validGenesisDoc, token: { ...validGenesisDoc.token, premine: '100' } }), pat: /Invalid Genesis token\.premine/ },
       ]) {
         genesisResponse = bad;
         await assert.rejects(
@@ -1549,6 +1567,145 @@ describe('Signet production parameters and inscription build CLI', () => {
       }
     } finally {
       srv.close();
+    }
+  });
+
+  it('Canonical Genesis JSON spec round-trips all I0 monetary/consensus/fee/curve params and passes 300-case seeded parser property suite', async () => {
+    // 1. Custom Genesis monetary & fee parameters drive real applyBlock() + runMinerOnce() end-to-end!
+    const miner = keyFor(105);
+    const treasury = keyFor(106);
+    const customGenesisId = '00000000000000000000000000000000000000000000000000000000000000aai0';
+    const customParams = Object.freeze({
+      ...V1_TEST_PARAMS,
+      initialBlockReward: 500n * UNIT,
+      halvingInterval: 10_000,
+      checkpointInterval: 2,
+      checkpointRewardNum: 2n,
+      checkpointRewardDen: 1n,
+      launchFee: 20n * UNIT,
+      protocolFeeBps: 40n,
+      creatorFeeBps: 40n,
+      tradeFeeBps: 100n,
+      maxReferrerFeeBps: 25n,
+      protocolTreasuryPubkey: treasury.pk,
+    });
+    const customDoc = buildGenesisDoc('regtest', customParams);
+    const reparsed = parseGenesisDoc(JSON.parse(JSON.stringify(customDoc)), { expectedNetwork: 'regtest' });
+    assertParamsMatchGenesis(reparsed.params, customParams);
+    assert.equal(isCanonicalPubkey(treasury.pk), true);
+    assert.equal(isCanonicalPubkey(treasury.pk.toUpperCase()), false);
+
+    // Block #1 mints 500 I0 (custom reward), Block #2 (checkpointInterval=2) mints 1000 I0 (2x custom checkpoint bonus)!
+    let s = createGenesisState(customGenesisId, reparsed.params, 300_000);
+    const b1 = mineBlock(s, { miner: miner.pk, btcHeight: 300_001, inscriptionNumber: 700, params: reparsed.params });
+    assert.equal(getBalance(b1.next, miner.pk, I0_TOKEN_ID), 500n * UNIT);
+    const b2 = mineBlock(b1.next, { miner: miner.pk, btcHeight: 300_002, inscriptionNumber: 701, params: reparsed.params });
+    assert.equal(getBalance(b2.next, miner.pk, I0_TOKEN_ID), 1_500n * UNIT);
+
+    // Miner CLI auto-adopts custom I0 reward & checkpoint multiplier purely from /content/<genesisId>!
+    const srv = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/r/blockheight') return res.end('300002');
+      if (req.url === '/r/blockhash/300000') return res.end(JSON.stringify(fakeBlockHash(300_000)));
+      if (req.url === '/r/blockhash/300001') return res.end(JSON.stringify(fakeBlockHash(300_001)));
+      if (req.url === '/r/blockhash/300002') return res.end(JSON.stringify(fakeBlockHash(300_002)));
+      if (req.url === `/r/inscription/${customGenesisId}`) return res.end(JSON.stringify({ height: 300_000, number: 699 }));
+      if (req.url === `/content/${customGenesisId}`) return res.end(JSON.stringify(customDoc));
+      if (req.url === `/r/inscription/${b1.block.id}`) return res.end(JSON.stringify({ height: 300_001, number: 700 }));
+      if (req.url === `/content/${b1.block.id}`) return res.end(JSON.stringify(b1.block));
+      if (req.url === `/r/inscription/${b2.block.id}`) return res.end(JSON.stringify({ height: 300_002, number: 701 }));
+      if (req.url === `/content/${b2.block.id}`) return res.end(JSON.stringify(b2.block));
+      res.statusCode = 404; res.end('not found');
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const synced = await runMinerOnce({
+        network: 'regtest',
+        'sync-only': true,
+        'ord-url': `http://127.0.0.1:${srv.address().port}`,
+        genesis: customGenesisId,
+        tip: b2.block.id,
+      });
+      assert.equal(synced.height, 2);
+      assert.equal(synced.tipId, b2.block.id);
+    } finally {
+      srv.close();
+    }
+
+    // 2. Deterministic 300-case seeded property/fuzz suite for parseGenesisDoc()!
+    let seed = 0x10a5e3d1;
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const randInt = (min, max) => min + (nextRand() % (max - min + 1));
+    const networks = ['mainnet', 'signet', 'regtest', 'testnet', 'testnet4', 'demo'];
+
+    // 150 randomized valid Genesis configurations round-trip identically
+    for (let i = 0; i < 150; i++) {
+      const net = networks[i % networks.length];
+      const protocolFeeBps = BigInt(randInt(0, 200));
+      const creatorFeeBps = BigInt(randInt(0, 200));
+      const minerExtraBps = BigInt(randInt(0, 200));
+      const tradeFeeBps = protocolFeeBps + creatorFeeBps + minerExtraBps;
+      const maxReferrerFeeBps = BigInt(randInt(0, 500));
+      const den = BigInt(randInt(1, 8));
+      const num = den + BigInt(randInt(0, 8));
+      const p = Object.freeze({
+        ...V1_TEST_PARAMS,
+        initialBlockReward: BigInt(randInt(1, 50_000)) * UNIT,
+        halvingInterval: randInt(1, 500_000),
+        maxHalvings: randInt(1, 64),
+        checkpointRewardNum: num,
+        checkpointRewardDen: den,
+        powMinBits: randInt(1, 255),
+        retargetInterval: randInt(1, 2016),
+        targetBtcBlocksPerBlock: BigInt(randInt(1, 20)),
+        retargetClampNum: BigInt(randInt(2, 16)),
+        btcRefMaxLag: randInt(1, 144),
+        checkpointInterval: randInt(1, 1000),
+        launchFee: BigInt(randInt(0, 1000)) * UNIT,
+        launchProtocolFeeBps: BigInt(randInt(0, 10_000)),
+        tradeFeeBps,
+        protocolFeeBps,
+        creatorFeeBps,
+        maxReferrerFeeBps,
+        virtualI0: BigInt(randInt(100, 100_000)) * UNIT,
+        initialTokSupply: BigInt(randInt(1_000, 1_000_000_000)) * UNIT,
+        protocolTreasuryPubkey: i % 2 === 0 ? treasury.pk : null,
+      });
+      const built = buildGenesisDoc(net, p);
+      const { params: decoded } = parseGenesisDoc(JSON.parse(JSON.stringify(built)), { expectedNetwork: net });
+      assertParamsMatchGenesis(decoded, p);
+      assert.ok(blockRewardForHeight(1, decoded) > 0n);
+      const lf = splitLaunchFee(decoded);
+      assert.equal(lf.protocolFee + lf.minerFee, lf.totalFee);
+      const tf = splitTradeFee(100n * UNIT, decoded, maxReferrerFeeBps);
+      assert.equal(tf.protocolFee + tf.creatorFee + tf.minerFee + tf.referrerFee, tf.totalFee);
+    }
+
+    // 150 deterministic mutated/malformed Genesis documents MUST fail closed
+    const baseDoc = buildGenesisDoc('signet', V1_SIGNET_PARAMS);
+    for (let i = 0; i < 160; i++) {
+      const mut = JSON.parse(JSON.stringify(baseDoc));
+      const mode = i % 16;
+      if (mode === 0) mut.extraField = 1;
+      else if (mode === 1) delete mut.protocolTreasuryPubkey;
+      else if (mode === 2) mut.token.premine = String(randInt(1, 10_000));
+      else if (mode === 3) mut.token.initialBlockReward = '001000';
+      else if (mode === 4) mut.token.initialBlockReward = 1000;
+      else if (mode === 5) mut.token.checkpointRewardNum = 1;
+      else if (mode === 6) mut.consensus.powMinBits = i % 2 === 0 ? 0 : 256;
+      else if (mode === 7) mut.fees.protocolFeeBps = 100; // 100 + 50 > 125
+      else if (mode === 8) mut.fees.maxReferrerFeeBps = 1001;
+      else if (mode === 9) mut.fees.bpsDenom = 1000;
+      else if (mode === 10) mut.curve.virtualI0 = '0';
+      else if (mode === 11) mut.curve.extra = 'x';
+      else if (mode === 12) mut.protocolTreasuryPubkey = treasury.pk.toUpperCase();
+      else if (mode === 13) mut.protocolTreasuryPubkey = 'ff'.repeat(32); // off-curve
+      else if (mode === 14) mut.token.maxHalvings = 0;
+      else mut.network = 'bitcoin-invalid';
+      assert.throws(() => parseGenesisDoc(mut), `Mutation #${i} (mode=${mode}) must fail closed`);
     }
   });
 });

@@ -223,6 +223,7 @@ function loadUiMinerHarness(overrides = {}) {
       persistGet,
       persistSet,
       persistRemove,
+      isKeyPersisted,
       refreshFuelWalletUtxos,
       selectFuelUtxosForTarget,
       waitForCommitVisibleOnRelay,
@@ -2008,10 +2009,10 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       window: { self: null, top: null, XverseProviders: { BitcoinProvider: prov1 } },
     });
     const sw1 = h1.createSessionWallet();
-    assert.equal(sw1.persisted, true, 'Dedicated wallet origin must persist trading wallet');
+    assert.equal(h1.isKeyPersisted('sessionSk', sw1.sk), true, 'Dedicated wallet origin must persist trading wallet');
     const fw1 = h1.ensureFuelWallet();
     assert(fw1 && fw1.address.startsWith('tb1p'), 'Expected Signet Fuel P2TR address');
-    assert.equal(fw1.persisted, true, 'Dedicated wallet origin must persist Fuel wallet');
+    assert.equal(h1.isKeyPersisted('fuelSk', fw1.privHex), true, 'Dedicated wallet origin must persist Fuel wallet');
     const connOk = await h1.connectXverse({ targetNetwork: 'Signet', quiet: true });
     assert.equal(connOk, true);
     assert.equal(h1.persistGet('xverseConnected'), '1');
@@ -2027,12 +2028,12 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const sw2 = h2.createSessionWallet();
     assert.equal(sw2.pk, sw1.pk, 'Trading pubkey must restore identically across page refreshes');
     assert.equal(sw2.sk, sw1.sk);
-    assert.equal(sw2.persisted, true);
+    assert.equal(h2.isKeyPersisted('sessionSk', sw2.sk), true);
     const fw2 = h2.ensureFuelWallet();
     assert.equal(fw2.address, fw1.address, 'Fuel address must persist across page refreshes');
     assert.equal(fw2.inscriptionAddress, fw1.inscriptionAddress, 'Fuel inscription vault must persist across refreshes');
     assert.equal(fw2.privHex, fw1.privHex, 'Fuel private key must persist across refreshes');
-    assert.equal(fw2.persisted, true);
+    assert.equal(h2.isKeyPersisted('fuelSk', fw2.privHex), true);
 
     const silentOk = await h2.trySilentReconnectXverse();
     assert.equal(silentOk, true, 'Expected silent Xverse reconnect after reload');
@@ -2175,12 +2176,12 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       });
       const swDis = hDis.createSessionWallet();
       const fwDis = hDis.ensureFuelWallet();
-      assert.equal(swDis.persisted, false, `${disallowedHost} must not persist trading key`);
-      assert.equal(fwDis.persisted, false, `${disallowedHost} must not persist Fuel key`);
+      assert.equal(hDis.isKeyPersisted('sessionSk', swDis.sk), false, `${disallowedHost} must not persist trading key`);
+      assert.equal(hDis.isKeyPersisted('fuelSk', fwDis.privHex), false, `${disallowedHost} must not persist Fuel key`);
       assert.equal(sharedBacking.size, 0, `${disallowedHost} must write zero sensitive keys to localStorage`);
     }
 
-    // Quota-denied import must mark fuelWalletState.persisted = false (not promise reload recovery!)
+    // Quota-denied import & cross-tab key replacement must show top-level Fuel warning OUTSIDE <details>
     const quotaStorage = {
       getItem: (k) => mockStorage.getItem(k),
       setItem: () => { throw new Error('QuotaExceededError'); },
@@ -2188,10 +2189,20 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     };
     const hQuota = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId }, localStorage: quotaStorage });
     hQuota.importFuelWalletKeyHex('66'.repeat(32));
-    assert.equal(hQuota.fuelWalletState.persisted, false, 'Quota-denied Fuel import must set persisted=false');
+    assert.equal(hQuota.isKeyPersisted('fuelSk', '66'.repeat(32)), false, 'Quota-denied Fuel import must not report persisted');
     hQuota.renderSignetMinerUi();
-    const renderedFuelText = JSON.stringify(hQuota.domNodes['mine-fuel-card'].children);
-    assert(renderedFuelText.includes('Session-only Fuel key'), 'Quota-denied Fuel panel must warn key is session-only');
+    const fuelBodyKids = hQuota.domNodes['mine-fuel-card'].children[1].kids;
+    const topLevelWarn = fuelBodyKids.some((k) => k?.tag === 'div' && String(k.attrs?.class || '').includes('warn') && JSON.stringify(k.kids).includes('Session-only Fuel key'));
+    assert(topLevelWarn, 'Fuel backup warning must render visibly beside top-up controls (outside Advanced details)');
+
+    // Cross-tab rotation: when another tab overwrites fuelSk & sessionSk, Tab 1 immediately sees live isKeyPersisted() === false and shows top-level warning!
+    h1.persistSet('sessionSk', '77'.repeat(32));
+    h1.persistSet('fuelSk', '88'.repeat(32));
+    assert.equal(h1.isKeyPersisted('sessionSk', sw1.sk), false, 'Cross-tab sessionSk replacement must immediately flip saved status');
+    assert.equal(h1.isKeyPersisted('fuelSk', fw1.privHex), false, 'Cross-tab fuelSk replacement must immediately flip saved status');
+    h1.renderSignetMinerUi();
+    const h1TopWarn = h1.domNodes['mine-fuel-card'].children[1].kids.some((k) => k?.tag === 'div' && String(k.attrs?.class || '').includes('warn') && JSON.stringify(k.kids).includes('Session-only Fuel key'));
+    assert(h1TopWarn, 'Cross-tab fuelSk replacement must immediately surface visible Fuel warning');
 
     const hFramed = loadUiMinerHarness({
       BOOT: { network: 'signet', genesisId },

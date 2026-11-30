@@ -1230,6 +1230,10 @@
         return false;
       }
     }
+
+    function isKeyPersisted(name, expectedHex) {
+      return Boolean(expectedHex) && persistGet(name) === expectedHex;
+    }
     // End Scoped Browser Persistence
 
     const $ = (id) => document.getElementById(id);
@@ -1415,12 +1419,12 @@
       const saved = persistGet('sessionSk');
       if (saved && HEX64_RE.test(saved)) {
         try {
-          return { id: 'local', name: 'Session Wallet', demo: false, sk: saved, pk: E.getPublicKeyHex(saved), persisted: true };
+          return { id: 'local', name: 'Session Wallet', demo: false, sk: saved, pk: E.getPublicKeyHex(saved) };
         } catch {}
       }
       const sk = randomHex32();
-      const persisted = persistSet('sessionSk', sk);
-      return { id: 'local', name: 'Session Wallet', demo: false, sk, pk: E.getPublicKeyHex(sk), persisted };
+      persistSet('sessionSk', sk);
+      return { id: 'local', name: 'Session Wallet', demo: false, sk, pk: E.getPublicKeyHex(sk) };
     }
 
     let localWallet = createSessionWallet();
@@ -3134,7 +3138,6 @@
           const derived = E.deriveP2trAddress(priv, 'signet');
           const ins = deriveFuelInscriptionWallet(priv);
           bindFuelWalletIdentity(priv, saved, derived, ins);
-          fuelWalletState.persisted = true;
           return fuelWalletState;
         } catch {}
       }
@@ -3144,7 +3147,7 @@
       const derived = E.deriveP2trAddress(priv, 'signet');
       const ins = deriveFuelInscriptionWallet(priv);
       bindFuelWalletIdentity(priv, privHex, derived, ins);
-      fuelWalletState.persisted = persistSet('fuelSk', privHex);
+      persistSet('fuelSk', privHex);
       return fuelWalletState;
     }
 
@@ -3161,7 +3164,7 @@
       const derived = E.deriveP2trAddress(priv, 'signet');
       const ins = deriveFuelInscriptionWallet(priv);
       bindFuelWalletIdentity(priv, clean, derived, ins);
-      fuelWalletState.persisted = persistSet('fuelSk', clean);
+      persistSet('fuelSk', clean);
       fuelWalletState.utxos = [];
       fuelWalletState.confirmedSats = 0;
       fuelWalletState.unconfirmedSats = 0;
@@ -5171,6 +5174,7 @@
           style: 'height:26px;font-size:10.5px;flex:1;min-width:160px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 8px',
           oninput: (e) => { fw.withdrawDestInput = e.target.value; },
         });
+        const fuelSaved = isKeyPersisted('fuelSk', fw.privHex);
         fuelBody.push(
           el('div', { class: 'dim', style: 'font-size:11.5px' }, 'Small Signet BTC balance that pays commit fees automatically so Xverse never pops up mid-session.'),
           el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' },
@@ -5189,6 +5193,11 @@
             el('button', { class: 'btn-ghost', style: 'height:28px;font-size:11px', disabled: fw.loading, onclick: () => refreshFuelWalletUtxos() }, fw.loading ? 'Refreshing...' : 'Refresh'),
           ),
         );
+        if (!fuelSaved) {
+          fuelBody.push(el('div', { class: 'warn', style: 'font-size:11px' },
+            'Session-only Fuel key (not saved in browser storage, or replaced by another tab). Back up your Fuel key in Advanced BEFORE funding, or Withdraw All before closing.',
+          ));
+        }
         if (fw.ambiguousSpends.length > 0) {
           fuelBody.push(el('div', { class: 'warn num', style: 'font-size:10.5px' }, `${fw.ambiguousSpends.length} prior Fuel tx(s) awaiting relay reconciliation; inputs are reserved to prevent double-spends.`));
         }
@@ -5216,10 +5225,10 @@
             }, fw.showImportBox ? 'Hide Import' : 'Import Fuel Key'),
           ),
           withdrawInput,
-          el('div', { class: fw.persisted ? 'dim' : 'warn', style: 'font-size:10.5px' },
-            fw.persisted
+          el('div', { class: fuelSaved ? 'dim' : 'warn', style: 'font-size:10.5px' },
+            fuelSaved
               ? 'Fuel key saved in this browser across refreshes. Back up your Fuel key to move devices, or Withdraw All anytime.'
-              : 'Session-only Fuel key (not saved in browser storage on this origin/quota). Back up your Fuel key BEFORE funding, or Withdraw All before closing this tab.',
+              : 'Session-only Fuel key (not saved in browser storage, or replaced by another tab). Back up your Fuel key BEFORE funding, or Withdraw All before closing.',
           ),
         ];
         if (fw.showImportBox) {
@@ -6829,10 +6838,11 @@
       $('wallet-sk-box').textContent = revealSecretVisible ? localWallet.sk : '';
       const keyNote = $('wallet-key-storage-note');
       if (keyNote) {
-        keyNote.className = localWallet.persisted ? 'dim' : 'warn';
-        keyNote.textContent = localWallet.persisted
+        const keySaved = isKeyPersisted('sessionSk', localWallet.sk);
+        keyNote.className = keySaved ? 'dim' : 'warn';
+        keyNote.textContent = keySaved
           ? 'BIP-340 EyeZero key is saved locally in this browser across refreshes and never sent over the network.'
-          : 'Session-only BIP-340 key (not saved in browser storage on this origin/quota) — back up your key before funding or closing this tab.';
+          : 'Session-only BIP-340 key (not saved in browser storage, or replaced by another tab) — back up your key before funding or closing this tab.';
       }
       $('wallet-reveal-btn').textContent = revealSecretVisible ? 'HIDE HEX' : 'REVEAL HEX';
 
@@ -7455,7 +7465,6 @@
         localWallet.sk = sk;
         localWallet.pk = E.getPublicKeyHex(sk);
         const saved = persistSet('sessionSk', sk);
-        localWallet.persisted = saved;
         $('wallet-import-sk').value = '';
         activePersona = localWallet;
         refreshWalletSelects();
@@ -7468,7 +7477,6 @@
       localWallet.sk = randomHex32();
       localWallet.pk = E.getPublicKeyHex(localWallet.sk);
       const saved = persistSet('sessionSk', localWallet.sk);
-      localWallet.persisted = saved;
       activePersona = localWallet;
       refreshWalletSelects();
       showMsg('action-msg', `${saved ? 'Generated & saved new' : 'Generated new session-only'} BIP-340 key (${localWallet.pk.slice(0, 14)}...)`, 'ok-b');
@@ -7608,6 +7616,10 @@
         if (getXverseProvider()) trySilentReconnectXverse().catch(() => {});
       }, { once: true });
     }
+    window.addEventListener('storage', () => {
+      renderSignetMinerUi();
+      if (ordState) renderAll();
+    });
     if (BOOT.network === 'signet' && !DEMO_MODE) {
       ensureFuelWallet();
       refreshFuelWalletUtxos().catch(() => {});

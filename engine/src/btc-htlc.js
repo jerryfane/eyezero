@@ -182,7 +182,7 @@ export function addressToScriptPubKey(address, expectedNetwork = null) {
 
 // --- Bitcoin Script & Serialization Helpers ---
 
-function u32LE(n) {
+export function u32LE(n) {
   if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) {
     throw new Error(`u32LE out of range: ${n}`);
   }
@@ -191,7 +191,7 @@ function u32LE(n) {
   return b;
 }
 
-function u64LE(n) {
+export function u64LE(n) {
   const bi = BigInt(n);
   if (bi < 0n || bi > 0xffffffffffffffffn) {
     throw new Error(`u64LE out of range: ${bi}`);
@@ -201,7 +201,7 @@ function u64LE(n) {
   return b;
 }
 
-function encodeVarInt(n) {
+export function encodeVarInt(n) {
   if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new Error(`Invalid varint: ${n}`);
   if (n < 0xfd) return new Uint8Array([n]);
   if (n <= 0xffff) {
@@ -239,7 +239,7 @@ function pushData(bytes) {
   throw new Error('Data push too large for HTLC script');
 }
 
-function tapLeafHash(scriptBytes) {
+export function tapLeafHash(scriptBytes) {
   return taggedHash(
     'TapLeaf',
     new Uint8Array([LEAF_VERSION_TAPSCRIPT]),
@@ -395,7 +395,7 @@ function validateSpendInputs({ utxo, htlc, feeSats }) {
 }
 
 // Compute BIP-341 Tapscript sighash (SIGHASH_DEFAULT = 0x00) for a 1-input, 1-output spend.
-function computeTapscriptSighash({
+export function computeTapscriptSighash({
   version,
   lockTime,
   prevTxidLE,
@@ -436,7 +436,7 @@ function computeTapscriptSighash({
   return taggedHash('TapSighash', sigMsg);
 }
 
-function serializeSegwitTx({
+export function serializeSegwitTx({
   version,
   lockTime,
   prevTxidLE,

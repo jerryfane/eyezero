@@ -1579,10 +1579,10 @@
           txIndex += 1;
         }
         const insIdx = Number(inscriptionId.slice(65));
-        const candidateNum = (txIndex < 100_000 && Number.isInteger(insIdx) && insIdx >= 0 && insIdx < 1000)
-          ? (meta.height * 100_000 + txIndex) * 1000 + insIdx
-          : null;
-        return { verified: true, derivedNumber: Number.isSafeInteger(candidateNum) ? candidateNum : null };
+        return {
+          verified: true,
+          blockPos: Number.isInteger(insIdx) && insIdx >= 0 ? { txIndex, insIdx } : null,
+        };
       }
 
       // Pipeline Round-Trip #1: fetch Genesis metadata + Genesis JSON + Tip block/metadata all in parallel!
@@ -1692,9 +1692,9 @@
         const vRes = childVerifyResults[i];
         const rawNum = rawChain[i].meta?.number;
         const hasHostNum = Number.isSafeInteger(rawNum) && rawNum >= 0;
-        const hasDerivedNum = Number.isSafeInteger(vRes?.derivedNumber) && vRes.derivedNumber >= 0;
-        rawChain[i].resolvedNumber = hasDerivedNum ? vRes.derivedNumber : (hasHostNum ? rawNum : 0);
-        rawChain[i].orderResolved = hasDerivedNum || hasHostNum;
+        rawChain[i].resolvedNumber = hasHostNum ? rawNum : 0;
+        rawChain[i].hostOrderResolved = hasHostNum;
+        rawChain[i].blockPos = vRes?.blockPos ?? null;
       }
       rawChain.reverse();
 
@@ -1703,17 +1703,17 @@
       const blocks = checkpointEntry ? [checkpointEntry] : [];
       const ohlcMap = new Map();
       const launchMap = new Map();
-      let tipOrderResolved = true;
-      for (const { blk, blkBody, meta, resolvedNumber, orderResolved } of rawChain) {
+      let tipOrder = { blockPos: null, hostOrderResolved: true };
+      for (const { blk, blkBody, meta, resolvedNumber, hostOrderResolved, blockPos } of rawChain) {
         const prev = s;
         const ctx = { btcHeight: meta.height, inscriptionNumber: resolvedNumber, getBlockHash: (h) => freshHashes.get(h) ?? null };
         s = E.applyBlock(s, blk, ctx, replayParams);
-        tipOrderResolved = orderResolved;
+        tipOrder = { blockPos, hostOrderResolved };
         recordBlockOhlc(ohlcMap, launchMap, prev, s, blk, meta.height, replayParams);
         contentBodyCache.set(blk.id, blkBody);
         blocks.push({ block: blk, meta: { ...meta, number: resolvedNumber } });
       }
-      return { state: s, bootState, blocks, ohlcMap, launchMap, genesisBtcHeight: genesisMeta.height, confirmationVerified, genesisConfirmationVerified, tipOrderResolved, genesisDoc, params: replayParams };
+      return { state: s, bootState, blocks, ohlcMap, launchMap, genesisBtcHeight: genesisMeta.height, confirmationVerified, genesisConfirmationVerified, tipOrder, genesisDoc, params: replayParams };
     }
 
     function updateSyncPill() {
@@ -1740,7 +1740,7 @@
           try {
             const candidate = await replayVerifiedChainFromOrd(genesisIdPinned, tipId);
             let incumbentValid = false;
-            let incumbentOrderResolved = true;
+            let incumbentTipOrder = { blockPos: null, hostOrderResolved: true };
             if (ordTipId) {
               try {
                 const prevConf = ordConfirmationVerified;
@@ -1752,7 +1752,7 @@
                 ordLaunchHeightByToken = rechecked.launchMap;
                 ordConfirmationVerified = rechecked.confirmationVerified;
                 ordGenesisConfirmationVerified = rechecked.genesisConfirmationVerified;
-                incumbentOrderResolved = rechecked.tipOrderResolved !== false;
+                incumbentTipOrder = rechecked.tipOrder ?? { blockPos: null, hostOrderResolved: true };
                 incumbentValid = true;
                 if (ordConfirmationVerified !== prevConf) { updateSyncPill(); renderAll(); }
               } catch (incErr) {
@@ -1761,20 +1761,31 @@
               }
             }
             if (incumbentValid && ordConfirmationVerified && !candidate.confirmationVerified) continue;
-            if (
-              incumbentValid &&
-              ordState &&
+            let tipCmp;
+            if (!incumbentValid || !ordState) {
+              tipCmp = 1;
+            } else if (
               candidate.state.tipId !== ordState.tipId &&
               candidate.state.cumulativeWork === ordState.cumulativeWork &&
-              candidate.state.tipBtcHeight === ordState.tipBtcHeight &&
-              (!incumbentOrderResolved || candidate.tipOrderResolved === false)
+              candidate.state.tipBtcHeight === ordState.tipBtcHeight
             ) {
-              showMsg('action-msg', `Unresolved equal-work same-block fork tie between ${shortId(ordState.tipId)} and ${shortId(candidate.state.tipId)} (missing ordinal order).`, 'err-b');
-              continue;
+              const candPos = candidate.tipOrder?.blockPos ?? null;
+              const incPos = incumbentTipOrder?.blockPos ?? null;
+              if (candPos && incPos) {
+                if (candPos.txIndex !== incPos.txIndex) tipCmp = candPos.txIndex < incPos.txIndex ? 1 : -1;
+                else if (candPos.insIdx !== incPos.insIdx) tipCmp = candPos.insIdx < incPos.insIdx ? 1 : -1;
+                else tipCmp = 0;
+              } else if (incumbentTipOrder.hostOrderResolved && candidate.tipOrder?.hostOrderResolved) {
+                tipCmp = E.compareChainTips(candidate.state, ordState);
+              } else {
+                showMsg('action-msg', `Unresolved equal-work same-block fork tie between ${shortId(ordState.tipId)} and ${shortId(candidate.state.tipId)} (missing ordinal order).`, 'err-b');
+                continue;
+              }
+            } else {
+              tipCmp = E.compareChainTips(candidate.state, ordState);
             }
-            const tipCmp = (!incumbentValid || !ordState) ? 1 : E.compareChainTips(candidate.state, ordState);
             if (incumbentValid && ordState && candidate.state.tipId !== ordState.tipId && tipCmp === 0) {
-              showMsg('action-msg', `Unresolved equal-work fork tie between ${shortId(ordState.tipId)} and ${shortId(candidate.state.tipId)} (identical height & ordinal number).`, 'err-b');
+              showMsg('action-msg', `Unresolved equal-work fork tie between ${shortId(ordState.tipId)} and ${shortId(candidate.state.tipId)} (identical height & ordinal position).`, 'err-b');
               continue;
             }
             if (tipCmp > 0) {
@@ -2556,6 +2567,7 @@
       broadcastOk: false,
       confirmedBtcHeight: null,
       announcement: null,
+      activeValidation: null,
       error: null,
       pollTimer: null,
       pollController: null,
@@ -2826,15 +2838,14 @@
       if (liveHeight + 1 > candidate.btcRef.h + PARAMS.btcRefMaxLag) {
         throw new Error(`Candidate anchor #${candidate.btcRef.h} expired at Signet tip #${liveHeight} (max lag ${PARAMS.btcRefMaxLag})`);
       }
-      // Verify parent block itself is still confirmed on the active Bitcoin chain (guards against parent reorg)
+      // Verify parent block itself is Merkle-verified on the active Bitcoin chain at a height compatible with candidate.btcRef.h!
       if (expectedParentId && expectedParentId !== genesisIdPinned) {
-        const parentMeta = await fetchJson(`/r/inscription/${expectedParentId}`);
-        if (!Number.isInteger(parentMeta?.height) || parentMeta.height < 1) {
-          throw new Error(`Parent block ${shortId(expectedParentId)} is no longer confirmed on the active chain`);
+        const parentReplay = await replayVerifiedChainFromOrd(genesisIdPinned, expectedParentId);
+        if (!parentReplay?.confirmationVerified || parentReplay.state?.tipId !== expectedParentId) {
+          throw new Error(`Parent block ${shortId(expectedParentId)} failed active-chain Merkle verification`);
         }
-        const activeParentHash = String(await fetchJson(`/r/blockhash/${parentMeta.height}`)).toLowerCase();
-        if (typeof parentMeta.blockhash === 'string' && parentMeta.blockhash.toLowerCase() !== activeParentHash) {
-          throw new Error(`Parent block ${shortId(expectedParentId)} was reorged off active block #${parentMeta.height}`);
+        if (parentReplay.state.tipBtcHeight > candidate.btcRef.h) {
+          throw new Error(`Parent block ${shortId(expectedParentId)} reconfirmed at #${parentReplay.state.tipBtcHeight} above candidate anchor #${candidate.btcRef.h}`);
         }
       }
       // Re-check eligibility and selected parent AFTER all awaits!
@@ -2999,6 +3010,7 @@
       signetMinerState.revealTxid = null;
       signetMinerState.inscriptionId = null;
       signetMinerState.announcement = null;
+      signetMinerState.activeValidation = null;
       signetMinerState.phase = 'preparing';
       stopSignetMinerConfirmPoll();
       renderSignetMinerUi();
@@ -3148,9 +3160,9 @@
           inscriptionId: null,
           status: 'pre_funding',
         };
-        Object.defineProperty(recoveryRec, '_candidate', { value: candidate, enumerable: false });
         signetMinerState.recoveryRecords.unshift(recoveryRec);
 
+        signetMinerState.activeValidation = { candidate, parentTipId, parentHeight };
         // 4. Ask Xverse to fund & broadcast the Signet commit output
         signetMinerState.phase = 'funding_commit';
         renderSignetMinerUi();
@@ -3161,10 +3173,9 @@
           broadcast: true,
         });
         if (!txRes.ok) {
-          const isExplicitUserRejection = Boolean(
-            txRes.explicitError && (txRes.code === 4001 || /user rejected|user denied|cancel/i.test(String(txRes.message || ''))),
-          );
-          if (isExplicitUserRejection && !recoveryRec.commitTxid) {
+          // Discard pre-funding bundle ONLY on the documented WBIP004/EIP-1193 user-rejection code (4001); NEVER inspect error prose.
+          const isDocumentedUserRejection = Boolean(txRes.explicitError && txRes.code === 4001);
+          if (isDocumentedUserRejection && !recoveryRec.commitTxid) {
             signetMinerState.recoveryRecords = signetMinerState.recoveryRecords.filter((r) => r.attemptId !== attemptId);
           } else {
             recoveryRec.status = 'funding_ambiguous';
@@ -3329,6 +3340,7 @@
         const retryTxid = signetMinerState.revealTxid;
         const retryInsId = signetMinerState.inscriptionId;
         const retryAnn = signetMinerState.announcement ? { ...signetMinerState.announcement } : null;
+        const retryVal = signetMinerState.activeValidation ? { ...signetMinerState.activeValidation } : null;
         const retryRec = signetMinerState.recoveryRecords.find((r) => r.attemptId === retryAttemptId) || null;
         actions.push(el('button', {
           class: 'btn-ghost',
@@ -3336,9 +3348,10 @@
           onclick: async () => {
             if (signetMinerState.activeAttemptId !== retryAttemptId) return;
             try {
-              if (retryRec?._candidate) {
-                await revalidateCandidateAnchor(retryRec._candidate, retryRec.parentTipId, retryRec.parentHeight);
+              if (!retryVal?.candidate) {
+                throw new Error('Missing candidate validation context; refusing unvalidated reveal broadcast');
               }
+              await revalidateCandidateAnchor(retryVal.candidate, retryVal.parentTipId, retryVal.parentHeight);
             } catch (staleErr) {
               if (signetMinerState.activeAttemptId !== retryAttemptId) return;
               if (retryRec) retryRec.status = 'stale_before_broadcast';

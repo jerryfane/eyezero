@@ -608,7 +608,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     await hRace.mineSignetBlockWithXverse();
     assert.equal(raceCalls, 0);
 
-    // D4. Ambiguous transport error from sendTransfer must preserve recovery bundle (not delete it)
+    // D4. Ambiguous transport error OR structured internal error (-32603 with "cancelled" in prose) must preserve recovery bundle
     const hAmb = loadUiMinerHarness({
       ordState: baseState,
       ordConfirmationVerified: true,
@@ -620,12 +620,34 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     });
     hAmb.ctx.window.BitcoinProvider = makeProvider({
       onRequest: async (method) => {
-        if (method === 'sendTransfer') throw new Error('extension port closed mid-flight');
+        if (method === 'sendTransfer') {
+          return { status: 'error', error: { code: -32603, message: 'Commit broadcast receipt lookup cancelled: extension channel closed.' } };
+        }
       },
     });
     await hAmb.mineSignetBlockWithXverse();
     assert.equal(hAmb.signetMinerState.recoveryRecords.length, 1);
     assert.equal(hAmb.signetMinerState.recoveryRecords[0].status, 'funding_ambiguous');
+
+    // Only documented WBIP004/EIP-1193 user rejection (code 4001) may discard the unfunded pre-funding bundle
+    const hRej = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      fetch: async (url) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        return new Response('not found', { status: 404 });
+      },
+    });
+    hRej.ctx.window.BitcoinProvider = makeProvider({
+      onRequest: async (method) => {
+        if (method === 'sendTransfer') {
+          return { status: 'error', error: { code: 4001, message: 'User rejected' } };
+        }
+      },
+    });
+    await hRej.mineSignetBlockWithXverse();
+    assert.equal(hRej.signetMinerState.recoveryRecords.length, 0);
 
     // E. Unrelated HTTP 200 body must NOT be treated as broadcast receipt
     const hRelay = loadUiMinerHarness({

@@ -353,22 +353,50 @@ describe('Zero-node Esplora miner and --loop mode', () => {
       assert.equal(summary.stopped, true);
       assert.equal(events[0].event, 'waiting');
 
-      // Caller-supplied >16 explicit hints must never be silently dropped!
-      const manyHints = Array.from({ length: 18 }, (_, i) => `${i.toString(16).padStart(2, '0').repeat(32)}i0`);
+      // Caller-supplied >16 explicit hints must actually reach replay (not be dropped by the 16-entry learned cap)!
+      const genDoc = buildGenesisDoc('signet', V1_SIGNET_PARAMS);
+      const genFix = makeTaprootRevealFixture({ bodyBytes: Buffer.from(JSON.stringify(genDoc), 'utf8') });
+      const genTxid = 'ab'.repeat(32);
+      const genId = `${genTxid}i0`;
+      const manyHints = Array.from({ length: 18 }, (_, i) => `${(i + 1).toString(16).padStart(2, '0').repeat(32)}i0`);
+      const requestedTxids = new Set();
+      const srvHints = createServer((req, res) => {
+        if (req.url === '/block-height/100') { res.writeHead(200); return res.end('01'.repeat(32)); }
+        if (req.url === `/tx/${genTxid}`) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ txid: genTxid, status: { confirmed: true, block_height: 100, block_hash: '01'.repeat(32) }, vin: [{ witness: genFix.witness, prevout: { scriptpubkey: genFix.scriptpubkey } }] }));
+        }
+        if (req.url?.startsWith('/tx/')) {
+          requestedTxids.add(req.url.slice(4));
+        }
+        res.writeHead(404);
+        res.end('not found');
+      });
+      await new Promise((r) => srvHints.listen(0, '127.0.0.1', r));
       const ac2 = new AbortController();
-      ac2.abort();
-      const s2 = await runMinerLoop(
-        {
-          network: 'signet',
-          genesis: `${'aa'.repeat(32)}i0`,
-          'esplora-url': base,
-          'tip-hints': manyHints.join(','),
-          'miner-pubkey': getPublicKeyHex('42'.repeat(32)),
-          'dry-run': true,
-        },
-        { signal: ac2.signal, onEvent: () => {} },
-      );
-      for (const h of manyHints) assert(s2.knownTips.includes(h), `Missing explicit hint ${h}`);
+      try {
+        const s2 = await runMinerLoop(
+          {
+            network: 'signet',
+            genesis: genId,
+            'esplora-url': `http://127.0.0.1:${srvHints.address().port}`,
+            'tip-hints': manyHints.join(','),
+            'miner-pubkey': getPublicKeyHex('42'.repeat(32)),
+            'interval-ms': '1000',
+            'dry-run': true,
+          },
+          {
+            signal: ac2.signal,
+            onEvent: () => ac2.abort(),
+          },
+        );
+        for (const h of manyHints) {
+          assert(s2.knownTips.includes(h), `Missing explicit hint ${h} in knownTips`);
+          assert(requestedTxids.has(h.slice(0, 64)), `Explicit hint ${h} was never queried during replay`);
+        }
+      } finally {
+        srvHints.close();
+      }
     } finally {
       srv.close();
     }

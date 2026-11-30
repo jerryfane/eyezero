@@ -1038,7 +1038,7 @@
               </div>
 
               <div id="wtab-keys" class="pane-b rail-steady" hidden>
-                <div class="dim" style="font-size:11.5px">BIP-340 session key lives strictly in memory — never written to disk or sent over the network.</div>
+                <div class="dim" id="wallet-key-storage-note" style="font-size:11.5px">BIP-340 EyeZero key never leaves this browser.</div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
                   <button class="btn-ghost" id="wallet-reveal-btn">Reveal Hex</button>
                   <button class="btn-ghost" id="wallet-new-btn">New Key</button>
@@ -1154,6 +1154,87 @@
     const MAX_SWAP_QUOTES = 64;
     const HEX64_RE = /^[0-9a-f]{64}$/;
     const SVG_NS = 'http://www.w3.org/2000/svg';
+
+    // Scoped Browser Persistence (wallet-only origins for private keys; safe no-op in framed/shared/opaque contexts)
+    const DEDICATED_APP_HOSTS = new Set([
+      'eyezero-signet.themartian.app',
+      'localhost',
+      '127.0.0.1',
+      '[::1]',
+    ]);
+    const SENSITIVE_STORAGE_KEYS = new Set(['sessionSk', 'fuelSk']);
+
+    function isInEmbeddedFrame() {
+      try { return window.self !== window.top; } catch { return true; }
+    }
+
+    function isDedicatedAppOrigin() {
+      if (isInEmbeddedFrame()) return false;
+      try {
+        const loc = window.location;
+        if (!loc) return false;
+        const host = String(loc.hostname || '').toLowerCase();
+        const proto = String(loc.protocol || '').toLowerCase();
+        if (!DEDICATED_APP_HOSTS.has(host)) return false;
+        if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]') {
+          return proto === 'http:' || proto === 'https:';
+        }
+        return proto === 'https:';
+      } catch {
+        return false;
+      }
+    }
+
+    function storageKey(name) {
+      if (isInEmbeddedFrame()) return null;
+      if (SENSITIVE_STORAGE_KEYS.has(name) && !isDedicatedAppOrigin()) return null;
+      const net = BOOT.network || 'demo';
+      if ((net === 'signet' || net === 'mainnet') && !BOOT.genesisId) return null;
+      const scope = `${net}:${BOOT.genesisId || 'demo'}`;
+      return `eyezero:v1:${scope}:${name}`;
+    }
+
+    function persistGet(name) {
+      const key = storageKey(name);
+      if (!key) return null;
+      try {
+        const st = globalThis.localStorage;
+        return st ? st.getItem(key) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function persistSet(name, value) {
+      const key = storageKey(name);
+      if (!key) return false;
+      try {
+        const st = globalThis.localStorage;
+        if (!st) return false;
+        st.setItem(key, String(value));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function persistRemove(name) {
+      const key = storageKey(name);
+      if (!key) return false;
+      try {
+        const st = globalThis.localStorage;
+        if (!st) return false;
+        st.removeItem(key);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function isKeyPersisted(name, expectedHex) {
+      return Boolean(expectedHex) && persistGet(name) === expectedHex;
+    }
+    // End Scoped Browser Persistence
 
     const $ = (id) => document.getElementById(id);
 
@@ -1335,7 +1416,14 @@
     }
 
     function createSessionWallet() {
+      const saved = persistGet('sessionSk');
+      if (saved && HEX64_RE.test(saved)) {
+        try {
+          return { id: 'local', name: 'Session Wallet', demo: false, sk: saved, pk: E.getPublicKeyHex(saved) };
+        } catch {}
+      }
       const sk = randomHex32();
+      persistSet('sessionSk', sk);
       return { id: 'local', name: 'Session Wallet', demo: false, sk, pk: E.getPublicKeyHex(sk) };
     }
 
@@ -2253,6 +2341,7 @@
     }
 
     // Xverse Bitcoin Wallet Integration (raw WBIP004 / JSON-RPC 2.0, zero external deps)
+    const XVERSE_REVOKE_CODES = new Set([4001, 4100, -32000]);
     const xverseState = {
       connected: false,
       busy: false,
@@ -2272,10 +2361,6 @@
 
     function xverseFundingKey({ swapId, network, address, amountSats }) {
       return `${swapId}:${network}:${address}:${amountSats}`;
-    }
-
-    function isInEmbeddedFrame() {
-      try { return window.self !== window.top; } catch { return true; }
     }
 
     function getXverseProvider() {
@@ -2389,6 +2474,7 @@
       };
       const onDisconnect = () => {
         if (!isCurrent()) return;
+        persistRemove('xverseConnected');
         resetXverseSession();
         renderXverseUi();
         if (ordState) renderAll();
@@ -2489,6 +2575,7 @@
         renderXverseUi();
         return false;
       }
+      const startEpoch = xverseState.sessionEpoch;
       xverseState.busy = true;
       renderXverseUi();
       try {
@@ -2497,11 +2584,13 @@
           message: 'Connect Xverse BTC wallet to EyeZero',
           network: targetNetwork,
         });
+        if (xverseState.sessionEpoch !== startEpoch) return false;
         if (!res.ok && res.code === -32601) {
           res = await xverseRpc(prov, 'getAddresses', {
             purposes: ['payment', 'ordinals'],
             message: 'Connect Xverse BTC wallet to EyeZero',
           });
+          if (xverseState.sessionEpoch !== startEpoch) return false;
         }
         if (!res.ok) {
           if (!quiet) showMsg('action-msg', `Xverse connect failed: ${res.message}`, 'err-b');
@@ -2517,8 +2606,12 @@
         xverseState.network = normalizeXverseNetwork(payload.network);
         xverseState.connected = connected;
         xverseState.provider = connected ? prov : null;
-        if (connected) bindXverseListeners(prov, myEpoch);
-        else detachXverseListeners();
+        if (connected) {
+          bindXverseListeners(prov, myEpoch);
+          persistSet('xverseConnected', '1');
+        } else {
+          detachXverseListeners();
+        }
         if (connected && !xverseState.network) {
           const netRes = await xverseRpc(prov, 'wallet_getNetwork', null);
           if (!xverseState.connected || xverseState.provider !== prov || xverseState.sessionEpoch !== myEpoch) {
@@ -2575,8 +2668,60 @@
       }
     }
 
+    async function trySilentReconnectXverse() {
+      if (isInEmbeddedFrame() || xverseState.connected || xverseState.busy) return false;
+      if (persistGet('xverseConnected') !== '1') return false;
+      const prov = getXverseProvider();
+      if (!prov) return false;
+      const startEpoch = xverseState.sessionEpoch;
+      xverseState.busy = true;
+      renderXverseUi();
+      try {
+        // Silent WBIP004 read-only query: succeeds only if origin is already authorized (never pops up a prompt).
+        const res = await xverseRpc(prov, 'wallet_getAccount', null);
+        if (xverseState.sessionEpoch !== startEpoch || persistGet('xverseConnected') !== '1') return false;
+        if (!res.ok) {
+          if (XVERSE_REVOKE_CODES.has(res.code)) {
+            persistRemove('xverseConnected');
+          }
+          return false;
+        }
+        const payload = res.result || {};
+        const list = Array.isArray(payload.addresses) ? payload.addresses : (Array.isArray(payload) ? payload : []);
+        applyXverseAddresses(list);
+        const connected = Boolean(xverseState.paymentAddress || xverseState.ordinalsAddress);
+        if (!connected) return false;
+        xverseState.sessionEpoch += 1;
+        xverseState.changeEpoch += 1;
+        const myEpoch = xverseState.sessionEpoch;
+        xverseState.network = normalizeXverseNetwork(payload.network);
+        xverseState.connected = true;
+        xverseState.provider = prov;
+        bindXverseListeners(prov, myEpoch);
+        if (!xverseState.network) {
+          const netRes = await xverseRpc(prov, 'wallet_getNetwork', null);
+          if (!xverseState.connected || xverseState.provider !== prov || xverseState.sessionEpoch !== myEpoch) {
+            return false;
+          }
+          if (netRes.ok) xverseState.network = normalizeXverseNetwork(netRes.result);
+        }
+        return true;
+      } finally {
+        xverseState.busy = false;
+        renderXverseUi();
+        if (ordState) renderAll();
+      }
+    }
+
     async function disconnectXverse() {
-      if (xverseState.busy) return;
+      persistRemove('xverseConnected');
+      if (xverseState.busy) {
+        // Abort any in-flight connect/reconnect immediately even while busy.
+        resetXverseSession();
+        renderXverseUi();
+        if (ordState) renderAll();
+        return;
+      }
       const prov = xverseState.provider;
       xverseState.busy = true;
       try {
@@ -2986,11 +3131,23 @@
     function ensureFuelWallet() {
       if (BOOT.network !== 'signet' || DEMO_MODE) return null;
       if (fuelWalletState.privKey && fuelWalletState.address && fuelWalletState.inscriptionAddress) return fuelWalletState;
+      const saved = persistGet('fuelSk');
+      if (saved && HEX64_RE.test(saved)) {
+        try {
+          const priv = E.hexToBytes(saved);
+          const derived = E.deriveP2trAddress(priv, 'signet');
+          const ins = deriveFuelInscriptionWallet(priv);
+          bindFuelWalletIdentity(priv, saved, derived, ins);
+          return fuelWalletState;
+        } catch {}
+      }
       const priv = new Uint8Array(32);
       crypto.getRandomValues(priv);
+      const privHex = E.bytesToHex(priv);
       const derived = E.deriveP2trAddress(priv, 'signet');
       const ins = deriveFuelInscriptionWallet(priv);
-      bindFuelWalletIdentity(priv, E.bytesToHex(priv), derived, ins);
+      bindFuelWalletIdentity(priv, privHex, derived, ins);
+      persistSet('fuelSk', privHex);
       return fuelWalletState;
     }
 
@@ -3007,6 +3164,7 @@
       const derived = E.deriveP2trAddress(priv, 'signet');
       const ins = deriveFuelInscriptionWallet(priv);
       bindFuelWalletIdentity(priv, clean, derived, ins);
+      persistSet('fuelSk', clean);
       fuelWalletState.utxos = [];
       fuelWalletState.confirmedSats = 0;
       fuelWalletState.unconfirmedSats = 0;
@@ -5016,6 +5174,7 @@
           style: 'height:26px;font-size:10.5px;flex:1;min-width:160px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 8px',
           oninput: (e) => { fw.withdrawDestInput = e.target.value; },
         });
+        const fuelSaved = isKeyPersisted('fuelSk', fw.privHex);
         fuelBody.push(
           el('div', { class: 'dim', style: 'font-size:11.5px' }, 'Small Signet BTC balance that pays commit fees automatically so Xverse never pops up mid-session.'),
           el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' },
@@ -5034,6 +5193,11 @@
             el('button', { class: 'btn-ghost', style: 'height:28px;font-size:11px', disabled: fw.loading, onclick: () => refreshFuelWalletUtxos() }, fw.loading ? 'Refreshing...' : 'Refresh'),
           ),
         );
+        if (!fuelSaved) {
+          fuelBody.push(el('div', { class: 'warn', style: 'font-size:11px' },
+            'Session-only Fuel key (not saved in browser storage, or replaced by another tab). Back up your Fuel key in Advanced BEFORE funding, or Withdraw All before closing.',
+          ));
+        }
         if (fw.ambiguousSpends.length > 0) {
           fuelBody.push(el('div', { class: 'warn num', style: 'font-size:10.5px' }, `${fw.ambiguousSpends.length} prior Fuel tx(s) awaiting relay reconciliation; inputs are reserved to prevent double-spends.`));
         }
@@ -5061,8 +5225,10 @@
             }, fw.showImportBox ? 'Hide Import' : 'Import Fuel Key'),
           ),
           withdrawInput,
-          el('div', { class: 'dim', style: 'font-size:10.5px' },
-            'Session key lives in memory only. Backup your Fuel key to reuse later, or Withdraw All before closing the tab.',
+          el('div', { class: fuelSaved ? 'dim' : 'warn', style: 'font-size:10.5px' },
+            fuelSaved
+              ? 'Fuel key saved in this browser across refreshes. Back up your Fuel key to move devices, or Withdraw All anytime.'
+              : 'Session-only Fuel key (not saved in browser storage, or replaced by another tab). Back up your Fuel key BEFORE funding, or Withdraw All before closing.',
           ),
         ];
         if (fw.showImportBox) {
@@ -6670,6 +6836,14 @@
       $('mempool-list').replaceChildren(...buildMempoolNodes(s, accepted, projectedState));
       $('wallet-sk-box').hidden = !revealSecretVisible;
       $('wallet-sk-box').textContent = revealSecretVisible ? localWallet.sk : '';
+      const keyNote = $('wallet-key-storage-note');
+      if (keyNote) {
+        const keySaved = isKeyPersisted('sessionSk', localWallet.sk);
+        keyNote.className = keySaved ? 'dim' : 'warn';
+        keyNote.textContent = keySaved
+          ? 'BIP-340 EyeZero key is saved locally in this browser across refreshes and never sent over the network.'
+          : 'Session-only BIP-340 key (not saved in browser storage, or replaced by another tab) — back up your key before funding or closing this tab.';
+      }
       $('wallet-reveal-btn').textContent = revealSecretVisible ? 'HIDE HEX' : 'REVEAL HEX';
 
       const mySwaps = [...s.htlcs.values()].filter((h) => h.sender === activePersona.pk || h.recipient === activePersona.pk);
@@ -6823,10 +6997,20 @@
         qbCustomWrap.classList.remove('invalid');
       }
     };
+    const savedQb = persistGet('quickBuyI0');
+    if (savedQb) {
+      const parsedQb = tryParseDecimalToBaseUnits(savedQb, { allowZero: false });
+      if (parsedQb.ok) {
+        quickBuyI0 = parsedQb.value;
+        if (qbCustomIn) qbCustomIn.value = formatBaseUnitsExact(quickBuyI0);
+      }
+    }
+    syncQbActive();
     for (const btn of $('explore-qb-seg').querySelectorAll('[data-qb]')) {
       btn.onclick = () => {
         quickBuyI0 = BigInt(btn.dataset.qb) * UNIT;
         if (qbCustomIn) qbCustomIn.value = btn.dataset.qb;
+        persistSet('quickBuyI0', btn.dataset.qb);
         syncQbActive();
         renderAll();
       };
@@ -6839,6 +7023,7 @@
           return;
         }
         quickBuyI0 = parsed.value;
+        persistSet('quickBuyI0', formatBaseUnitsExact(quickBuyI0));
         syncQbActive();
         renderAll();
       };
@@ -7279,10 +7464,11 @@
         if (!HEX64_RE.test(sk)) throw new Error('Key must be 64 lowercase hex chars');
         localWallet.sk = sk;
         localWallet.pk = E.getPublicKeyHex(sk);
+        const saved = persistSet('sessionSk', sk);
         $('wallet-import-sk').value = '';
         activePersona = localWallet;
         refreshWalletSelects();
-        showMsg('action-msg', `Imported session-only BIP-340 key (${localWallet.pk.slice(0, 14)}...)`, 'ok-b');
+        showMsg('action-msg', `${saved ? 'Imported & saved' : 'Imported session-only'} BIP-340 key (${localWallet.pk.slice(0, 14)}...)`, 'ok-b');
         renderAll();
       } catch (e) { showMsg('action-msg', `Error: ${e.message}`, 'err-b'); }
     };
@@ -7290,9 +7476,10 @@
     $('wallet-new-btn').onclick = () => {
       localWallet.sk = randomHex32();
       localWallet.pk = E.getPublicKeyHex(localWallet.sk);
+      const saved = persistSet('sessionSk', localWallet.sk);
       activePersona = localWallet;
       refreshWalletSelects();
-      showMsg('action-msg', `Generated new session-only BIP-340 key (${localWallet.pk.slice(0, 14)}...)`, 'ok-b');
+      showMsg('action-msg', `${saved ? 'Generated & saved new' : 'Generated new session-only'} BIP-340 key (${localWallet.pk.slice(0, 14)}...)`, 'ok-b');
       renderAll();
     };
 
@@ -7421,7 +7608,22 @@
     };
 
     renderXverseUi();
-    window.addEventListener('load', () => renderXverseUi());
+    if (getXverseProvider()) {
+      trySilentReconnectXverse().catch(() => {});
+    } else {
+      window.addEventListener('load', () => {
+        renderXverseUi();
+        if (getXverseProvider()) trySilentReconnectXverse().catch(() => {});
+      }, { once: true });
+    }
+    window.addEventListener('storage', () => {
+      renderSignetMinerUi();
+      if (ordState) renderAll();
+    });
+    if (BOOT.network === 'signet' && !DEMO_MODE) {
+      ensureFuelWallet();
+      refreshFuelWalletUtxos().catch(() => {});
+    }
     connectEntmoot();
     syncFromOrd();
   </script>

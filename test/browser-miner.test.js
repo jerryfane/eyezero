@@ -125,10 +125,16 @@ function parseSingleInputSegwitTx(rawHex) {
 
 function loadUiMinerHarness(overrides = {}) {
   const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+  const psStart = html.indexOf('    // Scoped Browser Persistence');
+  const psEnd = html.indexOf('    // End Scoped Browser Persistence');
+  assert(psStart > 0 && psEnd > psStart, 'Could not locate Scoped Browser Persistence section in ui/index.html');
+  const swStart = html.indexOf('    function randomHex32()');
+  const swEnd = html.indexOf('    let localWallet = createSessionWallet();');
+  assert(swStart > 0 && swEnd > swStart, 'Could not locate createSessionWallet in ui/index.html');
   const xvStart = html.indexOf('    // Xverse Bitcoin Wallet Integration');
   const navStart = html.indexOf('    // Navigation');
   assert(xvStart > 0 && navStart > xvStart, 'Could not locate Xverse + browser miner section in ui/index.html');
-  const code = html.slice(xvStart, navStart);
+  const code = html.slice(psStart, psEnd) + '\n' + html.slice(swStart, swEnd) + '\n' + html.slice(xvStart, navStart);
 
   const msgs = [];
   const domNodes = {
@@ -199,17 +205,25 @@ function loadUiMinerHarness(overrides = {}) {
     ...overrides,
   };
   ctx.window.self = ctx.window;
-  ctx.window.top = ctx.window;
+  if (!('top' in (overrides.window || {})) || ctx.window.top === null) ctx.window.top = ctx.window;
+  if (!ctx.window.location) ctx.window.location = { hostname: 'eyezero-signet.themartian.app', protocol: 'https:' };
 
   runInNewContext(
     code + `\n;this.__api = {
       xverseState,
       signetMinerState,
       fuelWalletState,
+      createSessionWallet,
       connectXverse,
+      disconnectXverse,
+      trySilentReconnectXverse,
       resetXverseSession,
       ensureFuelWallet,
       importFuelWalletKeyHex,
+      persistGet,
+      persistSet,
+      persistRemove,
+      isKeyPersisted,
       refreshFuelWalletUtxos,
       selectFuelUtxosForTarget,
       waitForCommitVisibleOnRelay,
@@ -1948,5 +1962,275 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hIncFc.signetMinerState.pendingLoopReveal, null, 'Explicit fork-choice loss must retire losing sibling');
     assert.equal(incTick, null);
     hIncFc.stopSignetMinerConfirmPoll();
+  });
+
+  it('persists Signet Fuel Wallet key and silently reconnects Xverse across refreshes while falling back cleanly in sandboxed iframes', async () => {
+    const genesisId = `${'11'.repeat(32)}i0`;
+    const signetAddr = E.encodeSegwitAddress('tb', 1, E.getPublicKey(new Uint8Array(randomBytes(32))));
+
+    // Shared in-memory localStorage mock simulating browser storage across page reloads
+    const backing = new Map();
+    const mockStorage = {
+      getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+      setItem: (k, v) => { backing.set(k, String(v)); },
+      removeItem: (k) => { backing.delete(k); },
+    };
+
+    const makeProv = ({ authorizeSilent = true } = {}) => {
+      const calls = [];
+      return {
+        calls,
+        addListener: () => () => {},
+        async request(method) {
+          calls.push(method);
+          if (method === 'wallet_connect') {
+            return { result: { addresses: [{ address: signetAddr, purpose: 'payment' }, { address: signetAddr, purpose: 'ordinals' }], network: { bitcoin: { name: 'Signet' } } } };
+          }
+          if (method === 'wallet_getAccount') {
+            if (!authorizeSilent) return { error: { code: 4001, message: 'Unauthorized' } };
+            return { result: { addresses: [{ address: signetAddr, purpose: 'payment' }, { address: signetAddr, purpose: 'ordinals' }] } };
+          }
+          if (method === 'wallet_getNetwork') {
+            return { result: { bitcoin: { name: 'Signet' } } };
+          }
+          if (method === 'wallet_renouncePermissions') {
+            return { result: null };
+          }
+          return { error: { code: -32601, message: 'Unsupported' } };
+        },
+      };
+    };
+
+    // Session 1: generate Trading Wallet + Fuel Wallet + connect Xverse
+    const prov1 = makeProv();
+    const h1 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: prov1 } },
+    });
+    const sw1 = h1.createSessionWallet();
+    assert.equal(h1.isKeyPersisted('sessionSk', sw1.sk), true, 'Dedicated wallet origin must persist trading wallet');
+    const fw1 = h1.ensureFuelWallet();
+    assert(fw1 && fw1.address.startsWith('tb1p'), 'Expected Signet Fuel P2TR address');
+    assert.equal(h1.isKeyPersisted('fuelSk', fw1.privHex), true, 'Dedicated wallet origin must persist Fuel wallet');
+    const connOk = await h1.connectXverse({ targetNetwork: 'Signet', quiet: true });
+    assert.equal(connOk, true);
+    assert.equal(h1.persistGet('xverseConnected'), '1');
+
+    // Session 2 (simulated page refresh with same localStorage):
+    // Trading wallet & Fuel Wallet restore EXACT same keys/addresses, and Xverse reconnects silently via wallet_getAccount
+    const prov2 = makeProv({ authorizeSilent: true });
+    const h2 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: prov2 } },
+    });
+    const sw2 = h2.createSessionWallet();
+    assert.equal(sw2.pk, sw1.pk, 'Trading pubkey must restore identically across page refreshes');
+    assert.equal(sw2.sk, sw1.sk);
+    assert.equal(h2.isKeyPersisted('sessionSk', sw2.sk), true);
+    const fw2 = h2.ensureFuelWallet();
+    assert.equal(fw2.address, fw1.address, 'Fuel address must persist across page refreshes');
+    assert.equal(fw2.inscriptionAddress, fw1.inscriptionAddress, 'Fuel inscription vault must persist across refreshes');
+    assert.equal(fw2.privHex, fw1.privHex, 'Fuel private key must persist across refreshes');
+    assert.equal(h2.isKeyPersisted('fuelSk', fw2.privHex), true);
+
+    const silentOk = await h2.trySilentReconnectXverse();
+    assert.equal(silentOk, true, 'Expected silent Xverse reconnect after reload');
+    assert.equal(h2.xverseState.connected, true);
+    assert.equal(h2.xverseState.network, 'Signet');
+    assert.equal(h2.xverseState.paymentAddress, signetAddr);
+    assert(!prov2.calls.includes('wallet_connect'), 'Silent reconnect must never call wallet_connect popup');
+    assert(prov2.calls.includes('wallet_getAccount'), 'Silent reconnect must query wallet_getAccount');
+
+    // Importing a new Fuel key overwrites persisted key for future refreshes
+    const importedHex = '22'.repeat(32);
+    const importedAddr = h2.importFuelWalletKeyHex(importedHex);
+    const h3 = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId }, localStorage: mockStorage });
+    assert.equal(h3.ensureFuelWallet().address, importedAddr, 'Imported Fuel key must persist across refreshes');
+
+    // Explicit disconnect clears auto-reconnect flag so reload stays disconnected
+    await h2.disconnectXverse();
+    assert.equal(h2.persistGet('xverseConnected'), null);
+    const prov3 = makeProv({ authorizeSilent: true });
+    const h4 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: prov3 } },
+    });
+    assert.equal(await h4.trySilentReconnectXverse(), false);
+    assert.equal(prov3.calls.length, 0, 'After explicit disconnect, reload must not touch Xverse');
+
+    // Revoked Xverse permission (-32000 Xverse USER_REJECTION) clears persisted auto-reconnect cleanly,
+    // while non-revocation errors (-32002 pending, -32603 transport) must preserve xverseConnected!
+    h4.persistSet('xverseConnected', '1');
+    for (const nonRevoke of [
+      { code: -32002, message: 'Request already pending' },
+      { code: -32603, message: 'Could not connect to the extension' },
+    ]) {
+      const provTransient = {
+        addListener: () => () => {},
+        request: async (m) => (m === 'wallet_getAccount' ? { error: nonRevoke } : { result: null }),
+      };
+      const hT = loadUiMinerHarness({
+        BOOT: { network: 'signet', genesisId },
+        localStorage: mockStorage,
+        window: { self: null, top: null, XverseProviders: { BitcoinProvider: provTransient } },
+      });
+      assert.equal(await hT.trySilentReconnectXverse(), false);
+      assert.equal(hT.persistGet('xverseConnected'), '1', `Non-revocation error ${nonRevoke.code} must preserve xverseConnected`);
+    }
+
+    const provRevoked = {
+      addListener: () => () => {},
+      request: async (m) => (m === 'wallet_getAccount' ? { error: { code: -32000, message: 'User rejected' } } : { result: null }),
+    };
+    const h5 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: provRevoked } },
+    });
+    assert.equal(await h5.trySilentReconnectXverse(), false);
+    assert.equal(h5.persistGet('xverseConnected'), null, 'Documented -32000 rejection must clear auto-reconnect');
+
+    // Same-tab disconnectXverse() while trySilentReconnectXverse() is awaiting must abort the in-flight reconnect
+    h4.persistSet('xverseConnected', '1');
+    let releaseSilent;
+    const provSlow = {
+      addListener: () => () => {},
+      request: async (m) => {
+        if (m === 'wallet_getAccount') {
+          await new Promise((r) => { releaseSilent = r; });
+          return { result: { addresses: [{ address: signetAddr, purpose: 'payment' }] } };
+        }
+        return { result: { bitcoin: { name: 'Signet' } } };
+      },
+    };
+    const hRace = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: provSlow } },
+    });
+    const silentP = hRace.trySilentReconnectXverse();
+    await hRace.disconnectXverse();
+    releaseSilent();
+    assert.equal(await silentP, false, 'In-flight silent reconnect must abort after same-tab disconnect');
+    assert.equal(hRace.xverseState.connected, false);
+    assert.equal(hRace.persistGet('xverseConnected'), null);
+
+    // Xverse accountDisconnected event clears xverseConnected
+    const listeners = new Map();
+    const provEvt = {
+      addListener: ({ eventName, cb }) => { listeners.set(eventName, cb); return () => listeners.delete(eventName); },
+      request: async (m) => m === 'wallet_connect'
+        ? { result: { addresses: [{ address: signetAddr, purpose: 'payment' }], network: { bitcoin: { name: 'Signet' } } } }
+        : { result: null },
+    };
+    const hEvt = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: provEvt } },
+    });
+    assert.equal(await hEvt.connectXverse({ targetNetwork: 'Signet', quiet: true }), true);
+    assert.equal(hEvt.persistGet('xverseConnected'), '1');
+    listeners.get('accountDisconnected')?.();
+    assert.equal(hEvt.xverseState.connected, false);
+    assert.equal(hEvt.persistGet('xverseConnected'), null, 'accountDisconnected event must clear xverseConnected');
+
+    // Same-tab disconnectXverse() while manual connectXverse() is awaiting must also abort cleanly
+    let releaseManual;
+    const provSlowManual = {
+      addListener: () => () => {},
+      request: async (m) => {
+        if (m === 'wallet_connect') {
+          await new Promise((r) => { releaseManual = r; });
+          return { result: { addresses: [{ address: signetAddr, purpose: 'payment' }], network: { bitcoin: { name: 'Signet' } } } };
+        }
+        return { result: null };
+      },
+    };
+    const hManualRace = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: provSlowManual } },
+    });
+    const manualP = hManualRace.connectXverse({ targetNetwork: 'Signet', quiet: true });
+    await hManualRace.disconnectXverse();
+    releaseManual();
+    assert.equal(await manualP, false, 'In-flight manual connect must abort after same-tab disconnect');
+    assert.equal(hManualRace.xverseState.connected, false);
+    assert.equal(hManualRace.persistGet('xverseConnected'), null);
+
+    // Private keys must NEVER persist on shared explorer origins, the docs handbook origin (MathJax), inside frames, or when genesisId is missing on Signet
+    const sharedBacking = new Map();
+    const sharedStorage = {
+      getItem: (k) => (sharedBacking.has(k) ? sharedBacking.get(k) : null),
+      setItem: (k, v) => { sharedBacking.set(k, String(v)); },
+      removeItem: (k) => { sharedBacking.delete(k); },
+    };
+    for (const disallowedHost of ['ordinals.com', 'eyezero.themartian.app']) {
+      const hDis = loadUiMinerHarness({
+        BOOT: { network: 'signet', genesisId },
+        localStorage: sharedStorage,
+        window: { self: null, top: null, location: { hostname: disallowedHost, protocol: 'https:' } },
+      });
+      const swDis = hDis.createSessionWallet();
+      const fwDis = hDis.ensureFuelWallet();
+      assert.equal(hDis.isKeyPersisted('sessionSk', swDis.sk), false, `${disallowedHost} must not persist trading key`);
+      assert.equal(hDis.isKeyPersisted('fuelSk', fwDis.privHex), false, `${disallowedHost} must not persist Fuel key`);
+      assert.equal(sharedBacking.size, 0, `${disallowedHost} must write zero sensitive keys to localStorage`);
+    }
+
+    // Quota-denied import & cross-tab key replacement must show top-level Fuel warning OUTSIDE <details>
+    const quotaStorage = {
+      getItem: (k) => mockStorage.getItem(k),
+      setItem: () => { throw new Error('QuotaExceededError'); },
+      removeItem: () => {},
+    };
+    const hQuota = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId }, localStorage: quotaStorage });
+    hQuota.importFuelWalletKeyHex('66'.repeat(32));
+    assert.equal(hQuota.isKeyPersisted('fuelSk', '66'.repeat(32)), false, 'Quota-denied Fuel import must not report persisted');
+    hQuota.renderSignetMinerUi();
+    const fuelBodyKids = hQuota.domNodes['mine-fuel-card'].children[1].kids;
+    const topLevelWarn = fuelBodyKids.some((k) => k?.tag === 'div' && String(k.attrs?.class || '').includes('warn') && JSON.stringify(k.kids).includes('Session-only Fuel key'));
+    assert(topLevelWarn, 'Fuel backup warning must render visibly beside top-up controls (outside Advanced details)');
+
+    // Cross-tab rotation: when another tab overwrites fuelSk & sessionSk, Tab 1 immediately sees live isKeyPersisted() === false and shows top-level warning!
+    h1.persistSet('sessionSk', '77'.repeat(32));
+    h1.persistSet('fuelSk', '88'.repeat(32));
+    assert.equal(h1.isKeyPersisted('sessionSk', sw1.sk), false, 'Cross-tab sessionSk replacement must immediately flip saved status');
+    assert.equal(h1.isKeyPersisted('fuelSk', fw1.privHex), false, 'Cross-tab fuelSk replacement must immediately flip saved status');
+    h1.renderSignetMinerUi();
+    const h1TopWarn = h1.domNodes['mine-fuel-card'].children[1].kids.some((k) => k?.tag === 'div' && String(k.attrs?.class || '').includes('warn') && JSON.stringify(k.kids).includes('Session-only Fuel key'));
+    assert(h1TopWarn, 'Cross-tab fuelSk replacement must immediately surface visible Fuel warning');
+
+    const hFramed = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: sharedStorage,
+      window: { self: null, top: { different: true }, location: { hostname: 'eyezero-signet.themartian.app', protocol: 'https:' } },
+    });
+    hFramed.ensureFuelWallet();
+    assert.equal(hFramed.persistSet('xverseConnected', '1'), false, 'Embedded frame must refuse all persistence');
+    assert.equal(sharedBacking.size, 0);
+
+    const hNullGen = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: null },
+      localStorage: sharedStorage,
+    });
+    hNullGen.ensureFuelWallet();
+    assert.equal(hNullGen.persistSet('sessionSk', '44'.repeat(32)), false, 'Signet with missing genesisId must not persist to local bucket');
+    assert.equal(sharedBacking.size, 0);
+
+    // Sandboxed iframe throwing SecurityError on localStorage degrades cleanly without throwing
+    const throwingStorage = {
+      getItem: () => { throw new Error('SecurityError'); },
+      setItem: () => { throw new Error('SecurityError'); },
+      removeItem: () => { throw new Error('SecurityError'); },
+    };
+    const hSandbox = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId }, localStorage: throwingStorage });
+    const fwSandbox = hSandbox.ensureFuelWallet();
+    assert(fwSandbox && fwSandbox.address.startsWith('tb1p'), 'Sandbox fallback must still derive in-memory Fuel wallet');
+    assert.equal(hSandbox.persistSet('sessionSk', '55'.repeat(32)), false);
+    assert.equal(await hSandbox.trySilentReconnectXverse(), false);
   });
 });

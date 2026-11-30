@@ -1307,9 +1307,40 @@
 
     // User Settings & Endpoint Routing (non-sensitive preferences; safe http(s)-only validation)
     const SETTINGS_STORAGE_KEYS = Object.freeze(['ordBaseUrl', 'esploraBaseUrl', 'minerFeeRate', 'customEntmootAddr']);
-    const ENTMOOT_WEBRTC_MULTIADDR_RE = /^\/ip([46])\/([^/]+)\/udp\/(\d+)\/webrtc-direct\/certhash\/u([^/]+)(?:\/certhash\/[^/]+)*\/p2p\/([1-9A-HJ-NP-Za-km-z]{8,128})$/;
+    // Only explicit dedicated HTTPS app hosts support cross-origin browser API overrides (stock Ord on ordinals.com or loopback enforces strict same-origin CSP).
+    const CROSS_ORIGIN_API_HOSTS = new Set(['eyezero-signet.themartian.app']);
+    const ENTMOOT_WEBRTC_MULTIADDR_RE = /^\/ip([46])\/([^/]+)\/udp\/(\d+)\/webrtc-direct\/certhash\/u([^/]+)(?:\/certhash\/[^/]+)*\/p2p\/([1-9A-HJ-NP-Za-km-z]{32,128})$/;
     const IPV4_STRICT_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-    const IPV6_STRICT_RE = /^[0-9a-fA-F:]+$/;
+    const IPV6_STRICT_RE = /^[0-9a-fA-F:.]+$/;
+    const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+    function supportsBrowserCrossOriginApi() {
+      if (isInEmbeddedFrame()) return false;
+      try {
+        const loc = window.location;
+        if (!loc) return false;
+        return String(loc.protocol || '').toLowerCase() === 'https:' &&
+          CROSS_ORIGIN_API_HOSTS.has(String(loc.hostname || '').toLowerCase());
+      } catch {
+        return false;
+      }
+    }
+
+    function decodeBase58Strict(str) {
+      let n = 0n;
+      for (const ch of str) {
+        const idx = BASE58_ALPHABET.indexOf(ch);
+        if (idx < 0) return null;
+        n = n * 58n + BigInt(idx);
+      }
+      const out = [];
+      while (n > 0n) {
+        out.unshift(Number(n & 255n));
+        n >>= 8n;
+      }
+      for (let i = 0; i < str.length && str[i] === '1'; i++) out.unshift(0);
+      return new Uint8Array(out);
+    }
 
     function normalizeSettingHttpUrl(raw) {
       const s = String(raw ?? '').trim();
@@ -1351,6 +1382,20 @@
       } catch {
         return null;
       }
+      // Match entmoot-lite identity multihash for Ed25519 peer ID: [0x00, 0x24, 0x08, 0x01, 0x12, 0x20, ...32B pubkey] (38 bytes)
+      const peerBytes = decodeBase58Strict(m[5]);
+      if (
+        !peerBytes ||
+        peerBytes.length !== 38 ||
+        peerBytes[0] !== 0x00 ||
+        peerBytes[1] !== 0x24 ||
+        peerBytes[2] !== 0x08 ||
+        peerBytes[3] !== 0x01 ||
+        peerBytes[4] !== 0x12 ||
+        peerBytes[5] !== 0x20
+      ) {
+        return null;
+      }
       return s;
     }
 
@@ -1375,7 +1420,7 @@
 
     function ordUrl(path) {
       const p = String(path || '');
-      if (!userSettings.ordBaseUrl || !isDedicatedAppOrigin()) return p;
+      if (!userSettings.ordBaseUrl || !supportsBrowserCrossOriginApi()) return p;
       if (p.startsWith('/')) return `${userSettings.ordBaseUrl}${p}`;
       return p;
     }
@@ -1393,7 +1438,7 @@
 
     function esploraUrl(path) {
       const p = String(path || '').startsWith('/') ? String(path) : `/${String(path || '')}`;
-      if (userSettings.esploraBaseUrl && isDedicatedAppOrigin()) return `${userSettings.esploraBaseUrl}${p}`;
+      if (userSettings.esploraBaseUrl && supportsBrowserCrossOriginApi()) return `${userSettings.esploraBaseUrl}${p}`;
       return `/api${p}`;
     }
 
@@ -2538,33 +2583,32 @@
         isSimulatedSeed = Boolean(tipInfo.simulated);
         pinnedTrustedCheckpoint = tipInfo.trustedCheckpoint ?? null;
 
-        // Re-verify any already-adopted incumbent tip first:
-        //  - Transient read error -> preserve displayed state, but return { ok: false } so Resync reports the failure!
-        //  - Definitive reorg/orphan rejection -> drop invalid incumbent and adopt verified replacement!
-        //  - Verified incumbent -> compare via fork choice against boot tip so healthy higher-work tips never roll back!
-        const hasSameGenesisIncumbent = Boolean(ordState && ordState.genesisId === tipInfo.genesisId && ordTipId);
+        // Snapshot incumbent state BEFORE awaiting replay so concurrent P2P adoption cannot mix tip IDs or get overwritten!
+        const startOrdState = ordState;
+        const startOrdTipId = ordTipId;
+        const hasSameGenesisIncumbent = Boolean(startOrdState && startOrdState.genesisId === tipInfo.genesisId && startOrdTipId);
+        let incumbentDisproved = false;
         let bestRes = null;
-        let bestTipId = null;
         let lastErr = null;
 
         if (hasSameGenesisIncumbent) {
           try {
-            const incRes = await replayVerifiedChainFromOrd(tipInfo.genesisId, ordTipId);
-            bestRes = incRes;
-            bestTipId = ordTipId;
+            bestRes = await replayVerifiedChainFromOrd(tipInfo.genesisId, startOrdTipId);
           } catch (incErr) {
             if (incErr?.isTransient) {
               setPill('sync-pill', 'warn', `Sync transient error: ${incErr.message}`);
               return { ok: false, transient: true, error: incErr.message || String(incErr) };
             }
-            // Definitive reorg/orphan/consensus rejection on incumbent: do NOT retain the orphaned tip!
+            // Definitive reorg/orphan/consensus rejection on incumbent: never retain it as verified!
+            incumbentDisproved = true;
             lastErr = incErr;
           }
         }
 
         const fallbackTips = [];
-        if (tipInfo.tipId && tipInfo.tipId !== bestTipId) fallbackTips.push(tipInfo.tipId);
-        if (tipInfo.genesisId && tipInfo.genesisId !== bestTipId && !fallbackTips.includes(tipInfo.genesisId)) {
+        const currentBestId = bestRes?.state?.tipId || null;
+        if (tipInfo.tipId && tipInfo.tipId !== currentBestId) fallbackTips.push(tipInfo.tipId);
+        if (tipInfo.genesisId && tipInfo.genesisId !== currentBestId && !fallbackTips.includes(tipInfo.genesisId)) {
           fallbackTips.push(tipInfo.genesisId);
         }
         for (const cid of fallbackTips) {
@@ -2572,16 +2616,36 @@
             const r = await replayVerifiedChainFromOrd(tipInfo.genesisId, cid);
             if (!bestRes || E.compareChainTips(r.state, bestRes.state) > 0) {
               bestRes = r;
-              bestTipId = cid;
             }
           } catch (e) {
             lastErr = e;
           }
         }
         if (!bestRes) {
+          if (incumbentDisproved) {
+            // Even Genesis itself failed active-block verification: clear verified flags on the disproved incumbent!
+            ordConfirmationVerified = false;
+            ordGenesisConfirmationVerified = false;
+            updateSyncPill();
+            renderAll();
+          }
           throw lastErr || new Error('No verified chain tip could be replayed');
         }
         const res = bestRes;
+        const resolvedTipId = res.state.tipId;
+        // Coordinate with concurrent P2P adoption: never overwrite a newer verified P2P state adopted while we awaited!
+        if (
+          !incumbentDisproved &&
+          ordState &&
+          ordState !== startOrdState &&
+          ordState.genesisId === tipInfo.genesisId &&
+          ordConfirmationVerified &&
+          E.compareChainTips(res.state, ordState) < 0
+        ) {
+          updateSyncPill();
+          renderAll();
+          return { ok: true, preserved: true, tipId: ordTipId, height: ordState.height };
+        }
         ordState = res.state;
         ordBootState = res.bootState;
         ordVerifiedBlocks = res.blocks;
@@ -2592,14 +2656,17 @@
         ordGenesisConfirmationVerified = res.genesisConfirmationVerified;
         if (res.params) PARAMS = res.params;
         if (res.genesisDoc) verifiedGenesisDoc = res.genesisDoc;
-        ordTipId = bestTipId;
+        ordTipId = resolvedTipId;
         inspectedHeight = res.state.height;
         seedDemoSwapQuotes(ordState);
         flushPreSyncEntmootBuffers();
         invalidateProjection();
         updateSyncPill();
         renderAll();
-        return { ok: true, tipId: bestTipId, height: res.state.height };
+        if (!DEMO_MODE && !res.confirmationVerified) {
+          return { ok: false, unverified: true, tipId: resolvedTipId, height: res.state.height, error: 'Bitcoin active-block proof unavailable (unverified)' };
+        }
+        return { ok: true, tipId: resolvedTipId, height: res.state.height };
       } catch (err) {
         setPill('sync-pill', 'err', `Sync error: ${err?.message || err}`);
         return { ok: false, error: err?.message || String(err) };
@@ -5900,7 +5967,7 @@
 
       const espPresetsBox = $('set-esplora-presets');
       if (espPresetsBox) {
-        const allowBrowserCrossOrigin = isDedicatedAppOrigin();
+        const allowBrowserCrossOrigin = supportsBrowserCrossOriginApi();
         const espPresets = [
           { label: 'Auto (/api)', val: '' },
           ...(allowBrowserCrossOrigin
@@ -8117,8 +8184,11 @@
         const draftEsp = normalizeSettingHttpUrl($('set-esplora-url').value);
         if (draftOrd === null) throw new Error('Ord Viewer URL must be blank (Auto) or a clean http(s):// base URL.');
         if (draftEsp === null) throw new Error('Esplora API URL must be blank (Auto) or a clean http(s):// base URL.');
-        const ordProbeUrl = draftOrd ? `${draftOrd}/r/blockheight` : '/r/blockheight';
-        const espProbeUrl = draftEsp ? `${draftEsp}/blocks/tip/height` : '/api/blocks/tip/height';
+        const canCrossOrigin = supportsBrowserCrossOriginApi();
+        const ordProbeUrl = (canCrossOrigin && draftOrd) ? `${draftOrd}/r/blockheight` : '/r/blockheight';
+        const espProbeUrl = (canCrossOrigin && draftEsp) ? `${draftEsp}/blocks/tip/height` : '/api/blocks/tip/height';
+        const ordLabel = (canCrossOrigin && draftOrd) ? draftOrd : 'same-origin';
+        const espLabel = (canCrossOrigin && draftEsp) ? draftEsp : '/api';
         const probeHeight = async (url) => {
           const t0 = Date.now();
           const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
@@ -8133,7 +8203,7 @@
           probeHeight(ordProbeUrl).catch((e) => ({ ok: false, detail: e?.message || 'unreachable' })),
           probeHeight(espProbeUrl).catch((e) => ({ ok: false, detail: e?.message || 'unreachable' })),
         ]);
-        const msg = `Ord (${draftOrd || 'Auto'}): ${ordR.ok ? 'OK ' + ordR.detail : 'ERR ' + ordR.detail} · Esplora (${draftEsp || '/api'}): ${espR.ok ? 'OK ' + espR.detail : 'ERR ' + espR.detail}`;
+        const msg = `Ord (${ordLabel}): ${ordR.ok ? 'OK ' + ordR.detail : 'ERR ' + ordR.detail} · Esplora (${espLabel}): ${espR.ok ? 'OK ' + espR.detail : 'ERR ' + espR.detail}`;
         showMsg('settings-msg', msg, ordR.ok && espR.ok ? 'ok-b' : 'err-b');
       } catch (err) {
         showMsg('settings-msg', err?.message || String(err), 'err-b');

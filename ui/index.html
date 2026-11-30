@@ -2970,7 +2970,7 @@
       signetMinerState.phase = 'waiting_confirm';
       signetMinerState.error = null;
       if (recoveryRec) recoveryRec.status = 'broadcasted';
-      signetMinerState.pendingLoopReveal = {
+      const pend = {
         attemptId,
         revealTxid,
         inscriptionId,
@@ -2979,8 +2979,9 @@
         missingPolls: 0,
         missingNoticeLogged: false,
       };
+      signetMinerState.pendingLoopReveal = pend;
       if (startPassivePoll) {
-        startSignetMinerConfirmPoll(attemptId, revealTxid, announcement, recoveryRec);
+        startSignetMinerConfirmPoll(pend);
       }
     }
 
@@ -3015,10 +3016,28 @@
       return { reachedThreshold: false };
     }
 
-    function tryResolvePendingRevealByActiveTip(pend) {
+    async function tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement = false } = {}) {
       if (!pend || !ordConfirmationVerified || !ordState) return false;
       const targetH = pend.announcement?.h || 0;
-      if (!isConfirmedTipAdopted(pend.inscriptionId, targetH)) return false;
+      if (ordState.tipId === pend.inscriptionId) {
+        await recordConfirmedMinedAttempt({
+          attemptId: pend.attemptId,
+          blockHeight: Number.isInteger(ordState.tipBtcHeight) ? ordState.tipBtcHeight : signetMinerState.confirmedBtcHeight,
+          inscriptionId: pend.inscriptionId,
+          announcement: pend.announcement,
+          recoveryRec: pend.recoveryRec,
+        });
+        if (signetMinerState.pendingLoopReveal?.attemptId === pend.attemptId) {
+          signetMinerState.pendingLoopReveal = null;
+        }
+        if (signetMinerState.activePollAttemptId === pend.attemptId) {
+          stopSignetMinerConfirmPoll();
+        }
+        signetMinerState.retiredAttempts.add(pend.attemptId);
+        renderSignetMinerUi();
+        return true;
+      }
+      if (!allowSiblingRetirement || !isConfirmedTipAdopted(pend.inscriptionId, targetH)) return false;
       if (signetMinerState.pendingLoopReveal?.attemptId === pend.attemptId) {
         signetMinerState.pendingLoopReveal = null;
       }
@@ -3026,19 +3045,12 @@
         stopSignetMinerConfirmPoll();
       }
       signetMinerState.retiredAttempts.add(pend.attemptId);
-      if (ordState.tipId === pend.inscriptionId) {
-        if (pend.recoveryRec) pend.recoveryRec.status = 'confirmed';
-        signetMinerState.broadcastOk = true;
-        signetMinerState.error = null;
-        signetMinerState.phase = 'confirmed';
-      } else {
-        if (pend.recoveryRec && pend.recoveryRec.status !== 'confirmed') {
-          pend.recoveryRec.status = 'stale_before_broadcast';
-        }
-        signetMinerState.error = `Competing verified tip ${shortId(ordState.tipId)} adopted at height #${ordState.height}; retired pending reveal ${shortId(pend.inscriptionId)}.`;
-        signetMinerState.phase = 'idle';
-        addMineLog(signetMinerState.error, 'warn');
+      if (pend.recoveryRec && pend.recoveryRec.status !== 'confirmed') {
+        pend.recoveryRec.status = 'stale_before_broadcast';
       }
+      signetMinerState.error = `Competing verified tip ${shortId(ordState.tipId)} adopted at height #${ordState.height}; retired pending reveal ${shortId(pend.inscriptionId)}.`;
+      signetMinerState.phase = 'idle';
+      addMineLog(signetMinerState.error, 'warn');
       renderSignetMinerUi();
       return true;
     }
@@ -3322,17 +3334,19 @@
       const h = announcement?.h || 1;
       signetMinerState.broadcastOk = true;
       signetMinerState.error = null;
-      signetMinerState.confirmedBtcHeight = blockHeight;
+      if (Number.isInteger(blockHeight) && blockHeight >= 1) {
+        signetMinerState.confirmedBtcHeight = blockHeight;
+      }
+      signetMinerState.phase = 'confirmed';
       if (recoveryRec) recoveryRec.status = 'confirmed';
       if (!signetMinerState.recordedConfirmAttempts.has(attemptId)) {
         signetMinerState.recordedConfirmAttempts.add(attemptId);
         signetMinerState.blocksMinedSession += 1;
         signetMinerState.earnedI0Session += E.blockRewardForHeight(h, PARAMS);
-        signetMinerState.phase = 'confirmed';
         if (entmootNet?.connected && announcement) {
           try { await entmootNet.publish('i0-blk', JSON.stringify(announcement)); } catch {}
         }
-        addMineLog(`CONFIRMED Block #${h} @ BTC #${blockHeight} (+${fmtI0(E.blockRewardForHeight(h, PARAMS))} I0) -> ${shortId(inscriptionId)}`, 'ok');
+        addMineLog(`CONFIRMED Block #${h} @ BTC #${signetMinerState.confirmedBtcHeight ?? '?'} (+${fmtI0(E.blockRewardForHeight(h, PARAMS))} I0) -> ${shortId(inscriptionId)}`, 'ok');
       }
       renderSignetMinerUi();
     }
@@ -3352,7 +3366,7 @@
       const pend = signetMinerState.pendingLoopReveal;
       if (pend && pend.revealTxid && pend.announcement) {
         signetMinerState.phase = 'waiting_confirm';
-        startSignetMinerConfirmPoll(pend.attemptId, pend.revealTxid, pend.announcement, pend.recoveryRec);
+        startSignetMinerConfirmPoll(pend);
         addMineLog(`Mining stopped by user (still tracking already-broadcast ${shortId(pend.inscriptionId)} for confirmation)`, 'warn');
       } else {
         if (!signetMinerState.busy && signetMinerState.phase !== 'confirmed') {
@@ -3395,7 +3409,8 @@
           // 1. If we have an already-broadcast reveal from this loop, wait for Signet confirmation + EyeZero replay BEFORE mining next block!
           if (signetMinerState.pendingLoopReveal) {
             const pend = signetMinerState.pendingLoopReveal;
-            if (tryResolvePendingRevealByActiveTip(pend)) continue;
+            if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: false })) continue;
+            if (!isLoopActive()) break;
             signetMinerState.phase = 'waiting_confirm';
             renderSignetMinerUi();
             try {
@@ -3404,11 +3419,12 @@
                 : ctrl.signal;
               const r = await fetch(`/api/tx/${pend.revealTxid}/status`, { signal: sig });
               if (!isLoopActive()) break;
-              if (tryResolvePendingRevealByActiveTip(pend)) continue;
+              if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: r.status === 404 })) continue;
+              if (!isLoopActive()) break;
               if (r.status === 404) {
                 const obs = observePendingRevealRelayStatus(pend.attemptId, false);
                 if (obs.reachedThreshold) {
-                  startSignetMinerConfirmPoll(pend.attemptId, pend.revealTxid, pend.announcement, pend.recoveryRec);
+                  startSignetMinerConfirmPoll(pend);
                   signetMinerState.loopRunning = false;
                   break;
                 }
@@ -3444,8 +3460,9 @@
                     if (!isLoopActive()) break;
                     await Promise.resolve(enqueueTipHint(pend.inscriptionId));
                     if (!isLoopActive()) break;
-                    // Never fund another candidate until canonical fork-choice has actually adopted this confirmed tip (or a competing tip at >= height)!
-                    if (tryResolvePendingRevealByActiveTip(pend)) continue;
+                    // Fork choice has now seen our confirmed reveal; resolve if our reveal or a winning sibling is adopted!
+                    if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: true })) continue;
+                    if (!isLoopActive()) break;
                     addMineLog(`Waiting for local EyeZero fork-choice to adopt confirmed Block #${pend.announcement.h} before mining next block...`, 'warn');
                     renderSignetMinerUi();
                     await sleepAbortable(3000, ctrl.signal);
@@ -4115,8 +4132,14 @@
       }
     }
 
-    function startSignetMinerConfirmPoll(attemptId, revealTxid, announcement, recoveryRec) {
+    function startSignetMinerConfirmPoll(pend) {
       stopSignetMinerConfirmPoll();
+      if (!pend || !Number.isInteger(pend.attemptId) || !pend.revealTxid) return;
+      const attemptId = pend.attemptId;
+      const revealTxid = pend.revealTxid;
+      const insId = pend.inscriptionId || pend.announcement?.id || `${revealTxid}i0`;
+      const announcement = pend.announcement || null;
+      const recoveryRec = pend.recoveryRec || null;
       const ctrl = new AbortController();
       signetMinerState.activePollAttemptId = attemptId;
       signetMinerState.pollController = ctrl;
@@ -4126,17 +4149,18 @@
 
       const tick = async () => {
         if (!isPollActive() || inFlight) return;
-        const activePend = signetMinerState.pendingLoopReveal?.attemptId === attemptId ? signetMinerState.pendingLoopReveal : null;
-        if (activePend && tryResolvePendingRevealByActiveTip(activePend)) return;
         inFlight = true;
         try {
+          // Early-resolve ONLY if our own reveal is already the selected verified tip (never retire before checking a same-block sibling!)
+          if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: false })) return;
+          if (!isPollActive()) return;
           const sig = typeof AbortSignal.any === 'function'
             ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
             : ctrl.signal;
           const r = await fetch(`/api/tx/${revealTxid}/status`, { signal: sig });
           if (!isPollActive()) return;
-          const postPend = signetMinerState.pendingLoopReveal?.attemptId === attemptId ? signetMinerState.pendingLoopReveal : null;
-          if (postPend && tryResolvePendingRevealByActiveTip(postPend)) return;
+          if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: r.status === 404 })) return;
+          if (!isPollActive()) return;
           if (r.status === 404) {
             observePendingRevealRelayStatus(attemptId, false);
             return;
@@ -4147,7 +4171,6 @@
           observePendingRevealRelayStatus(attemptId, true);
           if (st?.confirmed && Number.isInteger(st.block_height) && st.block_height >= 1) {
             // Verify full EyeZero consensus replay before marking confirmed (Bitcoin inclusion alone is not EyeZero validity)
-            const insId = announcement?.id || `${revealTxid}i0`;
             let replayed;
             try {
               replayed = await replayVerifiedChainFromOrd(genesisIdPinned, insId);
@@ -4186,14 +4209,11 @@
             if (!isPollActive()) return;
             await Promise.resolve(enqueueTipHint(insId));
             if (!isPollActive()) return;
-            if (isConfirmedTipAdopted(insId, announcement?.h || 0)) {
-              stopSignetMinerConfirmPoll();
-              signetMinerState.retiredAttempts.add(attemptId);
-              if (signetMinerState.pendingLoopReveal?.attemptId === attemptId) signetMinerState.pendingLoopReveal = null;
-              signetMinerState.confirmedBtcHeight = st.block_height;
-              signetMinerState.phase = 'confirmed';
-              renderSignetMinerUi();
-              showMsg('action-msg', `Signet Block #${announcement?.h} verified & confirmed at BTC #${st.block_height} (${shortId(insId)})!`, 'ok-b');
+            // Fork choice has now seen our confirmed reveal; resolve whether our reveal or a winning sibling is adopted!
+            if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: true })) {
+              if (ordState?.tipId === insId) {
+                showMsg('action-msg', `Signet Block #${announcement?.h} verified & confirmed at BTC #${st.block_height} (${shortId(insId)})!`, 'ok-b');
+              }
             }
           }
         } catch {}

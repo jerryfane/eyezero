@@ -715,8 +715,9 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
         return new Promise(() => {});
       },
     });
-    hPoll.startSignetMinerConfirmPoll(1, '55'.repeat(32), { id: `${'55'.repeat(32)}i0`, h: 1, prev: genesisId }, null);
-    hPoll.startSignetMinerConfirmPoll(2, '66'.repeat(32), { id: `${'66'.repeat(32)}i0`, h: 2, prev: genesisId }, null);
+    hPoll.startSignetMinerConfirmPoll({ attemptId: 1, revealTxid: '55'.repeat(32), inscriptionId: `${'55'.repeat(32)}i0`, announcement: { id: `${'55'.repeat(32)}i0`, h: 1, prev: genesisId }, recoveryRec: null });
+    await Promise.resolve();
+    hPoll.startSignetMinerConfirmPoll({ attemptId: 2, revealTxid: '66'.repeat(32), inscriptionId: `${'66'.repeat(32)}i0`, announcement: { id: `${'66'.repeat(32)}i0`, h: 2, prev: genesisId }, recoveryRec: null });
     resolveOldFetch(new Response(JSON.stringify({ confirmed: true, block_height: 333111 }), { status: 200 }));
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(hPoll.signetMinerState.activePollAttemptId, 2);
@@ -1573,7 +1574,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       missingPolls: 0,
       missingNoticeShown: false,
     };
-    hXMissing.startSignetMinerConfirmPoll(1, '37'.repeat(32), hXMissing.signetMinerState.announcement, xRec);
+    hXMissing.startSignetMinerConfirmPoll(hXMissing.signetMinerState.pendingLoopReveal);
     for (let i = 0; i < 5; i++) await xPassiveTick();
     assert.equal(hXMissing.signetMinerState.broadcastOk, false, 'Passive 5x404 must offer Retry Broadcast');
     assert.equal(hXMissing.canRetryBrowserReveal(1), true);
@@ -1658,7 +1659,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       missingPolls: 5,
       missingNoticeLogged: true,
     };
-    hLateWin.startSignetMinerConfirmPoll(1, '38'.repeat(32), hLateWin.signetMinerState.announcement, lateRec);
+    hLateWin.startSignetMinerConfirmPoll(hLateWin.signetMinerState.pendingLoopReveal);
     const lateRetryP = hLateWin.retryBrowserRevealBroadcast(1);
     await valEntered;
     await latePassiveTick();
@@ -1719,7 +1720,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       missingPolls: 5,
       missingNoticeLogged: true,
     };
-    hLatePost.startSignetMinerConfirmPoll(1, '39'.repeat(32), hLatePost.signetMinerState.announcement, latePostRec);
+    hLatePost.startSignetMinerConfirmPoll(hLatePost.signetMinerState.pendingLoopReveal);
     const latePostP = hLatePost.retryBrowserRevealBroadcast(1);
     await postEntered;
     hLatePost.ctx.ordState = { ...baseState, tipId: `${'39'.repeat(32)}i0`, height: 1 };
@@ -1781,5 +1782,131 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hTemp503.signetMinerState.pendingLoopReveal, null, 'Verified competing tip at target height must unlock mining gate');
     assert.equal(reorgTick, null);
     hTemp503.stopSignetMinerConfirmPoll();
+
+    // 3m. A lower-ranked sibling selected before poll tick must NOT retire a confirmed local reveal before status + replay + fork choice see it!
+    let siblingTick = null;
+    let siblingHints = [];
+    const localRevTxid = '4a'.repeat(32);
+    const localInsId = `${localRevTxid}i0`;
+    const hSib = loadUiMinerHarness({
+      ordState: { ...baseState, tipId: `${'4b'.repeat(32)}i0`, height: 1, tipBtcHeight: 333111 },
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setInterval: (fn) => { siblingTick = fn; return 991; },
+      clearInterval: () => { siblingTick = null; },
+      enqueueTipHint: async (id) => {
+        siblingHints.push(id);
+        // Fork choice compares and adopts our higher-ranked local reveal!
+        hSib.ctx.ordState = { ...baseState, tipId: id, height: 1, tipBtcHeight: 333111 };
+      },
+      replayVerifiedChainFromOrd: async (_g, tipId) => ({
+        confirmationVerified: true,
+        state: { tipId, height: 1, tipBtcHeight: 333111 },
+      }),
+      fetch: async (url) => {
+        if (url === `/api/tx/${localRevTxid}/status`) {
+          return new Response(JSON.stringify({ confirmed: true, block_height: 333111 }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const sibRec = { attemptId: 1, status: 'broadcasted' };
+    hSib.signetMinerState.activeAttemptId = 1;
+    hSib.signetMinerState.pendingLoopReveal = {
+      attemptId: 1,
+      revealTxid: localRevTxid,
+      inscriptionId: localInsId,
+      announcement: { id: localInsId, h: 1, prev: genesisId },
+      recoveryRec: sibRec,
+      missingPolls: 0,
+      missingNoticeLogged: false,
+    };
+    hSib.startSignetMinerConfirmPoll(hSib.signetMinerState.pendingLoopReveal);
+    await siblingTick();
+    assert.deepEqual(siblingHints, [localInsId], 'Confirmed local reveal must reach fork choice even when a sibling was selected first');
+    assert.equal(sibRec.status, 'confirmed');
+    assert.equal(hSib.signetMinerState.confirmedBtcHeight, 333111);
+    assert.equal(hSib.signetMinerState.blocksMinedSession, 1);
+    assert.equal(hSib.signetMinerState.pendingLoopReveal, null);
+    hSib.stopSignetMinerConfirmPoll();
+
+    // 3n. Early adoption of our own reveal before first poll still records BTC height, session reward, and stops poll
+    let earlyTick = null;
+    const earlyInsId = `${'4c'.repeat(32)}i0`;
+    const hEarlyOwn = loadUiMinerHarness({
+      ordState: { ...baseState, tipId: earlyInsId, height: 1, tipBtcHeight: 333112 },
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setInterval: (fn) => { earlyTick = fn; return 992; },
+      clearInterval: () => { earlyTick = null; },
+      fetch: async () => new Response('should not even need fetch', { status: 500 }),
+    });
+    const earlyRec = { attemptId: 1, status: 'broadcasted' };
+    hEarlyOwn.signetMinerState.activeAttemptId = 1;
+    hEarlyOwn.signetMinerState.pendingLoopReveal = {
+      attemptId: 1,
+      revealTxid: '4c'.repeat(32),
+      inscriptionId: earlyInsId,
+      announcement: { id: earlyInsId, h: 1, prev: genesisId },
+      recoveryRec: earlyRec,
+      missingPolls: 0,
+      missingNoticeLogged: false,
+    };
+    hEarlyOwn.startSignetMinerConfirmPoll(hEarlyOwn.signetMinerState.pendingLoopReveal);
+    await earlyTick();
+    assert.equal(hEarlyOwn.signetMinerState.confirmedBtcHeight, 333112, 'Early own-tip adoption must record confirmedBtcHeight');
+    assert.equal(hEarlyOwn.signetMinerState.blocksMinedSession, 1, 'Early own-tip adoption must record session block count');
+    assert.equal(hEarlyOwn.signetMinerState.earnedI0Session, E.blockRewardForHeight(1, easyParams));
+    assert.equal(hEarlyOwn.signetMinerState.phase, 'confirmed');
+    assert.equal(earlyRec.status, 'confirmed');
+    assert.equal(earlyTick, null);
+
+    // 3o. Verified confirmation -> 5x404 (manual_push) -> reconfirmed before adoption restores phase=confirmed without double-counting
+    let reconfTick = null;
+    let reconfStatus = 200;
+    const reconfTxid = '4d'.repeat(32);
+    const reconfInsId = `${reconfTxid}i0`;
+    const hReconf = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setInterval: (fn) => { reconfTick = fn; return 993; },
+      clearInterval: () => { reconfTick = null; },
+      replayVerifiedChainFromOrd: async (_g, tipId) => ({
+        confirmationVerified: true,
+        state: { tipId, height: 1, tipBtcHeight: 333113 },
+      }),
+      fetch: async () => {
+        if (reconfStatus === 404) return new Response('not found', { status: 404 });
+        return new Response(JSON.stringify({ confirmed: true, block_height: 333113 }), { status: 200 });
+      },
+    });
+    const reconfRec = { attemptId: 1, status: 'broadcasted' };
+    hReconf.signetMinerState.activeAttemptId = 1;
+    hReconf.signetMinerState.revealHex = '02000000ab' + '00'.repeat(60);
+    hReconf.signetMinerState.revealTxid = reconfTxid;
+    hReconf.signetMinerState.inscriptionId = reconfInsId;
+    hReconf.signetMinerState.pendingLoopReveal = {
+      attemptId: 1,
+      revealTxid: reconfTxid,
+      inscriptionId: reconfInsId,
+      announcement: { id: reconfInsId, h: 1, prev: genesisId },
+      recoveryRec: reconfRec,
+      missingPolls: 0,
+      missingNoticeLogged: false,
+    };
+    hReconf.startSignetMinerConfirmPoll(hReconf.signetMinerState.pendingLoopReveal);
+    await reconfTick();
+    assert.equal(hReconf.signetMinerState.blocksMinedSession, 1);
+    assert.equal(hReconf.signetMinerState.phase, 'confirmed');
+    reconfStatus = 404;
+    for (let i = 0; i < 5; i++) await reconfTick();
+    assert.equal(hReconf.signetMinerState.phase, 'manual_push');
+    reconfStatus = 200;
+    await reconfTick();
+    assert.equal(hReconf.signetMinerState.phase, 'confirmed', 'Reconfirmation after 5x404 must restore confirmed phase');
+    assert.equal(hReconf.signetMinerState.blocksMinedSession, 1, 'Reconfirmation must never double-count rewards');
+    assert.equal(hReconf.canRetryBrowserReveal(1), false);
+    hReconf.stopSignetMinerConfirmPoll();
   });
 });

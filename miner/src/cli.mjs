@@ -318,22 +318,41 @@ async function rpcCall(rpcUrl, rpcAuth, method, params = [], signal = null) {
     body: JSON.stringify({ jsonrpc: '1.0', id: 1, method, params }),
     signal: combinedTimeoutSignal(ORD_TIMEOUT_MS, signal),
   });
-  let body = null;
-  const text = await r.text().catch(() => '');
-  try { body = text ? JSON.parse(text) : null; } catch {}
-  if (body?.error) {
+  const text = await r.text();
+  if (!r.ok) {
+    let body = null;
+    try { body = text ? JSON.parse(text) : null; } catch {}
+    if (body?.error) {
+      const err = new Error(`RPC ${method}: ${body.error.message || `code ${body.error.code}`}`);
+      err.rpcCode = body.error.code;
+      err.rpcMessage = body.error.message;
+      err.httpStatus = r.status;
+      throw err;
+    }
+    const err = new Error(`RPC ${method} HTTP ${r.status}${text ? `: ${text.slice(0, 160)}` : ''}`);
+    err.httpStatus = r.status;
+    throw err;
+  }
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch (parseErr) {
+    throw new Error(`RPC ${method} returned truncated or invalid JSON: ${parseErr.message}`);
+  }
+  if (!body || typeof body !== 'object') {
+    throw new Error(`RPC ${method} returned non-object JSON payload`);
+  }
+  if (body.error) {
     const err = new Error(`RPC ${method}: ${body.error.message || `code ${body.error.code}`}`);
     err.rpcCode = body.error.code;
     err.rpcMessage = body.error.message;
     err.httpStatus = r.status;
     throw err;
   }
-  if (!r.ok) {
-    const err = new Error(`RPC ${method} HTTP ${r.status}${text ? `: ${text.slice(0, 160)}` : ''}`);
-    err.httpStatus = r.status;
-    throw err;
+  if (!('result' in body) || body.result === undefined || body.result === null) {
+    throw new Error(`RPC ${method} returned missing or null result`);
   }
-  return body?.result;
+  return body.result;
 }
 
 // --- Pure-JS Taproot Script-Path & Ordinals Envelope Verifier ---
@@ -1683,8 +1702,14 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
       throw makeAbortError('Miner cancelled before commit broadcast; no transaction sent');
     }
 
-    const broadcastPairTx = async (hex, txSignal = null) => {
-      if (opts['rpc-url']) return rpcCall(opts['rpc-url'], opts['rpc-auth'], 'sendrawtransaction', [hex], txSignal);
+    const broadcastPairTx = async (hex, expectedTxid, txSignal = null) => {
+      if (opts['rpc-url']) {
+        const resTxid = await rpcCall(opts['rpc-url'], opts['rpc-auth'], 'sendrawtransaction', [hex], txSignal);
+        if (typeof resTxid !== 'string' || resTxid.trim().toLowerCase() !== expectedTxid.toLowerCase()) {
+          throw new Error(`RPC sendrawtransaction returned unexpected txid (${String(resTxid)}) for expected ${expectedTxid}`);
+        }
+        return resTxid.trim().toLowerCase();
+      }
       return esploraBroadcastTx(esploraBase, hex, txSignal);
     };
 
@@ -1702,7 +1727,7 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
     };
 
     try {
-      await broadcastPairTx(mined.commitHex, signal);
+      await broadcastPairTx(mined.commitHex, mined.commitTxid, signal);
       pairRecord.commitBroadcasted = true;
     } catch (commitErr) {
       const err = new Error(
@@ -1738,7 +1763,7 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
     }
 
     try {
-      await broadcastPairTx(mined.revealHex, signal);
+      await broadcastPairTx(mined.revealHex, mined.revealTxid, signal);
       pairRecord.revealBroadcasted = true;
     } catch (revealErr) {
       const err = new Error(
@@ -1838,7 +1863,6 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
   const promoteLearnedTip = (tipId, supersededPrevId = null) => {
     if (!isValidInscriptionId(tipId)) return;
     if (supersededPrevId && isValidInscriptionId(supersededPrevId)) {
-      lastVerifiedFallback = supersededPrevId;
       const pIdx = learnedFrontierTips.indexOf(supersededPrevId);
       if (pIdx >= 0) learnedFrontierTips.splice(pIdx, 1);
     }
@@ -1859,6 +1883,15 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
     return out;
   };
 
+  // Validate all options BEFORE installing SIGINT/SIGTERM/abort listeners so validation errors never leak handlers!
+  const ordUrl = opts['ord-url'] || null;
+  const esploraBase = opts['esplora-url'] ? opts['esplora-url'].replace(/\/$/, '') : null;
+  const rpcUrl = opts['rpc-url'] || null;
+  const rpcAuth = opts['rpc-auth'] || null;
+  const network = opts.network ?? 'regtest';
+  const baseParams = network === 'signet' ? V1_SIGNET_PARAMS : V1_TEST_PARAMS;
+  const trustedCheckpoint = parseTrustedCheckpointFromOpts(opts);
+
   const loopController = new AbortController();
   const loopSignal = loopController.signal;
   const abortLoop = () => {
@@ -1874,13 +1907,6 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
   let minedCount = 0;
   let pendingMined = null;
   let unresolvedSubmission = null;
-  const ordUrl = opts['ord-url'] || null;
-  const esploraBase = opts['esplora-url'] ? opts['esplora-url'].replace(/\/$/, '') : null;
-  const rpcUrl = opts['rpc-url'] || null;
-  const rpcAuth = opts['rpc-auth'] || null;
-  const network = opts.network ?? 'regtest';
-  const baseParams = network === 'signet' ? V1_SIGNET_PARAMS : V1_TEST_PARAMS;
-  const trustedCheckpoint = parseTrustedCheckpointFromOpts(opts);
 
   const rememberVerifiedParent = (parentId) => {
     if (parentId && isValidInscriptionId(parentId)) {
@@ -1889,7 +1915,6 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
   };
 
   const verifyAndPromoteConfirmedTip = async (tipId, supersededPrevId) => {
-    rememberVerifiedParent(supersededPrevId);
     if (!isValidBlockInscriptionId(tipId)) return false;
     try {
       const verifiedGenesis = await loadAuthenticatedGenesis({
@@ -1930,14 +1955,21 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
   const broadcastLoopTx = async (hex, expectedTxid = null) => {
     if (rpcUrl) {
       try {
-        return await rpcCall(rpcUrl, rpcAuth, 'sendrawtransaction', [hex], loopSignal);
+        const resTxid = await rpcCall(rpcUrl, rpcAuth, 'sendrawtransaction', [hex], loopSignal);
+        if (expectedTxid && (typeof resTxid !== 'string' || resTxid.trim().toLowerCase() !== expectedTxid.toLowerCase())) {
+          throw new Error(`RPC sendrawtransaction returned unexpected txid (${String(resTxid)}) for expected ${expectedTxid}`);
+        }
+        return typeof resTxid === 'string' ? resTxid.trim().toLowerCase() : resTxid;
       } catch (err) {
         if (err?.name === 'AbortError' || loopSignal.aborted) throw err;
         const alreadyKnown = err?.rpcCode === -27 || /already in block chain|txn-already-in-mempool|txn-already-known/i.test(err?.rpcMessage || err?.message || '');
         if (alreadyKnown && expectedTxid) {
-          // Confirm the expected txid actually exists on bitcoind before advancing!
-          await rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [expectedTxid, false], loopSignal);
-          return expectedTxid;
+          // Confirm the expected txid actually exists on bitcoind (verbose lookup validating txid!) before advancing.
+          const txObj = await rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [expectedTxid, true], loopSignal);
+          if (!txObj || typeof txObj.txid !== 'string' || txObj.txid.toLowerCase() !== expectedTxid.toLowerCase()) {
+            throw new Error(`RPC getrawtransaction did not confirm expected txid ${expectedTxid}`);
+          }
+          return expectedTxid.toLowerCase();
         }
         throw err;
       }

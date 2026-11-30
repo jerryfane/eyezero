@@ -2589,7 +2589,16 @@
         const hasSameGenesisIncumbent = Boolean(startOrdState && startOrdState.genesisId === tipInfo.genesisId && startOrdTipId);
         let incumbentDisproved = false;
         let bestRes = null;
+        let unverifiedHigherErr = null;
         let lastErr = null;
+
+        const isBetterReplay = (cand, cur) => {
+          if (!cur) return true;
+          if (!DEMO_MODE && Boolean(cand.confirmationVerified) !== Boolean(cur.confirmationVerified)) {
+            return Boolean(cand.confirmationVerified);
+          }
+          return E.compareChainTips(cand.state, cur.state) > 0;
+        };
 
         if (hasSameGenesisIncumbent) {
           try {
@@ -2599,7 +2608,7 @@
               setPill('sync-pill', 'warn', `Sync transient error: ${incErr.message}`);
               return { ok: false, transient: true, error: incErr.message || String(incErr) };
             }
-            // Definitive reorg/orphan/consensus rejection on incumbent: never retain it as verified!
+            // Definitive reorg/orphan/consensus rejection on snapshotted startOrdTipId: never retain that orphaned tip!
             incumbentDisproved = true;
             lastErr = incErr;
           }
@@ -2614,7 +2623,13 @@
         for (const cid of fallbackTips) {
           try {
             const r = await replayVerifiedChainFromOrd(tipInfo.genesisId, cid);
-            if (!bestRes || E.compareChainTips(r.state, bestRes.state) > 0) {
+            if (!DEMO_MODE && !r.confirmationVerified && bestRes?.confirmationVerified && E.compareChainTips(r.state, bestRes.state) > 0) {
+              unverifiedHigherErr = `Candidate ${shortId(r.state.tipId)} lacked Bitcoin active-block proof; retained verified ${shortId(bestRes.state.tipId)}`;
+            }
+            if (isBetterReplay(r, bestRes)) {
+              if (!DEMO_MODE && r.confirmationVerified && bestRes && !bestRes.confirmationVerified && E.compareChainTips(bestRes.state, r.state) > 0) {
+                unverifiedHigherErr = `Candidate ${shortId(bestRes.state.tipId)} lacked Bitcoin active-block proof; retained verified ${shortId(r.state.tipId)}`;
+              }
               bestRes = r;
             }
           } catch (e) {
@@ -2622,8 +2637,8 @@
           }
         }
         if (!bestRes) {
-          if (incumbentDisproved) {
-            // Even Genesis itself failed active-block verification: clear verified flags on the disproved incumbent!
+          // Only clear flags if the live ordState is STILL the disproved snapshotted tip (never clobber a concurrent verified P2P replacement!)
+          if (incumbentDisproved && ordTipId === startOrdTipId) {
             ordConfirmationVerified = false;
             ordGenesisConfirmationVerified = false;
             updateSyncPill();
@@ -2633,18 +2648,25 @@
         }
         const res = bestRes;
         const resolvedTipId = res.state.tipId;
-        // Coordinate with concurrent P2P adoption: never overwrite a newer verified P2P state adopted while we awaited!
-        if (
-          !incumbentDisproved &&
+        // Coordinate with concurrent P2P adoption: disproof applies ONLY to startOrdTipId, NEVER to a newly adopted verified P2P tip!
+        const concurrentP2pAdopted = Boolean(
           ordState &&
           ordState !== startOrdState &&
+          ordTipId &&
+          ordTipId !== startOrdTipId &&
           ordState.genesisId === tipInfo.genesisId &&
-          ordConfirmationVerified &&
-          E.compareChainTips(res.state, ordState) < 0
-        ) {
+          ordConfirmationVerified,
+        );
+        if (concurrentP2pAdopted && !isBetterReplay(res, { state: ordState, confirmationVerified: ordConfirmationVerified })) {
           updateSyncPill();
           renderAll();
           return { ok: true, preserved: true, tipId: ordTipId, height: ordState.height };
+        }
+        // Never overwrite an already-verified (and non-disproved) incumbent with an unverified candidate!
+        if (!incumbentDisproved && !DEMO_MODE && startOrdState && ordState === startOrdState && ordConfirmationVerified && !res.confirmationVerified) {
+          updateSyncPill();
+          renderAll();
+          return { ok: false, unverified: true, tipId: ordTipId, height: ordState.height, error: 'Bitcoin active-block proof unavailable (retained verified tip)' };
         }
         ordState = res.state;
         ordBootState = res.bootState;
@@ -2665,6 +2687,9 @@
         renderAll();
         if (!DEMO_MODE && !res.confirmationVerified) {
           return { ok: false, unverified: true, tipId: resolvedTipId, height: res.state.height, error: 'Bitcoin active-block proof unavailable (unverified)' };
+        }
+        if (unverifiedHigherErr) {
+          return { ok: false, unverified: true, tipId: resolvedTipId, height: res.state.height, error: unverifiedHigherErr };
         }
         return { ok: true, tipId: resolvedTipId, height: res.state.height };
       } catch (err) {

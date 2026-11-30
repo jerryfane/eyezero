@@ -2650,7 +2650,6 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
           if (broadcasted.length === 2) {
             // Serve the confirmed reveal tx on Esplora so ONLY Ord is lagging!
             const rev = parseSingleInputSegwitTx(hex);
-            const commitOutSpkHex = hex; // extract exact commit output scriptPubKey from commit tx
             const commitBuf = Buffer.from(broadcasted[0].hex, 'hex');
             let o = 4;
             if (commitBuf[o] === 0 && commitBuf[o + 1] === 1) o += 2;

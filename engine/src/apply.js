@@ -10,7 +10,7 @@ import {
   sha256,
   sha256Hex,
 } from './crypto.js';
-import { isCanonicalPubkey, resolveCanonicalTreasuryPubkey } from './genesis.js';
+import { isCanonicalPubkey, resolveCanonicalTreasuryPubkey, validateLaunchMetadata } from './genesis.js';
 import {
   grindBlockWorkNonce,
   isValidInscriptionId,
@@ -35,13 +35,6 @@ const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX128_RE = /^[0-9a-f]{128}$/;
 // Full 256-bit launch-bound immutable token ID: "t_<64 lowercase hex>"
 const TOKEN_ID_RE = /^t_[0-9a-f]{64}$/;
-const TICKER_RE = /^[A-Za-z0-9._-]{1,12}$/;
-const NAME_SAFE_RE = /^[ -~]{1,32}$/;
-const DESC_SAFE_RE = /^[ -~]{0,160}$/;
-// Canonical bare domain[/path] (no scheme, so block JSON stays offline-scanner clean while UI renders https://).
-const WEB_SAFE_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?:\/[A-Za-z0-9._~:/?#[\]@!$&()*+,;=-]*)?$/;
-const X_HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
-const HTML_UNSAFE_RE = /[<>&"'`]/;
 const PLACEHOLDER_BLOCK_ID = '0'.repeat(64) + 'i0';
 
 function parseAmount(val, field, allowZero = false) {
@@ -67,66 +60,6 @@ function assertPubkey(pk, label = 'pubkey') {
 
 export function isValidTokenId(tokenId) {
   return tokenId === I0_TOKEN_ID || (typeof tokenId === 'string' && TOKEN_ID_RE.test(tokenId));
-}
-
-export function validateLaunchMetadata({ ticker, name, artId = '', desc = '', web = '', x = '' }, params = V1_MAINNET_PARAMS) {
-  if (
-    typeof ticker !== 'string' ||
-    ticker.length < 1 ||
-    ticker.length > params.maxTickerLen ||
-    !TICKER_RE.test(ticker)
-  ) {
-    throw new Error(`Invalid ticker (must match ^[A-Za-z0-9._-]{1,${params.maxTickerLen}}$)`);
-  }
-  if (
-    typeof name !== 'string' ||
-    name.length < 1 ||
-    name.length > params.maxNameLen ||
-    !NAME_SAFE_RE.test(name) ||
-    HTML_UNSAFE_RE.test(name)
-  ) {
-    throw new Error(`Invalid token name (printable ASCII 1..${params.maxNameLen} chars, no HTML metacharacters)`);
-  }
-  const normalizedArt = artId ?? '';
-  if (
-    typeof normalizedArt !== 'string' ||
-    normalizedArt.length > params.maxArtIdLen ||
-    (normalizedArt !== '' && !isValidInscriptionId(normalizedArt))
-  ) {
-    throw new Error('Invalid artId (must be empty or a valid inscription ID)');
-  }
-  const maxDescLen = params.maxDescLen ?? V1_MAINNET_PARAMS.maxDescLen;
-  const normalizedDesc = desc ?? '';
-  if (
-    typeof normalizedDesc !== 'string' ||
-    normalizedDesc.length > maxDescLen ||
-    !DESC_SAFE_RE.test(normalizedDesc) ||
-    HTML_UNSAFE_RE.test(normalizedDesc)
-  ) {
-    throw new Error(`Invalid description (printable ASCII 0..${maxDescLen} chars, no HTML metacharacters)`);
-  }
-  const maxWebLen = params.maxWebLen ?? V1_MAINNET_PARAMS.maxWebLen;
-  const normalizedWeb = web ?? '';
-  if (
-    typeof normalizedWeb !== 'string' ||
-    normalizedWeb.length > maxWebLen ||
-    (normalizedWeb !== '' && (!WEB_SAFE_RE.test(normalizedWeb) || HTML_UNSAFE_RE.test(normalizedWeb)))
-  ) {
-    throw new Error(`Invalid website domain/path (must be empty or domain.tld[/path] without scheme, up to ${maxWebLen} chars)`);
-  }
-  const maxXLen = params.maxXLen ?? V1_MAINNET_PARAMS.maxXLen;
-  const normalizedX = x ?? '';
-  if (typeof normalizedX !== 'string' || (normalizedX !== '' && (normalizedX.length > maxXLen || !X_HANDLE_RE.test(normalizedX)))) {
-    throw new Error(`Invalid X handle (1..${maxXLen} chars without @: A-Z, a-z, 0-9, _)`);
-  }
-  return {
-    ticker,
-    name,
-    artId: normalizedArt,
-    desc: normalizedDesc,
-    web: normalizedWeb,
-    x: normalizedX,
-  };
 }
 
 // Full 256-bit launch-bound immutable token ID: binds every signed LAUNCH parameter

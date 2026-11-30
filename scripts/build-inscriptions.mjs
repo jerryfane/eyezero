@@ -166,7 +166,7 @@ const DEMO_TREASURY_SK = '000000000000000000000000000000000000000000000000000000
 const treasuryPubkey = opts.treasury ?? (isDemo ? getPublicKeyHex(DEMO_TREASURY_SK) : null);
 
 // 1. Bundle engine/src/*.js into one clean zero-dependency ES module (g-rules.js).
-const ORDER = ['constants.js', 'crypto.js', 'genesis.js', 'pow.js', 'state.js', 'apply.js', 'btc-htlc.js'];
+const ORDER = ['constants.js', 'crypto.js', 'pow.js', 'genesis.js', 'state.js', 'apply.js', 'btc-htlc.js'];
 const parts = [
   '// eyezero (i0) G_rules v1 — zero-dependency deterministic consensus & BIP-340 engine.',
   '',
@@ -212,7 +212,7 @@ if (emitLocalEntmootCfg) {
   rmSync(join(OUT, 'entmoot-config.json'), { force: true });
 }
 
-// 2b. Bundle standalone zero-dependency CLI miner (eyezero-miner.mjs) by inlining g-rules.js.
+// 2b. Bundle standalone zero-dependency CLI miner (eyezero-miner.mjs) by inlining g-rules.js + ord-esplora.mjs.
 function buildStandaloneMinerBundle(engineCode, defaults) {
   const exportedNames = [];
   const engineBody = engineCode
@@ -220,9 +220,19 @@ function buildStandaloneMinerBundle(engineCode, defaults) {
       exportedNames.push(name);
       return `${decl} ${name}`;
     });
-  const engineNamespace = `const E = (() => {\n${engineBody}\nreturn Object.freeze({ ${exportedNames.join(', ')} });\n})();`;
+  const ordEsploraSrc = readFileSync(join(ROOT, 'scripts', 'ord-esplora.mjs'), 'utf8')
+    .replace(/^import\s+[\s\S]*?from\s+['"]\.\.\/engine\/src\/[^'"]+['"];\s*$/gm, '')
+    .replace(/^export\s+(async\s+function|function|const|let|var)\s+([A-Za-z0-9_$]+)/gm, (_, decl, name) => {
+      exportedNames.push(name);
+      return `${decl} ${name}`;
+    });
+  const engineNamespace = `const E = (() => {\n${engineBody}\n${ordEsploraSrc}\nreturn Object.freeze({ ${exportedNames.join(', ')} });\n})();`;
   let minerSrc = readFileSync(join(ROOT, 'miner', 'src', 'standalone.mjs'), 'utf8');
   minerSrc = minerSrc.replace(/^import \* as E from ['"]\.\.\/\.\.\/engine\/src\/index\.js['"];\s*$/m, () => engineNamespace);
+  minerSrc = minerSrc.replace(
+    /^import\s+\{\s*selectVerifiedOrdEnvelope\s*\}\s+from\s+['"]\.\.\/\.\.\/scripts\/ord-esplora\.mjs['"];\s*$/m,
+    () => 'const { selectVerifiedOrdEnvelope } = E;',
+  );
   minerSrc = minerSrc.replace(
     /const STANDALONE_BUILD_DEFAULTS = Object\.freeze\(\{[\s\S]*?\}\);/,
     () => `const STANDALONE_BUILD_DEFAULTS = Object.freeze(${JSON.stringify(defaults)});`,

@@ -1157,14 +1157,14 @@
                   <label class="dim num" for="set-ord-url" style="font-size:10.5px;letter-spacing:0.04em">ORD VIEWER / GATEWAY URL (BLANK = CURRENT VIEWER)</label>
                   <input class="field-in num" id="set-ord-url" type="url" placeholder="Auto (uses current viewer, e.g. ordinals.com or this gateway)" style="height:32px;font-size:11.5px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 10px" />
                   <div style="display:flex;gap:5px;flex-wrap:wrap" id="set-ord-presets"></div>
-                  <div class="dim" style="font-size:10.5px">Used for inscription links, CLI miner download commands, and optional cross-origin /r/* &amp; /content/* reads.</div>
+                  <div class="dim" style="font-size:10.5px">Used for inscription links and CLI download commands everywhere. Cross-origin browser /r/* fetches require a dedicated app host or local node (stock Ord viewers enforce same-origin CSP).</div>
                 </div>
 
                 <div style="display:flex;flex-direction:column;gap:5px">
                   <label class="dim num" for="set-esplora-url" style="font-size:10.5px;letter-spacing:0.04em">BITCOIN ESPLORA / BROADCAST API URL (BLANK = /api)</label>
-                  <input class="field-in num" id="set-esplora-url" type="url" placeholder="Auto (same-origin /api proxy)" style="height:32px;font-size:11.5px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 10px" />
+                  <input class="field-in num" id="set-esplora-url" type="url" placeholder="Auto (same-origin /api proxy on dedicated gateway)" style="height:32px;font-size:11.5px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 10px" />
                   <div style="display:flex;gap:5px;flex-wrap:wrap" id="set-esplora-presets"></div>
-                  <div class="dim" style="font-size:10.5px">Used for Fuel Wallet UTXOs, tx status, and commit/reveal broadcast. Set mempool.space API when viewing from ordinals.com.</div>
+                  <div class="dim" style="font-size:10.5px">Used for Fuel Wallet UTXOs, tx status, broadcast, and CLI --esplora-url. Keep Auto (/api) on this gateway; external browser fetches are blocked under stock Ord CSP.</div>
                 </div>
 
                 <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -1173,8 +1173,8 @@
                     <input class="field-in num" id="set-fee-rate" type="number" min="1" max="50" step="1" value="2" style="height:32px;font-size:11.5px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 10px" />
                   </div>
                   <div style="display:flex;flex-direction:column;gap:5px;flex:2;min-width:220px">
-                    <label class="dim num" for="set-entmoot-addr" style="font-size:10.5px;letter-spacing:0.04em">ENTMOOT P2P RELAY OVERRIDE (OPTIONAL)</label>
-                    <input class="field-in num" id="set-entmoot-addr" type="text" placeholder="Auto (inscribed entmoot-config.json relay)" style="height:32px;font-size:11.5px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 10px" />
+                    <label class="dim num" for="set-entmoot-addr" style="font-size:10.5px;letter-spacing:0.04em">ENTMOOT WEBRTC-DIRECT MULTIADDR (OPTIONAL)</label>
+                    <input class="field-in num" id="set-entmoot-addr" type="text" placeholder="Auto (/ip4/.../udp/.../webrtc-direct/certhash/u.../p2p/...)" style="height:32px;font-size:11.5px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 10px" />
                   </div>
                 </div>
 
@@ -1307,14 +1307,16 @@
 
     // User Settings & Endpoint Routing (non-sensitive preferences; safe http(s)-only validation)
     const SETTINGS_STORAGE_KEYS = Object.freeze(['ordBaseUrl', 'esploraBaseUrl', 'minerFeeRate', 'customEntmootAddr']);
+    const ENTMOOT_WEBRTC_MULTIADDR_RE = /^\/ip([46])\/([^/]+)\/udp\/(\d+)\/webrtc-direct\/certhash\/u([^/]+)(?:\/certhash\/[^/]+)*\/p2p\/(\w+)$/;
 
     function normalizeSettingHttpUrl(raw) {
       const s = String(raw ?? '').trim();
       if (!s) return '';
+      if (s.includes('?') || s.includes('#')) return null;
       let u;
       try { u = new URL(s); } catch { return null; }
       if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
-      if (u.username || u.password) return null;
+      if (u.username || u.password || u.search || u.hash) return null;
       return u.toString().replace(/\/+$/, '');
     }
 
@@ -1328,8 +1330,22 @@
       const s = String(raw ?? '').trim();
       if (!s) return '';
       if (s.length > 256 || /[\s<>"'`]/.test(s)) return null;
-      if (s.startsWith('/') || s.startsWith('wss://') || s.startsWith('ws://')) return s;
-      return null;
+      const m = s.match(ENTMOOT_WEBRTC_MULTIADDR_RE);
+      if (!m) return null;
+      const port = Number(m[3]);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+      try {
+        const b64 = m[4].replace(/-/g, '+').replace(/_/g, '/');
+        const bin = atob(b64);
+        if (bin.length !== 34 || bin.charCodeAt(0) !== 18 || bin.charCodeAt(1) !== 32) return null;
+      } catch {
+        return null;
+      }
+      return s;
+    }
+
+    function shellQuote(arg) {
+      return `'${String(arg).replace(/'/g, `'\\''`)}'`;
     }
 
     function loadUserSettingsFromStorage() {
@@ -1373,33 +1389,35 @@
 
     function saveUserSettings(patch = {}) {
       const nextOrd = patch.ordBaseUrl !== undefined ? normalizeSettingHttpUrl(patch.ordBaseUrl) : userSettings.ordBaseUrl;
-      if (nextOrd === null) throw new Error('Ord Viewer URL must be blank (Auto) or a valid http(s):// URL without credentials.');
+      if (nextOrd === null) throw new Error('Ord Viewer URL must be blank (Auto) or a clean http(s):// base URL without credentials, query (?), or fragment (#).');
       const nextEsp = patch.esploraBaseUrl !== undefined ? normalizeSettingHttpUrl(patch.esploraBaseUrl) : userSettings.esploraBaseUrl;
-      if (nextEsp === null) throw new Error('Bitcoin Esplora API URL must be blank (Auto) or a valid http(s):// URL without credentials.');
+      if (nextEsp === null) throw new Error('Bitcoin Esplora API URL must be blank (Auto) or a clean http(s):// base URL without credentials, query (?), or fragment (#).');
       const nextFee = patch.minerFeeRate !== undefined ? Number(patch.minerFeeRate) : userSettings.minerFeeRate;
       if (!Number.isInteger(nextFee) || nextFee < 1 || nextFee > 50) {
         throw new Error('Mining Fee Rate must be a whole number between 1 and 50 sat/vB.');
       }
       const nextEnt = patch.customEntmootAddr !== undefined ? normalizeSettingEntmootAddr(patch.customEntmootAddr) : userSettings.customEntmootAddr;
-      if (nextEnt === null) throw new Error('Entmoot Relay must be blank (Auto) or a valid multiaddr (/dns4/...) or ws(s):// URL.');
+      if (nextEnt === null) throw new Error('Entmoot Relay must be blank (Auto) or an entmoot-lite WebRTC-direct multiaddr (/ip4/<ip>/udp/<port>/webrtc-direct/certhash/u<sha256>/p2p/<peerId>).');
 
       userSettings.ordBaseUrl = nextOrd;
       userSettings.esploraBaseUrl = nextEsp;
       userSettings.minerFeeRate = nextFee;
       userSettings.customEntmootAddr = nextEnt;
 
-      if (nextOrd) persistSet('ordBaseUrl', nextOrd); else persistRemove('ordBaseUrl');
-      if (nextEsp) persistSet('esploraBaseUrl', nextEsp); else persistRemove('esploraBaseUrl');
-      persistSet('minerFeeRate', String(nextFee));
-      if (nextEnt) persistSet('customEntmootAddr', nextEnt); else persistRemove('customEntmootAddr');
+      const results = [
+        nextOrd ? persistSet('ordBaseUrl', nextOrd) : persistRemove('ordBaseUrl'),
+        nextEsp ? persistSet('esploraBaseUrl', nextEsp) : persistRemove('esploraBaseUrl'),
+        persistSet('minerFeeRate', String(nextFee)),
+        nextEnt ? persistSet('customEntmootAddr', nextEnt) : persistRemove('customEntmootAddr'),
+      ];
       if (typeof signetMinerState !== 'undefined' && signetMinerState) {
         signetMinerState.feeRate = nextFee;
       }
-      return { ...userSettings };
+      return { ...userSettings, persisted: results.every(Boolean) };
     }
 
     function resetUserSettings() {
-      for (const k of SETTINGS_STORAGE_KEYS) persistRemove(k);
+      const removed = SETTINGS_STORAGE_KEYS.map((k) => persistRemove(k));
       userSettings.ordBaseUrl = '';
       userSettings.esploraBaseUrl = '';
       userSettings.minerFeeRate = 2;
@@ -1407,6 +1425,7 @@
       if (typeof signetMinerState !== 'undefined' && signetMinerState) {
         signetMinerState.feeRate = 2;
       }
+      return { cleared: removed.every(Boolean) };
     }
     // End Scoped Browser Persistence
 
@@ -2413,23 +2432,24 @@
     async function connectEntmoot() {
       if (BOOT.entmootConfigPath === null) {
         setPill('net-pill', 'warn', 'Entmoot offline (no config)');
-        return;
+        return { ok: true, skipped: true };
       }
       try {
-        if (entmootNet && typeof entmootNet.close === 'function') {
-          try { entmootNet.close(); } catch {}
-          entmootNet = null;
-        }
         const cfg = await fetchJson(BOOT.entmootConfigPath || '/content/local:entmoot-config.json');
         entmootDefaultAddr = cfg.addr || null;
         const targetAddr = userSettings.customEntmootAddr || cfg.addr;
         const keyBytes = new Uint8Array(32);
         crypto.getRandomValues(keyBytes);
+        // Dial the replacement connection FIRST so a failed override never drops an existing live P2P session!
+        const prevNet = entmootNet;
         const net = await entmootJoin({
           addr: targetAddr, groupId: cfg.groupId, key: keyBytes, invite: cfg.invite,
           timeout: 12_000, onerror: (err) => console.warn('entmoot-lite:', err?.message || err),
         });
         entmootNet = net;
+        if (prevNet && prevNet !== net && typeof prevNet.close === 'function') {
+          try { prevNet.close(); } catch {}
+        }
         setPill('net-pill', 'ok', 'Entmoot P2P live');
 
         net.on('i0-tx', (msg) => {
@@ -2473,9 +2493,13 @@
           }
         }
         if (loaded > 0) renderAll();
+        return { ok: true };
       } catch (err) {
-        setPill('net-pill', 'warn', 'Entmoot offline (local)');
+        if (!entmootNet?.connected) {
+          setPill('net-pill', 'warn', 'Entmoot offline (local)');
+        }
         console.warn('Entmoot connect unavailable, running local mempool:', err?.message || err);
+        return { ok: false, error: err?.message || String(err) };
       }
     }
 
@@ -2490,17 +2514,52 @@
             ordBtcHeight = Number(btcH);
             isSimulatedSeed = false;
             setPill('sync-pill', 'warn', `Signet (${BOOT.network}) · awaiting Genesis pin`);
-            return;
+            return { ok: true, awaitingGenesis: true };
           }
           tipInfo = { genesisId: BOOT.genesisId, tipId: BOOT.initialTipId || BOOT.genesisId, trustedCheckpoint: BOOT.trustedCheckpoint ?? null, simulated: false };
         }
-        ordBtcHeight = Number(btcH);
+        const liveBtcH = Number(btcH);
+        if (!Number.isInteger(liveBtcH) || liveBtcH < 1) {
+          throw new Error(`Invalid /r/blockheight: ${btcH}`);
+        }
+        ordBtcHeight = liveBtcH;
         simBtcHeight = ordBtcHeight;
         genesisIdPinned = tipInfo.genesisId;
         isSimulatedSeed = Boolean(tipInfo.simulated);
         pinnedTrustedCheckpoint = tipInfo.trustedCheckpoint ?? null;
 
-        const res = await replayVerifiedChainFromOrd(tipInfo.genesisId, tipInfo.tipId);
+        // Preserve any already-adopted higher-work tip on the same Genesis: compare candidate tips via fork choice!
+        const candidateTips = [];
+        if (ordState && ordState.genesisId === tipInfo.genesisId && ordTipId) {
+          candidateTips.push(ordTipId);
+        }
+        if (tipInfo.tipId && !candidateTips.includes(tipInfo.tipId)) {
+          candidateTips.push(tipInfo.tipId);
+        }
+        let bestRes = null;
+        let bestTipId = null;
+        let lastErr = null;
+        for (const cid of candidateTips) {
+          try {
+            const r = await replayVerifiedChainFromOrd(tipInfo.genesisId, cid);
+            if (!bestRes || E.compareChainTips(r.state, bestRes.state) > 0) {
+              bestRes = r;
+              bestTipId = cid;
+            }
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        if (!bestRes) {
+          throw lastErr || new Error('No verified chain tip could be replayed');
+        }
+        // Never roll back an already-adopted verified tip to lower cumulative work!
+        if (ordState && ordState.genesisId === tipInfo.genesisId && E.compareChainTips(bestRes.state, ordState) < 0) {
+          updateSyncPill();
+          renderAll();
+          return { ok: true, preserved: true, tipId: ordTipId, height: ordState.height };
+        }
+        const res = bestRes;
         ordState = res.state;
         ordBootState = res.bootState;
         ordVerifiedBlocks = res.blocks;
@@ -2511,15 +2570,17 @@
         ordGenesisConfirmationVerified = res.genesisConfirmationVerified;
         if (res.params) PARAMS = res.params;
         if (res.genesisDoc) verifiedGenesisDoc = res.genesisDoc;
-        ordTipId = tipInfo.tipId;
+        ordTipId = bestTipId;
         inspectedHeight = res.state.height;
         seedDemoSwapQuotes(ordState);
         flushPreSyncEntmootBuffers();
         invalidateProjection();
         updateSyncPill();
         renderAll();
+        return { ok: true, tipId: bestTipId, height: res.state.height };
       } catch (err) {
         setPill('sync-pill', 'err', `Sync error: ${err?.message || err}`);
+        return { ok: false, error: err?.message || String(err) };
       }
     }
 
@@ -5359,6 +5420,14 @@
           oninput: (e) => { fw.withdrawDestInput = e.target.value; },
         });
         const fuelSaved = isKeyPersisted('fuelSk', fw.privHex);
+        const submitCustomFuelTopUp = () => {
+          const raw = String(fw.customTopUpDraft || '').replace(/[,\s_]/g, '');
+          if (!/^\d+$/.test(raw)) {
+            showMsg('action-msg', 'Custom top-up must be a whole number of Signet sats.', 'err-b');
+            return false;
+          }
+          return fundFuelWalletFromXverse(Number(raw));
+        };
         const customTopUpInput = el('input', {
           id: 'fuel-custom-sats',
           class: 'field-in num',
@@ -5371,13 +5440,7 @@
           onkeydown: (e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
-              const raw = String(fw.customTopUpDraft || '').replace(/[,\s_]/g, '');
-              const sats = Number(raw);
-              if (!/^\d+$/.test(raw) || !Number.isSafeInteger(sats) || sats < 2000 || sats > 5_000_000) {
-                showMsg('action-msg', 'Custom top-up must be a whole number between 2,000 and 5,000,000 Signet sats.', 'err-b');
-                return;
-              }
-              fundFuelWalletFromXverse(sats);
+              submitCustomFuelTopUp();
             }
           },
         });
@@ -5396,15 +5459,7 @@
               class: 'btn-pri cyan-f',
               style: 'height:28px;font-size:11px',
               disabled: fw.busy || xverseState.busy,
-              onclick: () => {
-                const raw = String(fw.customTopUpDraft || '').replace(/[,\s_]/g, '');
-                const sats = Number(raw);
-                if (!/^\d+$/.test(raw) || !Number.isSafeInteger(sats) || sats < 2000 || sats > 5_000_000) {
-                  showMsg('action-msg', 'Custom top-up must be a whole number between 2,000 and 5,000,000 Signet sats.', 'err-b');
-                  return;
-                }
-                fundFuelWalletFromXverse(sats);
-              },
+              onclick: () => submitCustomFuelTopUp(),
             }, 'Fund'),
             el('button', {
               class: 'btn-ghost',
@@ -5506,16 +5561,16 @@
       const minerDownloadUrl = minerPath ? `${viewerOrigin}${minerPath}` : null;
       const cliNet = BOOT.network === 'mainnet' ? 'mainnet' : 'signet';
       const cliFlags = [
-        `--network ${cliNet}`,
+        `--network ${shellQuote(cliNet)}`,
         '--loop',
-        ...(BOOT.genesisId ? [`--genesis ${BOOT.genesisId}`] : []),
-        ...(userSettings.ordBaseUrl ? [`--ord-url ${userSettings.ordBaseUrl}`] : []),
-        ...(userSettings.esploraBaseUrl ? [`--esplora-url ${userSettings.esploraBaseUrl}`] : []),
-        ...(userSettings.minerFeeRate !== 2 ? [`--fee-rate ${userSettings.minerFeeRate}`] : []),
-        `--miner-pubkey ${activePersona.pk}`,
+        ...(BOOT.genesisId ? [`--genesis ${shellQuote(BOOT.genesisId)}`] : []),
+        ...(userSettings.ordBaseUrl ? [`--ord-url ${shellQuote(userSettings.ordBaseUrl)}`] : []),
+        ...(userSettings.esploraBaseUrl ? [`--esplora-url ${shellQuote(userSettings.esploraBaseUrl)}`] : []),
+        ...(userSettings.minerFeeRate !== 2 ? [`--fee-rate ${shellQuote(userSettings.minerFeeRate)}`] : []),
+        `--miner-pubkey ${shellQuote(activePersona.pk)}`,
       ].join(' ');
       const cliCmd = minerDownloadUrl
-        ? `curl -fsSL "${minerDownloadUrl}" -o eyezero-miner.mjs && node eyezero-miner.mjs ${cliFlags}`
+        ? `curl -fsSL --compressed ${shellQuote(minerDownloadUrl)} -o eyezero-miner.mjs && node eyezero-miner.mjs ${cliFlags}`
         : `node eyezero-miner.mjs ${cliFlags}`;
 
       async function downloadInscribedMiner() {
@@ -5806,11 +5861,12 @@
 
       const ordPresetsBox = $('set-ord-presets');
       if (ordPresetsBox) {
+        const isHttpHost = (() => { try { return window.location?.protocol === 'http:'; } catch { return false; } })();
         const presets = [
           { label: 'Auto (Current)', val: '' },
           { label: 'ordinals.com', val: 'https://ordinals.com' },
           ...(BOOT.network === 'signet' ? [{ label: 'eyezero-signet.themartian.app', val: 'https://eyezero-signet.themartian.app' }] : []),
-          { label: 'localhost:8080', val: 'http://127.0.0.1:8080' },
+          ...(isHttpHost ? [{ label: 'localhost:8080', val: 'http://127.0.0.1:8080' }] : []),
         ];
         ordPresetsBox.replaceChildren(...presets.map((p) => el('button', {
           type: 'button',
@@ -5824,8 +5880,9 @@
       if (espPresetsBox) {
         const espPresets = [
           { label: 'Auto (/api)', val: '' },
-          { label: 'mempool.space/signet/api', val: 'https://mempool.space/signet/api' },
-          { label: 'mempool.space/api', val: 'https://mempool.space/api' },
+          ...(BOOT.network === 'mainnet'
+            ? [{ label: 'mempool.space/api (CLI/dedicated host)', val: 'https://mempool.space/api' }]
+            : [{ label: 'mempool.space/signet/api (CLI/dedicated host)', val: 'https://mempool.space/signet/api' }]),
         ];
         espPresetsBox.replaceChildren(...espPresets.map((p) => el('button', {
           type: 'button',
@@ -7980,30 +8037,48 @@
         syncSettingsInputsFromState();
         renderSettingsPage();
         renderSignetMinerUi();
-        showMsg('settings-msg', `Settings saved (Ord: ${saved.ordBaseUrl || 'Auto'}, Esplora: ${saved.esploraBaseUrl || 'Auto (/api)'}, Fee: ${saved.minerFeeRate} sat/vB).`, 'ok-b');
+        const persistNote = saved.persisted
+          ? 'Settings saved in this browser'
+          : 'Settings applied for this session only (browser storage unavailable)';
+        showMsg('settings-msg', `${persistNote} (Ord: ${saved.ordBaseUrl || 'Auto'}, Esplora: ${saved.esploraBaseUrl || 'Auto (/api)'}, Fee: ${saved.minerFeeRate} sat/vB).`, saved.persisted ? 'ok-b' : 'err-b');
       } catch (err) {
         showMsg('settings-msg', err?.message || String(err), 'err-b');
       }
     };
 
     $('settings-reset-btn').onclick = () => {
-      resetUserSettings();
+      const res = resetUserSettings();
       syncSettingsInputsFromState();
       renderSettingsPage();
       renderSignetMinerUi();
-      showMsg('settings-msg', 'Reset endpoint & mining settings to inscribed defaults (your wallet keys were not touched).', 'ok-b');
+      showMsg(
+        'settings-msg',
+        res.cleared
+          ? 'Reset endpoint & mining settings to inscribed defaults (your wallet keys were not touched).'
+          : 'Reset settings for this session, but browser storage could not clear previously saved entries (your wallet keys were not touched).',
+        res.cleared ? 'ok-b' : 'err-b',
+      );
     };
 
     $('settings-resync-btn').onclick = async () => {
       showMsg('settings-msg', 'Resyncing chain from configured Ord endpoint and reconnecting Entmoot P2P...', 'ok-b');
       try {
-        await Promise.allSettled([
-          syncFromOrd(),
-          connectEntmoot(),
-          ...(BOOT.network === 'signet' && !DEMO_MODE ? [refreshFuelWalletUtxos()] : []),
-        ]);
+        const chainRes = await syncFromOrd();
+        const p2pRes = await connectEntmoot();
+        let fuelOk = true;
+        let fuelErr = null;
+        if (BOOT.network === 'signet' && !DEMO_MODE) {
+          await refreshFuelWalletUtxos().catch((e) => { fuelOk = false; fuelErr = e?.message || String(e); });
+          if (fuelWalletState?.lastError) { fuelOk = false; fuelErr = fuelWalletState.lastError; }
+        }
         renderSettingsPage();
-        showMsg('settings-msg', 'Resync complete.', 'ok-b');
+        const parts = [
+          `Chain: ${chainRes?.ok ? `OK (BLK #${chainRes.height ?? ordState?.height ?? 0})` : `ERR (${chainRes?.error || 'sync failed'})`}`,
+          `P2P: ${p2pRes?.ok ? 'OK' : `ERR (${p2pRes?.error || 'offline'})`}`,
+          ...(BOOT.network === 'signet' && !DEMO_MODE ? [`Fuel: ${fuelOk ? 'OK' : `ERR (${fuelErr || 'refresh failed'})`}`] : []),
+        ];
+        const allOk = Boolean(chainRes?.ok) && Boolean(p2pRes?.ok) && fuelOk;
+        showMsg('settings-msg', parts.join(' · '), allOk ? 'ok-b' : 'err-b');
       } catch (err) {
         showMsg('settings-msg', `Resync error: ${err?.message || err}`, 'err-b');
       }
@@ -8015,20 +8090,23 @@
       try {
         const draftOrd = normalizeSettingHttpUrl($('set-ord-url').value);
         const draftEsp = normalizeSettingHttpUrl($('set-esplora-url').value);
-        if (draftOrd === null) throw new Error('Ord Viewer URL must be blank (Auto) or a valid http(s):// URL.');
-        if (draftEsp === null) throw new Error('Esplora API URL must be blank (Auto) or a valid http(s):// URL.');
+        if (draftOrd === null) throw new Error('Ord Viewer URL must be blank (Auto) or a clean http(s):// base URL.');
+        if (draftEsp === null) throw new Error('Esplora API URL must be blank (Auto) or a clean http(s):// base URL.');
         const ordProbeUrl = draftOrd ? `${draftOrd}/r/blockheight` : '/r/blockheight';
         const espProbeUrl = draftEsp ? `${draftEsp}/blocks/tip/height` : '/api/blocks/tip/height';
-        const probe = async (url) => {
+        const probeHeight = async (url) => {
           const t0 = Date.now();
           const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
           const txt = (await r.text()).trim();
           if (!r.ok) return { ok: false, detail: `HTTP ${r.status}` };
-          return { ok: true, detail: `#${txt.replace(/"/g, '')} (${Date.now() - t0}ms)` };
+          if (!/^\d{1,9}$/.test(txt) || Number(txt) < 1) {
+            return { ok: false, detail: 'invalid height response (expected positive integer)' };
+          }
+          return { ok: true, detail: `#${txt} (${Date.now() - t0}ms)` };
         };
         const [ordR, espR] = await Promise.all([
-          probe(ordProbeUrl).catch((e) => ({ ok: false, detail: e?.message || 'unreachable' })),
-          probe(espProbeUrl).catch((e) => ({ ok: false, detail: e?.message || 'unreachable' })),
+          probeHeight(ordProbeUrl).catch((e) => ({ ok: false, detail: e?.message || 'unreachable' })),
+          probeHeight(espProbeUrl).catch((e) => ({ ok: false, detail: e?.message || 'unreachable' })),
         ]);
         const msg = `Ord (${draftOrd || 'Auto'}): ${ordR.ok ? 'OK ' + ordR.detail : 'ERR ' + ordR.detail} · Esplora (${draftEsp || '/api'}): ${espR.ok ? 'OK ' + espR.detail : 'ERR ' + espR.detail}`;
         showMsg('settings-msg', msg, ordR.ok && espR.ok ? 'ok-b' : 'err-b');

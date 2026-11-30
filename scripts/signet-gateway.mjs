@@ -294,7 +294,7 @@ export function createSignetGateway({
         return res.end(JSON.stringify({ id: rec.id, height: rec.height, blockhash: rec.blockhash, number: rec.number }));
       }
 
-      if (req.method === 'GET' && p === '/r/blockheight') {
+      if (req.method === 'GET' && (p === '/r/blockheight' || p === '/api/blocks/tip/height')) {
         const h = Number((await fetchEsplora('/blocks/tip/height', { maxBytes: 64 })).trim());
         if (!Number.isInteger(h) || h < 1) throw new Error('Invalid tip height');
         res.writeHead(200, {

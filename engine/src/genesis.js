@@ -4,15 +4,77 @@
 
 import { UNIT, V1_MAINNET_PARAMS, V1_SIGNET_PARAMS, V1_TEST_PARAMS } from './constants.js';
 import { isValidXOnlyPubkey } from './crypto.js';
+import { isValidInscriptionId } from './pow.js';
 
 const CANONICAL_PUBKEY_RE = /^[0-9a-f]{64}$/;
 const CANONICAL_UINT_STR_RE = /^(?:0|[1-9]\d*)$/;
-const GENESIS_TICKER_RE = /^[A-Za-z0-9._-]{1,12}$/;
-const GENESIS_PRINTABLE_RE = /^[\x20-\x7E]*$/;
-const GENESIS_HTML_UNSAFE_RE = /[<>&"'`]/;
-const GENESIS_WEB_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:\/[A-Za-z0-9._~:/?#[\]@!$&()*+,;=%-]*)?$/i;
-const GENESIS_X_RE = /^[A-Za-z0-9_]{1,15}$/;
-const GENESIS_INSCRIPTION_ID_RE = /^[0-9a-f]{64}i(?:0|[1-9]\d*)$/;
+const TICKER_RE = /^[A-Za-z0-9._-]{1,12}$/;
+const NAME_SAFE_RE = /^[ -~]{1,32}$/;
+const DESC_SAFE_RE = /^[ -~]{0,160}$/;
+// Canonical bare domain[/path] (no scheme, so block JSON stays offline-scanner clean while UI renders https://).
+const WEB_SAFE_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?:\/[A-Za-z0-9._~:/?#[\]@!$&()*+,;=-]*)?$/;
+const X_HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+const HTML_UNSAFE_RE = /[<>&"'`]/;
+
+export function validateLaunchMetadata({ ticker, name, artId = '', desc = '', web = '', x = '' }, params = V1_MAINNET_PARAMS) {
+  if (
+    typeof ticker !== 'string' ||
+    ticker.length < 1 ||
+    ticker.length > params.maxTickerLen ||
+    !TICKER_RE.test(ticker)
+  ) {
+    throw new Error(`Invalid ticker (must match ^[A-Za-z0-9._-]{1,${params.maxTickerLen}}$)`);
+  }
+  if (
+    typeof name !== 'string' ||
+    name.length < 1 ||
+    name.length > params.maxNameLen ||
+    !NAME_SAFE_RE.test(name) ||
+    HTML_UNSAFE_RE.test(name)
+  ) {
+    throw new Error(`Invalid token name (printable ASCII 1..${params.maxNameLen} chars, no HTML metacharacters)`);
+  }
+  const normalizedArt = artId ?? '';
+  if (
+    typeof normalizedArt !== 'string' ||
+    normalizedArt.length > params.maxArtIdLen ||
+    (normalizedArt !== '' && !isValidInscriptionId(normalizedArt))
+  ) {
+    throw new Error('Invalid artId (must be empty or a valid inscription ID)');
+  }
+  const maxDescLen = params.maxDescLen ?? V1_MAINNET_PARAMS.maxDescLen;
+  const normalizedDesc = desc ?? '';
+  if (
+    typeof normalizedDesc !== 'string' ||
+    normalizedDesc.length > maxDescLen ||
+    !DESC_SAFE_RE.test(normalizedDesc) ||
+    HTML_UNSAFE_RE.test(normalizedDesc)
+  ) {
+    throw new Error(`Invalid description (printable ASCII 0..${maxDescLen} chars, no HTML metacharacters)`);
+  }
+  const maxWebLen = params.maxWebLen ?? V1_MAINNET_PARAMS.maxWebLen;
+  const normalizedWeb = web ?? '';
+  if (
+    typeof normalizedWeb !== 'string' ||
+    normalizedWeb.length > maxWebLen ||
+    (normalizedWeb !== '' && (!WEB_SAFE_RE.test(normalizedWeb) || HTML_UNSAFE_RE.test(normalizedWeb)))
+  ) {
+    throw new Error(`Invalid website domain/path (must be empty or domain.tld[/path] without scheme, up to ${maxWebLen} chars)`);
+  }
+  const maxXLen = params.maxXLen ?? V1_MAINNET_PARAMS.maxXLen;
+  const normalizedX = x ?? '';
+  if (typeof normalizedX !== 'string' || (normalizedX !== '' && (normalizedX.length > maxXLen || !X_HANDLE_RE.test(normalizedX)))) {
+    throw new Error(`Invalid X handle (1..${maxXLen} chars without @: A-Z, a-z, 0-9, _)`);
+  }
+  return {
+    ticker,
+    name,
+    artId: normalizedArt,
+    desc: normalizedDesc,
+    web: normalizedWeb,
+    x: normalizedX,
+  };
+}
 
 export const GENESIS_NETWORKS = Object.freeze(['mainnet', 'signet', 'regtest', 'testnet', 'testnet4', 'demo']);
 const GENESIS_NETWORK_SET = new Set(GENESIS_NETWORKS);
@@ -85,7 +147,7 @@ function assertAllowedPlainKeys(obj, requiredKeys, optionalKeys, label) {
   }
 }
 
-function parseGenesisTokens(rawTokens, label = 'genesisTokens') {
+function parseGenesisTokens(rawTokens, label = 'genesisTokens', params = V1_MAINNET_PARAMS) {
   if (rawTokens === undefined) return Object.freeze([]);
   if (!Array.isArray(rawTokens) || rawTokens.length > MAX_GENESIS_TOKENS) {
     throw new Error(`Invalid Genesis ${label}: must be an array of at most ${MAX_GENESIS_TOKENS} tokens`);
@@ -96,37 +158,26 @@ function parseGenesisTokens(rawTokens, label = 'genesisTokens') {
     const t = rawTokens[i];
     const tLabel = `${label}[${i}]`;
     assertExactPlainKeys(t, GENESIS_TOKEN_KEYS, tLabel);
-    if (typeof t.ticker !== 'string' || !GENESIS_TICKER_RE.test(t.ticker)) {
-      throw new Error(`Invalid Genesis ${tLabel}.ticker: ${t.ticker}`);
+    if (typeof t.artId !== 'string' || typeof t.desc !== 'string' || typeof t.web !== 'string' || typeof t.x !== 'string') {
+      throw new Error(`Invalid Genesis ${tLabel}: string metadata fields must be strings`);
     }
-    const tickerKey = t.ticker.toUpperCase();
+    const meta = validateLaunchMetadata(
+      { ticker: t.ticker, name: t.name, artId: t.artId, desc: t.desc, web: t.web, x: t.x },
+      params,
+    );
+    const tickerKey = meta.ticker.toUpperCase();
     if (seenTickers.has(tickerKey)) {
-      throw new Error(`Duplicate Genesis ${tLabel}.ticker: ${t.ticker}`);
+      throw new Error(`Duplicate Genesis ${tLabel}.ticker: ${meta.ticker}`);
     }
     seenTickers.add(tickerKey);
-    if (typeof t.name !== 'string' || t.name.length < 1 || t.name.length > 32 || !GENESIS_PRINTABLE_RE.test(t.name) || GENESIS_HTML_UNSAFE_RE.test(t.name)) {
-      throw new Error(`Invalid Genesis ${tLabel}.name`);
-    }
-    if (typeof t.artId !== 'string' || t.artId.length > 80 || (t.artId !== '' && !GENESIS_INSCRIPTION_ID_RE.test(t.artId))) {
-      throw new Error(`Invalid Genesis ${tLabel}.artId`);
-    }
-    if (typeof t.desc !== 'string' || t.desc.length > 160 || !GENESIS_PRINTABLE_RE.test(t.desc) || GENESIS_HTML_UNSAFE_RE.test(t.desc)) {
-      throw new Error(`Invalid Genesis ${tLabel}.desc`);
-    }
-    if (typeof t.web !== 'string' || t.web.length > 128 || (t.web !== '' && (!GENESIS_WEB_RE.test(t.web) || GENESIS_HTML_UNSAFE_RE.test(t.web)))) {
-      throw new Error(`Invalid Genesis ${tLabel}.web`);
-    }
-    if (typeof t.x !== 'string' || t.x.length > 15 || (t.x !== '' && !GENESIS_X_RE.test(t.x))) {
-      throw new Error(`Invalid Genesis ${tLabel}.x`);
-    }
     const creator = resolveCanonicalTreasuryPubkey(t.creator, `${tLabel}.creator`);
     out.push(Object.freeze({
-      ticker: t.ticker,
-      name: t.name,
-      artId: t.artId,
-      desc: t.desc,
-      web: t.web,
-      x: t.x,
+      ticker: meta.ticker,
+      name: meta.name,
+      artId: meta.artId,
+      desc: meta.desc,
+      web: meta.web,
+      x: meta.x,
       creator,
     }));
   }

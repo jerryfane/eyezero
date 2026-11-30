@@ -3,7 +3,7 @@
 // and run on plain Node.js >=22 with zero external npm packages or git checkout.
 //
 // Usage:
-//   curl -fsSL https://ordinals.com/content/<miner-id> -o eyezero-miner.mjs
+//   curl -fsSL --compressed https://ordinals.com/content/<miner-id> -o eyezero-miner.mjs
 //   node eyezero-miner.mjs --network signet --miner-pubkey <64-hex> --loop
 //   node eyezero-miner.mjs --network signet --miner-pubkey <64-hex> --status
 
@@ -22,7 +22,9 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { brotliDecompressSync } from 'node:zlib';
 import * as E from '../../engine/src/index.js';
+import { selectVerifiedOrdEnvelope } from '../../scripts/ord-esplora.mjs';
 
 // Injected by scripts/build-inscriptions.mjs when building a network-pinned inscribed bundle.
 const STANDALONE_BUILD_DEFAULTS = Object.freeze({
@@ -38,6 +40,8 @@ const POSTAGE_SATS = 546n;
 const MIN_CHANGE_SATS = 546n;
 const MAX_CHAIN_WALK = 20_000;
 const MAX_BLOCK_FETCH_BYTES = 1_000_000;
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const INSCRIPTION_ID_PARTS_RE = /^([0-9a-f]{64})i(0|[1-9]\d*)$/;
 
 function defaultUrlsForNetwork(network) {
   if (network === 'mainnet') {
@@ -52,18 +56,28 @@ function defaultUrlsForNetwork(network) {
   };
 }
 
-function normalizeHttpUrl(raw, label) {
+export function normalizeHttpUrl(raw, label) {
   if (typeof raw !== 'string' || !raw.trim()) {
     throw new Error(`${label} must be a non-empty http(s) URL`);
   }
+  const s = raw.trim();
+  if (s.includes('?') || s.includes('#')) {
+    throw new Error(`${label} must not include query parameters (?) or fragments (#)`);
+  }
   let u;
   try {
-    u = new URL(raw.trim());
+    u = new URL(s);
   } catch {
     throw new Error(`Invalid ${label}: ${raw}`);
   }
   if (u.protocol !== 'https:' && u.protocol !== 'http:') {
     throw new Error(`${label} must use http: or https: (got ${u.protocol})`);
+  }
+  if (u.username || u.password) {
+    throw new Error(`${label} must not contain embedded credentials`);
+  }
+  if (u.search || u.hash) {
+    throw new Error(`${label} must not include query parameters or fragments`);
   }
   return u.toString().replace(/\/+$/, '');
 }
@@ -91,6 +105,7 @@ export function parseStandaloneArgs(argv) {
     genesisId: null,
     initialTipId: null,
     minerPubkey: null,
+    ordinalsAddress: null,
     feeRate: null,
     fuelKeyFile: null,
     fuelKeyEnv: null,
@@ -108,6 +123,7 @@ export function parseStandaloneArgs(argv) {
     ['--genesis', 'genesisId'],
     ['--initial-tip', 'initialTipId'],
     ['--miner-pubkey', 'minerPubkey'],
+    ['--ordinals-address', 'ordinalsAddress'],
     ['--fee-rate', 'feeRate'],
     ['--fuel-key-file', 'fuelKeyFile'],
     ['--fuel-key-env', 'fuelKeyEnv'],
@@ -151,6 +167,10 @@ export function parseStandaloneArgs(argv) {
     if (!opts.status && (!opts.minerPubkey || !E.isCanonicalPubkey(opts.minerPubkey.toLowerCase()))) {
       throw new Error('Valid 64-hex lowercase x-only --miner-pubkey is required to mine (or pass --status)');
     }
+    if (opts.ordinalsAddress) {
+      // Validate address matches the selected network strictly.
+      E.addressToScriptPubKey(opts.ordinalsAddress, network);
+    }
   }
   let feeRate = defs.feeRate;
   if (opts.feeRate !== null) {
@@ -178,6 +198,7 @@ export function parseStandaloneArgs(argv) {
     genesisId,
     initialTipId,
     minerPubkey: opts.minerPubkey ? opts.minerPubkey.toLowerCase() : null,
+    ordinalsAddress: opts.ordinalsAddress || null,
     feeRate,
     fuelKeyFile: opts.fuelKeyFile,
     fuelKeyEnv: opts.fuelKeyEnv,
@@ -214,12 +235,34 @@ function parseHexPrivKey(raw, label) {
     throw new Error(`${label} must contain a 64-hex secp256k1 private key (or JSON with privHex)`);
   }
   const bytes = E.hexToBytes(hex.toLowerCase());
-  // Validate key is in valid secp256k1 scalar range by deriving pubkey.
   E.getPublicKey(bytes);
   return { privKey: bytes, privHex: hex.toLowerCase() };
 }
 
-export function loadOrCreateFuelWallet({ network, fuelKeyFile = null, fuelKeyEnv = null, dataDir = join(homedir(), '.eyezero-miner') }) {
+function deriveSeparateInscriptionVault(fuelPrivHex, network) {
+  // Deterministic separate P2TR inscription vault key so reveal postage outputs NEVER mix with Fuel UTXOs!
+  for (let ctr = 0; ctr < 64; ctr++) {
+    const vaultPriv = E.sha256(E.utf8ToBytes(`eyezero:v1:standalone-vault:${network}:${fuelPrivHex}:${ctr}`));
+    try {
+      const vault = E.deriveP2trAddress(vaultPriv, network);
+      return {
+        vaultPrivKey: vaultPriv,
+        vaultPrivHex: E.bytesToHex(vaultPriv),
+        inscriptionAddress: vault.address,
+        inscriptionScriptPubKey: vault.scriptPubKey,
+      };
+    } catch {}
+  }
+  throw new Error('Failed to derive inscription vault address');
+}
+
+export function loadOrCreateFuelWallet({
+  network,
+  fuelKeyFile = null,
+  fuelKeyEnv = null,
+  ordinalsAddress = null,
+  dataDir = join(homedir(), '.eyezero-miner'),
+}) {
   let keyPair;
   let sourcePath = null;
   if (fuelKeyEnv) {
@@ -241,20 +284,43 @@ export function loadOrCreateFuelWallet({ network, fuelKeyFile = null, fuelKeyEnv
       }
       const privHex = E.bytesToHex(privKey);
       const derived = E.deriveP2trAddress(privKey, network);
+      const vault = deriveSeparateInscriptionVault(privHex, network);
       writeFileExclusive0600(
         sourcePath,
-        JSON.stringify({ v: 1, network, address: derived.address, privHex, createdAt: new Date().toISOString() }, null, 2) + '\n',
+        JSON.stringify({
+          v: 1,
+          network,
+          address: derived.address,
+          inscriptionAddress: vault.inscriptionAddress,
+          privHex,
+          createdAt: new Date().toISOString(),
+        }, null, 2) + '\n',
       );
       keyPair = { privKey, privHex };
     }
   }
   const derived = E.deriveP2trAddress(keyPair.privKey, network);
+  const vault = deriveSeparateInscriptionVault(keyPair.privHex, network);
+  let inscriptionAddress = vault.inscriptionAddress;
+  let inscriptionScriptPubKey = vault.inscriptionScriptPubKey;
+  if (ordinalsAddress) {
+    if (ordinalsAddress.toLowerCase() === derived.address.toLowerCase()) {
+      throw new Error('--ordinals-address must be distinct from the Fuel address so inscribed sats can never be spent as Fuel');
+    }
+    inscriptionScriptPubKey = E.addressToScriptPubKey(ordinalsAddress, network);
+    inscriptionAddress = ordinalsAddress;
+  }
+  if (inscriptionAddress.toLowerCase() === derived.address.toLowerCase()) {
+    throw new Error('Inscription vault address collided with Fuel address');
+  }
   return {
     privKey: keyPair.privKey,
     privHex: keyPair.privHex,
     address: derived.address,
     scriptPubKey: derived.scriptPubKey,
     scriptPubKeyHex: E.bytesToHex(derived.scriptPubKey),
+    inscriptionAddress,
+    inscriptionScriptPubKey,
     sourcePath,
   };
 }
@@ -318,10 +384,12 @@ export function estimateKeyPathVsize(inputCount, outputCount) {
   return Math.ceil(12 + inputCount * 58 + outputCount * 43);
 }
 
-export function selectFuelUtxos(utxos, targetSats, feeRate) {
+export function selectFuelUtxos(utxos, targetSats, feeRate, { requireConfirmed = true } = {}) {
   const target = BigInt(targetSats);
   const rate = BigInt(Math.max(1, Math.min(500, Math.round(Number(feeRate) || 2))));
-  const sorted = [...utxos].sort((a, b) => Number(BigInt(b.value) - BigInt(a.value)));
+  const eligible = requireConfirmed ? utxos.filter((u) => Boolean(u.confirmed)) : utxos;
+  const unconfirmedSats = utxos.filter((u) => !u.confirmed).reduce((acc, u) => acc + BigInt(u.value), 0n);
+  const sorted = [...eligible].sort((a, b) => Number(BigInt(b.value) - BigInt(a.value)));
   const picked = [];
   let sum = 0n;
   for (const u of sorted) {
@@ -329,15 +397,15 @@ export function selectFuelUtxos(utxos, targetSats, feeRate) {
     sum += BigInt(u.value);
     const feeWithChange = BigInt(estimateKeyPathVsize(picked.length, 2)) * rate;
     if (sum >= target + feeWithChange + MIN_CHANGE_SATS) {
-      return { inputs: picked, totalIn: sum, fee: feeWithChange, change: sum - target - feeWithChange };
+      return { inputs: picked, totalIn: sum, fee: feeWithChange, change: sum - target - feeWithChange, unconfirmedSats };
     }
     const feeNoChange = BigInt(estimateKeyPathVsize(picked.length, 1)) * rate;
     if (sum >= target + feeNoChange) {
-      return { inputs: picked, totalIn: sum, fee: sum - target, change: 0n };
+      return { inputs: picked, totalIn: sum, fee: sum - target, change: 0n, unconfirmedSats };
     }
   }
   const needOne = target + BigInt(estimateKeyPathVsize(Math.max(1, picked.length), 1)) * rate;
-  return { inputs: null, neededSats: needOne, availableSats: sum };
+  return { inputs: null, neededSats: needOne, availableSats: sum, unconfirmedSats };
 }
 
 function doubleSha256ReversedHexFast(buf) {
@@ -456,7 +524,7 @@ export function grindAndSignStandaloneReveal({
   };
 }
 
-async function fetchJson(url, { signal = null, fetchImpl = fetch } = {}) {
+async function fetchText(url, { signal = null, fetchImpl = fetch, maxBytes = MAX_BLOCK_FETCH_BYTES } = {}) {
   const sig = signal && typeof AbortSignal.any === 'function'
     ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
     : (signal || AbortSignal.timeout(FETCH_TIMEOUT_MS));
@@ -465,13 +533,18 @@ async function fetchJson(url, { signal = null, fetchImpl = fetch } = {}) {
     const body = (await res.text().catch(() => '')).slice(0, 200);
     const err = new Error(`HTTP ${res.status} for ${url}${body ? `: ${body}` : ''}`);
     err.status = res.status;
+    if (res.status === 404 || res.status === 429 || res.status >= 500) err.isTransient = true;
     throw err;
   }
   const text = await res.text();
-  if (text.length > MAX_BLOCK_FETCH_BYTES) {
-    throw new Error(`Response from ${url} exceeded ${MAX_BLOCK_FETCH_BYTES} bytes`);
+  if (text.length > maxBytes) {
+    throw new Error(`Response from ${url} exceeded ${maxBytes} bytes`);
   }
-  return JSON.parse(text);
+  return text;
+}
+
+async function fetchJson(url, opts = {}) {
+  return JSON.parse(await fetchText(url, opts));
 }
 
 async function postRawTx(esploraUrl, rawHex, expectedTxid, { signal = null, fetchImpl = fetch } = {}) {
@@ -485,48 +558,148 @@ async function postRawTx(esploraUrl, rawHex, expectedTxid, { signal = null, fetc
     signal: sig,
   });
   const text = (await res.text().catch(() => '')).trim();
-  if (res.ok && /^[0-9a-f]{64}$/i.test(text) && text.toLowerCase() === expectedTxid.toLowerCase()) {
+  if (res.ok && HEX64_RE.test(text.toLowerCase()) && text.toLowerCase() === expectedTxid.toLowerCase()) {
     return { ok: true, txid: expectedTxid };
   }
   const low = text.toLowerCase();
   if (low.includes('already in block chain') || low.includes('txn-already-known') || low.includes('already known')) {
     const stRes = await fetchImpl(`${esploraUrl}/tx/${expectedTxid}/status`, { signal: sig }).catch(() => null);
-    if (stRes?.ok) return { ok: true, txid: expectedTxid, alreadyKnown: true };
+    if (stRes?.ok) {
+      const st = await stRes.json().catch(() => null);
+      if (st && typeof st.confirmed === 'boolean') return { ok: true, txid: expectedTxid, alreadyKnown: true };
+    }
   }
   return { ok: false, status: res.status, message: text || `HTTP ${res.status}` };
 }
 
+async function fetchVerifiedInscriptionFromEsplora(
+  esploraUrl,
+  inscriptionId,
+  { signal = null, fetchImpl = fetch, activeBlockHashCache = new Map() } = {},
+) {
+  const m = String(inscriptionId || '').match(INSCRIPTION_ID_PARTS_RE);
+  if (!m) throw new Error(`Invalid inscription ID: ${inscriptionId}`);
+  const txid = m[1];
+  const idx = Number(m[2]);
+
+  const tx = await fetchJson(`${esploraUrl}/tx/${txid}`, { signal, fetchImpl, maxBytes: 4_000_000 });
+  const confirmed = Boolean(tx?.status?.confirmed);
+  const blockHeight = Number(tx?.status?.block_height);
+  const blockHash = String(tx?.status?.block_hash || '').toLowerCase();
+  if (!confirmed || !Number.isInteger(blockHeight) || blockHeight < 1 || !HEX64_RE.test(blockHash)) {
+    const err = new Error(`Inscription ${inscriptionId} is not confirmed in an active Bitcoin block`);
+    err.code = 'UNCONFIRMED_INSCRIPTION';
+    throw err;
+  }
+
+  let activeHash = activeBlockHashCache.get(blockHeight);
+  if (!activeHash) {
+    activeHash = (await fetchText(`${esploraUrl}/block-height/${blockHeight}`, { signal, fetchImpl, maxBytes: 128 })).trim().toLowerCase();
+    if (!HEX64_RE.test(activeHash)) {
+      throw new Error(`Invalid active block hash from Esplora at height ${blockHeight}`);
+    }
+    activeBlockHashCache.set(blockHeight, activeHash);
+  }
+  if (activeHash !== blockHash) {
+    throw new Error(`Inscription ${inscriptionId} confirmed in orphaned block ${blockHash} (active at #${blockHeight}: ${activeHash})`);
+  }
+
+  const verified = selectVerifiedOrdEnvelope(tx, idx);
+  if (!verified.ok) {
+    throw new Error(`Inscription ${inscriptionId} failed Taproot verification: ${verified.error}`);
+  }
+  let rawBytes = verified.body;
+  if (verified.contentEncoding === 'br') {
+    rawBytes = brotliDecompressSync(rawBytes, { maxOutputLength: MAX_BLOCK_FETCH_BYTES });
+  } else if (verified.contentEncoding !== null) {
+    throw new Error(`Unsupported inscription contentEncoding: ${verified.contentEncoding}`);
+  }
+  const body = JSON.parse(Buffer.from(rawBytes).toString('utf8'));
+  return { body, height: blockHeight, blockHash };
+}
+
+export async function assertFreshAnchor(
+  ordUrl,
+  btcRef,
+  btcRefMaxLag,
+  { signal = null, fetchImpl = fetch } = {},
+) {
+  const [liveBtcRaw, liveAnchorRaw] = await Promise.all([
+    fetchJson(`${ordUrl}/r/blockheight`, { signal, fetchImpl, maxBytes: 64 }),
+    fetchJson(`${ordUrl}/r/blockhash/${btcRef.h}`, { signal, fetchImpl, maxBytes: 128 }),
+  ]);
+  const liveBtcH = Number(liveBtcRaw);
+  const liveAnchorHash = String(liveAnchorRaw || '').toLowerCase();
+  if (!Number.isInteger(liveBtcH) || liveBtcH < 1) {
+    throw new Error(`Invalid live /r/blockheight: ${liveBtcRaw}`);
+  }
+  if (!HEX64_RE.test(liveAnchorHash)) {
+    throw new Error(`Invalid live /r/blockhash/${btcRef.h}: ${liveAnchorRaw}`);
+  }
+  if (liveAnchorHash !== String(btcRef.hash || '').toLowerCase()) {
+    const err = new Error(`Anchor btcRef #${btcRef.h} reorged (${btcRef.hash.slice(0, 12)} -> ${liveAnchorHash.slice(0, 12)})`);
+    err.code = 'STALE_ANCHOR';
+    throw err;
+  }
+  // Earliest confirmation height for a transaction broadcast now is liveBtcH + 1.
+  const earliestConfirmHeight = liveBtcH + 1;
+  if (earliestConfirmHeight - btcRef.h > btcRefMaxLag) {
+    const err = new Error(
+      `Anchor btcRef #${btcRef.h} cannot confirm within btcRefMaxLag=${btcRefMaxLag} (live BTC #${liveBtcH}, earliest confirm #${earliestConfirmHeight})`,
+    );
+    err.code = 'STALE_ANCHOR';
+    throw err;
+  }
+  return { liveBtcH, liveAnchorHash };
+}
+
 export async function syncChainFromOrd({
   ordUrl,
+  esploraUrl = null,
   genesisId,
   candidateTipIds = [],
+  requiredTipId = null,
   network = 'signet',
   signal = null,
   fetchImpl = fetch,
 }) {
-  const blockHashCache = new Map();
+  const espUrl = esploraUrl || defaultUrlsForNetwork(network).esploraUrl;
+  const activeBlockHashCache = new Map();
   const getBlockHash = async (h) => {
-    if (blockHashCache.has(h)) return blockHashCache.get(h);
-    const hash = String(await fetchJson(`${ordUrl}/r/blockhash/${h}`, { signal, fetchImpl })).toLowerCase();
-    blockHashCache.set(h, hash);
+    if (activeBlockHashCache.has(h)) return activeBlockHashCache.get(h);
+    const hash = (await fetchText(`${espUrl}/block-height/${h}`, { signal, fetchImpl, maxBytes: 128 })).trim().toLowerCase();
+    if (!HEX64_RE.test(hash)) throw new Error(`Invalid active blockhash at #${h}`);
+    activeBlockHashCache.set(h, hash);
     return hash;
   };
-  const [btcHeightRaw, genesisMeta, rawGenesisDoc] = await Promise.all([
-    fetchJson(`${ordUrl}/r/blockheight`, { signal, fetchImpl }),
+
+  const [btcHeightRaw, genesisMeta, verifiedGenesis] = await Promise.all([
+    fetchJson(`${ordUrl}/r/blockheight`, { signal, fetchImpl, maxBytes: 64 }),
     fetchJson(`${ordUrl}/r/inscription/${genesisId}`, { signal, fetchImpl }),
-    fetchJson(`${ordUrl}/content/${genesisId}`, { signal, fetchImpl }),
+    fetchVerifiedInscriptionFromEsplora(espUrl, genesisId, { signal, fetchImpl, activeBlockHashCache }),
   ]);
   const btcHeight = Number(btcHeightRaw);
   if (!Number.isInteger(btcHeight) || btcHeight < 1) {
     throw new Error(`Invalid /r/blockheight: ${btcHeightRaw}`);
   }
+  if (!genesisMeta || genesisMeta.id !== genesisId) {
+    throw new Error(`Ord /r/inscription/${genesisId} returned mismatched ID: ${genesisMeta?.id}`);
+  }
+  if (!Number.isInteger(genesisMeta.height) || genesisMeta.height < 1) {
+    throw new Error(`Genesis ${genesisId} is unconfirmed on Ord (height=${genesisMeta.height})`);
+  }
+  if (genesisMeta.height !== verifiedGenesis.height) {
+    throw new Error(`Genesis ${genesisId} height mismatch: Ord #${genesisMeta.height} vs Esplora active #${verifiedGenesis.height}`);
+  }
+
   const baseParams = E.defaultParamsForNetwork(network);
-  const { params } = E.parseGenesisDoc(rawGenesisDoc, { expectedNetwork: network, baseParams });
-  const genesisBtcHeight = Number(genesisMeta?.height ?? 0);
+  const { params } = E.parseGenesisDoc(verifiedGenesis.body, { expectedNetwork: network, baseParams });
+  const genesisBtcHeight = verifiedGenesis.height;
   const genesisState = E.createGenesisState(genesisId, params, genesisBtcHeight);
 
   let bestState = genesisState;
-  const uniqueTips = [...new Set(candidateTipIds.filter((id) => id && id !== genesisId && E.isValidBlockInscriptionId(id)))];
+  let requiredTipLagErr = null;
+  const uniqueTips = [...new Set([requiredTipId, ...candidateTipIds].filter((id) => id && id !== genesisId && E.isValidBlockInscriptionId(id)))];
 
   for (const tipId of uniqueTips) {
     try {
@@ -538,12 +711,15 @@ export async function syncChainFromOrd({
           throw new Error('Cycle or max walk exceeded');
         }
         seen.add(cursor);
-        const [body, meta] = await Promise.all([
-          fetchJson(`${ordUrl}/content/${cursor}`, { signal, fetchImpl }),
+        const [meta, verified] = await Promise.all([
           fetchJson(`${ordUrl}/r/inscription/${cursor}`, { signal, fetchImpl }),
+          fetchVerifiedInscriptionFromEsplora(espUrl, cursor, { signal, fetchImpl, activeBlockHashCache }),
         ]);
-        chain.push({ id: cursor, body, meta });
-        cursor = body?.prev;
+        if (!meta || meta.id !== cursor || !Number.isInteger(meta.height) || meta.height !== verified.height) {
+          throw new Error(`Ord metadata mismatch for ${cursor}`);
+        }
+        chain.push({ id: cursor, body: verified.body, meta: { height: verified.height, number: Number(meta.number ?? 0) } });
+        cursor = verified.body?.prev;
       }
       if (cursor !== genesisId) continue;
       chain.reverse();
@@ -558,9 +734,9 @@ export async function syncChainFromOrd({
           st,
           { ...item.body, id: item.id },
           {
-            btcHeight: Number(item.meta?.height ?? 0),
-            inscriptionNumber: Number(item.meta?.number ?? 0),
-            getBlockHash: (h) => blockHashCache.get(h),
+            btcHeight: item.meta.height,
+            inscriptionNumber: item.meta.number,
+            getBlockHash: (h) => activeBlockHashCache.get(h),
           },
           params,
         );
@@ -569,15 +745,25 @@ export async function syncChainFromOrd({
       if (E.compareChainTips(st, bestState) > 0) {
         bestState = st;
       }
-    } catch {
-      // Skip invalid/unconfirmed candidate tip and keep best verified chain.
+    } catch (err) {
+      if (tipId === requiredTipId && (err?.isTransient || err?.status === 404 || err?.status === 429 || (err?.status >= 500))) {
+        requiredTipLagErr = err;
+      }
+      // Skip invalid candidate tip and keep best verified chain.
     }
+  }
+
+  if (requiredTipId && requiredTipLagErr && bestState.tipId !== requiredTipId) {
+    const err = new Error(`Confirmed tip ${requiredTipId} not yet indexed on Ord (${requiredTipLagErr.message}); waiting before mining next block`);
+    err.code = 'ORD_INDEX_LAG';
+    err.cause = requiredTipLagErr;
+    throw err;
   }
 
   return { state: bestState, params, btcHeight, getBlockHash };
 }
 
-async function fetchConfirmedAndSpendableUtxos(esploraUrl, address, { signal = null, fetchImpl = fetch } = {}) {
+async function fetchFuelUtxos(esploraUrl, address, { signal = null, fetchImpl = fetch } = {}) {
   const raw = await fetchJson(`${esploraUrl}/address/${address}/utxo`, { signal, fetchImpl });
   if (!Array.isArray(raw)) throw new Error('Invalid UTXO response from Esplora');
   return raw
@@ -602,11 +788,17 @@ async function sleepAbortable(ms, signal) {
   });
 }
 
-export async function mineOneBlockStandalone(cfg, fuelWallet, { knownTips = [], signal = null, fetchImpl = fetch, log = console.log } = {}) {
+export async function mineOneBlockStandalone(
+  cfg,
+  fuelWallet,
+  { knownTips = [], requiredTipId = null, signal = null, fetchImpl = fetch, log = console.log } = {},
+) {
   const synced = await syncChainFromOrd({
     ordUrl: cfg.ordUrl,
+    esploraUrl: cfg.esploraUrl,
     genesisId: cfg.genesisId,
     candidateTipIds: [cfg.initialTipId, ...knownTips],
+    requiredTipId,
     network: cfg.network,
     signal,
     fetchImpl,
@@ -631,23 +823,30 @@ export async function mineOneBlockStandalone(cfg, fuelWallet, { knownTips = [], 
   );
   const payloadBytes = E.utf8ToBytes(JSON.stringify(candidateBlock));
 
-  // 2. Derive one-time Taproot commit output for the inscription reveal
+  // 2. Derive one-time Taproot commit output for the inscription reveal (postage pays to separate inscription vault!)
   let revealPrivKey = null;
   while (!revealPrivKey) {
     const c = new Uint8Array(randomBytes(32));
     try { E.getPublicKey(c); revealPrivKey = c; } catch {}
   }
   const commitOut = deriveStandaloneCommitOutput(revealPrivKey, payloadBytes, cfg.network, 'application/json');
-  const revealVsize = estimateRevealVsize(commitOut.tapscript.length, fuelWallet.scriptPubKey.length, commitOut.controlBlock.length);
+  const revealOutSpk = fuelWallet.inscriptionScriptPubKey;
+  if (!revealOutSpk || E.bytesToHex(revealOutSpk) === fuelWallet.scriptPubKeyHex) {
+    throw new Error('Refused to mine: reveal postage destination must be separate from Fuel address');
+  }
+  const revealVsize = estimateRevealVsize(commitOut.tapscript.length, revealOutSpk.length, commitOut.controlBlock.length);
   const revealFee = BigInt(revealVsize) * BigInt(cfg.feeRate);
   const commitAmountSats = POSTAGE_SATS + revealFee;
 
-  // 3. Select Fuel Wallet UTXOs & build signed P2TR key-path commit tx
-  const utxos = await fetchConfirmedAndSpendableUtxos(cfg.esploraUrl, fuelWallet.address, { signal, fetchImpl });
-  const sel = selectFuelUtxos(utxos, commitAmountSats, cfg.feeRate);
+  // 3. Select CONFIRMED Fuel Wallet UTXOs & build signed P2TR key-path commit tx
+  const utxos = await fetchFuelUtxos(cfg.esploraUrl, fuelWallet.address, { signal, fetchImpl });
+  const sel = selectFuelUtxos(utxos, commitAmountSats, cfg.feeRate, { requireConfirmed: true });
   if (!sel.inputs) {
+    const pendingHint = sel.unconfirmedSats > 0n
+      ? ` (${sel.unconfirmedSats} unconfirmed sats waiting for confirmation)`
+      : '';
     const err = new Error(
-      `Insufficient Fuel balance at ${fuelWallet.address}: have ${sel.availableSats} sats, need >= ${sel.neededSats} sats (${cfg.feeRate} sat/vB). Fund this address to mine.`,
+      `Insufficient confirmed Fuel balance at ${fuelWallet.address}: have ${sel.availableSats} confirmed sats${pendingHint}, need >= ${sel.neededSats} sats (${cfg.feeRate} sat/vB).`,
     );
     err.code = 'INSUFFICIENT_FUEL';
     throw err;
@@ -672,7 +871,7 @@ export async function mineOneBlockStandalone(cfg, fuelWallet, { knownTips = [], 
     commitAmountSats,
     commitSpk: commitOut.commitSpk,
     outAmountSats: POSTAGE_SATS,
-    outSpk: fuelWallet.scriptPubKey,
+    outSpk: revealOutSpk,
     tapscript: commitOut.tapscript,
     leafHash: commitOut.leafHash,
     controlBlock: commitOut.controlBlock,
@@ -699,6 +898,7 @@ export async function mineOneBlockStandalone(cfg, fuelWallet, { knownTips = [], 
     commitVout: 0,
     commitAmountSats: commitAmountSats.toString(),
     commitAddress: commitOut.commitAddress,
+    inscriptionAddress: fuelWallet.inscriptionAddress,
     commitHex: signedCommit.txHex,
     revealTxid: reveal.revealTxid,
     revealHex: reveal.revealHex,
@@ -709,13 +909,10 @@ export async function mineOneBlockStandalone(cfg, fuelWallet, { knownTips = [], 
   writeFileExclusive0600(recoveryPath, JSON.stringify(recoveryBundle, null, 2) + '\n');
   log(`[eyezero] Saved recovery bundle -> ${recoveryPath}`);
 
-  // 6. Re-check BTC anchor freshness before broadcasting
-  const liveBtcH = Number(await fetchJson(`${cfg.ordUrl}/r/blockheight`, { signal, fetchImpl }));
-  if (liveBtcH - candidateBlock.btcRef.h > params.btcRefMaxLag) {
-    throw new Error(`Anchor btcRef #${candidateBlock.btcRef.h} went stale (live #${liveBtcH}); aborted before broadcast`);
-  }
+  // 6. Re-check active BTC anchor hash AND earliest confirmation window BEFORE broadcasting commit
+  await assertFreshAnchor(cfg.ordUrl, candidateBlock.btcRef, params.btcRefMaxLag, { signal, fetchImpl });
 
-  // 7. Broadcast commit, wait briefly for propagation, then broadcast reveal with transient retry
+  // 7. Broadcast commit, then re-verify anchor before each reveal attempt (with transient propagation retry)
   const cRes = await postRawTx(cfg.esploraUrl, signedCommit.txHex, signedCommit.txid, { signal, fetchImpl });
   if (!cRes.ok) {
     throw new Error(`Commit broadcast failed (${cRes.status}): ${cRes.message}`);
@@ -725,6 +922,7 @@ export async function mineOneBlockStandalone(cfg, fuelWallet, { knownTips = [], 
   let rRes = { ok: false, status: 0, message: 'not attempted' };
   for (let attempt = 1; attempt <= 5; attempt++) {
     if (signal?.aborted) throw new Error('Mining aborted');
+    await assertFreshAnchor(cfg.ordUrl, candidateBlock.btcRef, params.btcRefMaxLag, { signal, fetchImpl });
     rRes = await postRawTx(cfg.esploraUrl, reveal.revealHex, reveal.revealTxid, { signal, fetchImpl });
     if (rRes.ok) break;
     const msg = String(rRes.message || '').toLowerCase();
@@ -761,16 +959,63 @@ async function waitForRevealConfirmation(esploraUrl, revealTxid, { pollIntervalM
   return null;
 }
 
+export async function runStandaloneLoop(
+  cfg,
+  fuel,
+  { signal = null, fetchImpl = fetch, log = console.log, maxIterations = Infinity } = {},
+) {
+  const knownTips = [cfg.initialTipId].filter(Boolean);
+  let pendingRequiredTipId = null;
+  let iterations = 0;
+
+  while (!signal?.aborted && iterations < maxIterations) {
+    iterations++;
+    try {
+      const res = await mineOneBlockStandalone(cfg, fuel, {
+        knownTips,
+        requiredTipId: pendingRequiredTipId,
+        signal,
+        fetchImpl,
+        log,
+      });
+      pendingRequiredTipId = null;
+      knownTips.push(res.inscriptionId);
+      if (cfg.loop) {
+        const conf = await waitForRevealConfirmation(cfg.esploraUrl, res.revealTxid, {
+          pollIntervalMs: cfg.pollIntervalMs,
+          signal,
+          fetchImpl,
+          log,
+        });
+        if (conf?.confirmed) {
+          // Keep confirmed tip required until Ord indexes & adopts it (or a verified higher-work tip supersedes it).
+          pendingRequiredTipId = res.inscriptionId;
+        }
+      } else {
+        return { mined: iterations, last: res };
+      }
+    } catch (err) {
+      if (signal?.aborted) break;
+      log(`[eyezero] ${err.message}`);
+      if (!cfg.loop) throw err;
+      await sleepAbortable(cfg.pollIntervalMs, signal);
+    }
+  }
+  return { mined: iterations };
+}
+
 function printUsage() {
   console.log(`eyezero-miner.mjs — standalone zero-dependency EyeZero (I0) CLI miner (Node.js >=22)
 
 Usage:
+  curl -fsSL --compressed "https://ordinals.com/content/<miner-id>" -o eyezero-miner.mjs
   node eyezero-miner.mjs --miner-pubkey <64-hex> [--loop | --once] [options]
   node eyezero-miner.mjs --status [options]
 
 Options:
   --network <signet|mainnet>   Bitcoin network (default: ${STANDALONE_BUILD_DEFAULTS.network || 'signet'})
   --miner-pubkey <64-hex>      Your EyeZero x-only BIP-340 pubkey (receives I0 block rewards)
+  --ordinals-address <addr>    Optional separate P2TR destination for reveal postage (default: auto vault)
   --genesis <inscription-id>   Pinned EyeZero Genesis inscription ID
   --initial-tip <id>           Known starting EyeZero tip inscription ID
   --ord-url <url>              Ord viewer / gateway base URL (for /r/* and /content/*)
@@ -779,9 +1024,9 @@ Options:
   --fuel-key-file <path>       Path to 64-hex P2TR fuel key file (or JSON with privHex)
   --fuel-key-env <VAR>         Read 64-hex P2TR fuel key from environment variable
   --data-dir <path>            Directory for auto fuel key & recovery bundles (default: ~/.eyezero-miner)
-  --loop                       Mine continuously 24/7 (waits for each block confirmation)
+  --loop                       Mine continuously 24/7 (waits for confirmation & Ord tip adoption)
   --once                       Mine a single block and exit (default)
-  --status                     Show Fuel address, balance, and verified chain tip without mining
+  --status                     Show Fuel address, Vault address, balance, and verified chain tip
   --help                       Show this help message
 `);
 }
@@ -793,18 +1038,21 @@ export async function runStandaloneCli(argv = process.argv.slice(2)) {
     return 0;
   }
   const fuel = loadOrCreateFuelWallet(cfg);
-  const utxos = await fetchConfirmedAndSpendableUtxos(cfg.esploraUrl, fuel.address).catch(() => []);
-  const totalSats = utxos.reduce((acc, u) => acc + u.value, 0n);
+  const utxos = await fetchFuelUtxos(cfg.esploraUrl, fuel.address).catch(() => []);
+  const confirmedSats = utxos.filter((u) => u.confirmed).reduce((acc, u) => acc + u.value, 0n);
+  const unconfirmedSats = utxos.filter((u) => !u.confirmed).reduce((acc, u) => acc + u.value, 0n);
 
   console.log(`[eyezero] Network:     ${cfg.network}`);
   console.log(`[eyezero] Ord URL:     ${cfg.ordUrl}`);
   console.log(`[eyezero] Esplora URL: ${cfg.esploraUrl}`);
-  console.log(`[eyezero] Fuel Addr:   ${fuel.address} (${totalSats} sats across ${utxos.length} UTXO(s))`);
+  console.log(`[eyezero] Fuel Addr:   ${fuel.address} (${confirmedSats} confirmed sats, ${unconfirmedSats} unconfirmed)`);
+  console.log(`[eyezero] Vault Addr:  ${fuel.inscriptionAddress} (separate reveal postage destination)`);
   if (fuel.sourcePath) console.log(`[eyezero] Fuel Key:    ${fuel.sourcePath}`);
 
   if (cfg.status) {
     const synced = await syncChainFromOrd({
       ordUrl: cfg.ordUrl,
+      esploraUrl: cfg.esploraUrl,
       genesisId: cfg.genesisId,
       candidateTipIds: [cfg.initialTipId],
       network: cfg.network,
@@ -823,25 +1071,13 @@ export async function runStandaloneCli(argv = process.argv.slice(2)) {
   process.on('SIGINT', onSig);
   process.on('SIGTERM', onSig);
 
-  const knownTips = [cfg.initialTipId].filter(Boolean);
   try {
-    do {
-      try {
-        const res = await mineOneBlockStandalone(cfg, fuel, { knownTips, signal: ac.signal });
-        knownTips.push(res.inscriptionId);
-        if (cfg.loop) {
-          await waitForRevealConfirmation(cfg.esploraUrl, res.revealTxid, {
-            pollIntervalMs: cfg.pollIntervalMs,
-            signal: ac.signal,
-          });
-        }
-      } catch (err) {
-        if (ac.signal.aborted) break;
-        console.error(`[eyezero] ${err.message}`);
-        if (!cfg.loop) return 1;
-        await sleepAbortable(cfg.pollIntervalMs, ac.signal);
-      }
-    } while (cfg.loop && !ac.signal.aborted);
+    await runStandaloneLoop(cfg, fuel, { signal: ac.signal });
+  } catch (err) {
+    if (!ac.signal.aborted) {
+      console.error(`[eyezero] ${err.message}`);
+      return 1;
+    }
   } finally {
     process.off('SIGINT', onSig);
     process.off('SIGTERM', onSig);

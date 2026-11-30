@@ -2888,36 +2888,41 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(h2AfterSwitchReload.fuelWalletState.address, v1Addr);
     assert.equal(h2AfterSwitchReload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr && b.totalSats === 5000), true, 'Reload after Switch must still offer switching back to v2');
 
-    // Case 2b: Quota-denied archive write MUST refuse replacing a canonical-only key (single-tab AND stale second tab!), and archive must never evict key #1 after 35 imports!
+    // Case 2b: Per-address immutable fuelKey:<addr> slots eliminate cross-tab read-modify-write races, enforce write-ahead quota safety, and never evict key #1!
     const canonicalOnlySk = '77'.repeat(32);
-    const canonicalOnlyBacking = new Map([['eyezero:v1:net:signet:fuelSk', canonicalOnlySk]]);
-    const quotaArchiveStorage = {
+    const canonicalOnlyAddr = E.deriveP2trAddress(E.hexToBytes(canonicalOnlySk), 'signet').address;
+    // When switching to an already-backed key (v1FuelSk in legacy storage) while canonical-only key cannot be archived -> MUST throw & keep canonicalOnlySk!
+    const canonicalOnlyBacking = new Map([
+      ['eyezero:v1:net:signet:fuelSk', canonicalOnlySk],
+      [`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk],
+    ]);
+    const quotaSlotStorage = {
       get length() { return canonicalOnlyBacking.size; },
       key: (i) => Array.from(canonicalOnlyBacking.keys())[i] ?? null,
       getItem: (k) => (canonicalOnlyBacking.has(k) ? canonicalOnlyBacking.get(k) : null),
       setItem: (k, v) => {
-        if (k.endsWith(':fuelSkArchive')) throw new Error('QuotaExceededError');
+        if (k.includes(':fuelKey:')) throw new Error('QuotaExceededError');
         canonicalOnlyBacking.set(k, String(v));
       },
       removeItem: (k) => { canonicalOnlyBacking.delete(k); },
     };
-    const hQuotaSwitch = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: quotaArchiveStorage });
+    const hQuotaSwitch = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: quotaSlotStorage });
     hQuotaSwitch.ensureFuelWallet();
     assert.throws(
       () => hQuotaSwitch.importFuelWalletKeyHex(v1FuelSk),
       /could not archive the stored Fuel key/i,
-      'Switch must refuse overwriting a canonical-only Fuel key when archiving fails',
+      'Switch must refuse overwriting a canonical-only Fuel key when saving its durable slot fails',
     );
-    assert.equal(canonicalOnlyBacking.get('eyezero:v1:net:signet:fuelSk'), canonicalOnlySk, 'Canonical-only Fuel key must remain intact on archive quota denial');
+    assert.equal(canonicalOnlyBacking.get('eyezero:v1:net:signet:fuelSk'), canonicalOnlySk, 'Canonical-only Fuel key must remain intact on slot quota denial');
 
-    // Stale second tab: Tab 1 & Tab 2 both open on legacy-backed A; archive writes fail; Tab 1 switches to B; Tab 2 still on A attempts to import C -> MUST refuse to overwrite B!
+    // Overlapping two-tab switch under quota denial: Tab 1 importing an unbacked key under quota keeps it session-only and NEVER writes unbacked B to canonical fuelSk!
     const twoTabBacking = new Map([[`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk]]);
     const twoTabQuotaStorage = {
       get length() { return twoTabBacking.size; },
       key: (i) => Array.from(twoTabBacking.keys())[i] ?? null,
       getItem: (k) => (twoTabBacking.has(k) ? twoTabBacking.get(k) : null),
       setItem: (k, v) => {
-        if (k.endsWith(':fuelSkArchive')) throw new Error('QuotaExceededError');
+        if (k.includes(':fuelKey:')) throw new Error('QuotaExceededError');
         twoTabBacking.set(k, String(v));
       },
       removeItem: (k) => { twoTabBacking.delete(k); },
@@ -2926,14 +2931,39 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const hTab2 = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: twoTabQuotaStorage, fetch: async () => new Response('[]', { status: 200 }) });
     hTab1.ensureFuelWallet();
     hTab2.ensureFuelWallet();
-    hTab1.importFuelWalletKeyHex(v2FuelSk); // Allowed because v1FuelSk is durably backed up in legacy storage
-    assert.equal(twoTabBacking.get('eyezero:v1:net:signet:fuelSk'), v2FuelSk);
-    assert.throws(
-      () => hTab2.importFuelWalletKeyHex('99'.repeat(32)),
-      /could not archive the stored Fuel key/i,
-      'Stale Tab 2 must check the stored canonical key (B) and refuse overwriting it when archiving fails',
-    );
-    assert.equal(twoTabBacking.get('eyezero:v1:net:signet:fuelSk'), v2FuelSk, 'Stored canonical key B must survive stale-tab switch attempt');
+    hTab1.importFuelWalletKeyHex(v2FuelSk);
+    assert.equal(hTab1.isKeyPersisted('fuelSk', v2FuelSk), false, 'Unbacked import under slot quota denial must stay session-only (loud warning)');
+    assert.equal(twoTabBacking.get('eyezero:v1:net:signet:fuelSk'), v1FuelSk, 'Legacy-backed canonical key must remain untouched when new slot write fails');
+
+    // Overlapping two-tab imports under healthy storage (even interleaved between canonical read and write) preserve BOTH keys via independent per-address slots!
+    const overlapBacking = new Map([[`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk]]);
+    const vCFuelSk = '99'.repeat(32);
+    const vCAddr = E.deriveP2trAddress(E.hexToBytes(vCFuelSk), 'signet').address;
+    let triggerOverlapB = false;
+    let hOverlapB;
+    const overlapStorage = {
+      get length() { return overlapBacking.size; },
+      key: (i) => Array.from(overlapBacking.keys())[i] ?? null,
+      getItem: (k) => {
+        const val = overlapBacking.has(k) ? overlapBacking.get(k) : null;
+        if (triggerOverlapB && k === 'eyezero:v1:net:signet:fuelSk') {
+          triggerOverlapB = false;
+          // Interleave Tab B's entire import right after Tab C reads canonical fuelSk!
+          hOverlapB.importFuelWalletKeyHex(v2FuelSk);
+        }
+        return val;
+      },
+      setItem: (k, v) => { overlapBacking.set(k, String(v)); },
+      removeItem: (k) => { overlapBacking.delete(k); },
+    };
+    const hOverlapC = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: overlapStorage, fetch: async () => new Response('[]', { status: 200 }) });
+    hOverlapB = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: overlapStorage, fetch: async () => new Response('[]', { status: 200 }) });
+    hOverlapC.ensureFuelWallet();
+    hOverlapB.ensureFuelWallet();
+    triggerOverlapB = true;
+    hOverlapC.importFuelWalletKeyHex(vCFuelSk);
+    assert.equal(overlapBacking.get(`eyezero:v1:net:signet:fuelKey:${v2Addr}`), v2FuelSk, 'Overlapping Tab B key must remain durably stored in its own slot');
+    assert.equal(overlapBacking.get(`eyezero:v1:net:signet:fuelKey:${vCAddr}`), vCFuelSk, 'Overlapping Tab C key must remain durably stored in its own slot');
 
     const stMany = makeStorage([['eyezero:v1:net:signet:fuelSk', canonicalOnlySk]]);
     const hMany = loadUiMinerHarness({
@@ -2945,8 +2975,11 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     for (let i = 1; i <= 35; i++) {
       hMany.importFuelWalletKeyHex(i.toString(16).padStart(64, '0'));
     }
-    const archivedAll = JSON.parse(stMany.getItem('eyezero:v1:net:signet:fuelSkArchive'));
-    assert(archivedAll.includes(canonicalOnlySk), 'Archive must retain original key #1 even after 35 imports (no silent 32-key eviction)');
+    assert.equal(
+      stMany.getItem(`eyezero:v1:net:signet:fuelKey:${canonicalOnlyAddr}`),
+      canonicalOnlySk,
+      'Per-address immutable slots must retain original key #1 even after 35 imports (zero eviction)',
+    );
 
     // Busy mining refresh must perform ZERO extra Taproot derivations even with many archived keys!
     let busyDerivations = 0;
@@ -3010,7 +3043,9 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     let v1Spent = false;
     const stPartial = makeStorage([
       ['eyezero:v1:net:signet:fuelSk', v2FuelSk],
-      ['eyezero:v1:net:signet:fuelSkArchive', JSON.stringify([v2FuelSk, v1FuelSk, v3FuelSk])],
+      [`eyezero:v1:net:signet:fuelKey:${v2Addr}`, v2FuelSk],
+      [`eyezero:v1:net:signet:fuelKey:${v1Addr}`, v1FuelSk],
+      [`eyezero:v1:net:signet:fuelKey:${v3Addr}`, v3FuelSk],
     ]);
     const hPartial = loadUiMinerHarness({
       BOOT: { network: 'signet', genesisId: v2Genesis },

@@ -1249,18 +1249,23 @@
       '127.0.0.1',
       '[::1]',
     ]);
-    const SENSITIVE_STORAGE_KEYS = new Set(['sessionSk', 'fuelSk', 'fuelSkArchive']);
+    const SENSITIVE_STORAGE_KEYS = new Set(['sessionSk', 'fuelSk']);
+    const FUEL_KEY_SLOT_PREFIX = 'fuelKey:';
     // Session Wallet is an EyeZero L2 account key bound to a specific genesis chain; Fuel Wallet, Xverse, and Settings are network-scoped.
     const GENESIS_SCOPED_STORAGE_KEYS = new Set(['sessionSk']);
     const SETTINGS_STORAGE_KEYS = Object.freeze(['ordBaseUrl', 'esploraBaseUrl', 'minerFeeRate', 'customEntmootAddr']);
     const MANAGED_STORAGE_KEYS = Object.freeze([
       'sessionSk',
       'fuelSk',
-      'fuelSkArchive',
       'xverseConnected',
       'quickBuyI0',
       ...SETTINGS_STORAGE_KEYS,
     ]);
+
+    function isSensitiveStorageName(name) {
+      const s = String(name || '');
+      return SENSITIVE_STORAGE_KEYS.has(s) || s.startsWith(FUEL_KEY_SLOT_PREFIX);
+    }
 
     function isInEmbeddedFrame() {
       try { return window.self !== window.top; } catch { return true; }
@@ -1291,7 +1296,7 @@
 
     function storageKey(name) {
       if (isInEmbeddedFrame()) return null;
-      if (SENSITIVE_STORAGE_KEYS.has(name) && !isDedicatedAppOrigin()) return null;
+      if (isSensitiveStorageName(name) && !isDedicatedAppOrigin()) return null;
       const net = storageScopeNet();
       if (!net) return null;
       if (GENESIS_SCOPED_STORAGE_KEYS.has(name)) {
@@ -1307,12 +1312,40 @@
         const k = storageKey(name);
         if (k && k === fullKey) return { clearedAll: false, name };
       }
+      const slotPrefix = storageKey(FUEL_KEY_SLOT_PREFIX);
+      if (slotPrefix && fullKey.startsWith(slotPrefix) && fullKey.length > slotPrefix.length) {
+        return { clearedAll: false, name: 'fuelKey' };
+      }
       return null;
+    }
+
+    function listStoredFuelKeySlots() {
+      const slotPrefix = storageKey(FUEL_KEY_SLOT_PREFIX);
+      if (!slotPrefix) return { ok: true, entries: [] };
+      try {
+        const st = globalThis.localStorage;
+        if (!st) return { ok: false, entries: [] };
+        if (typeof st.length !== 'number' || typeof st.key !== 'function') return { ok: true, entries: [] };
+        const entries = [];
+        for (let i = 0; i < st.length; i++) {
+          const k = st.key(i);
+          if (!k || !k.startsWith(slotPrefix)) continue;
+          const address = k.slice(slotPrefix.length);
+          if (!address || address.includes(':')) continue;
+          const value = st.getItem(k);
+          if (value === null) continue;
+          entries.push({ key: k, address, value });
+        }
+        entries.sort((a, b) => a.address.localeCompare(b.address));
+        return { ok: true, entries };
+      } catch {
+        return { ok: false, entries: [] };
+      }
     }
 
     function listLegacyScopedEntries(name) {
       if (isInEmbeddedFrame() || GENESIS_SCOPED_STORAGE_KEYS.has(name)) return { ok: true, entries: [] };
-      if (SENSITIVE_STORAGE_KEYS.has(name) && !isDedicatedAppOrigin()) return { ok: true, entries: [] };
+      if (isSensitiveStorageName(name) && !isDedicatedAppOrigin()) return { ok: true, entries: [] };
       const net = storageScopeNet();
       if (!net) return { ok: true, entries: [] };
       try {
@@ -1382,7 +1415,7 @@
         if (!st) return false;
         st.removeItem(key);
         // Clear legacy genesis-scoped non-sensitive keys too so explicit disconnect/reset never resurrects stale flags.
-        if (!SENSITIVE_STORAGE_KEYS.has(name) && !GENESIS_SCOPED_STORAGE_KEYS.has(name)) {
+        if (!isSensitiveStorageName(name) && !GENESIS_SCOPED_STORAGE_KEYS.has(name)) {
           const legacy = listLegacyScopedEntries(name);
           if (!legacy.ok) return false;
           let allRemoved = true;
@@ -3603,56 +3636,31 @@
       });
     }
 
-    function readFuelKeyArchiveHexes() {
-      const raw = persistGet('fuelSkArchive', { fallbackLegacy: false });
-      if (!raw) return [];
-      try {
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed)) return [];
-        const out = [];
-        const seen = new Set();
-        for (const item of parsed) {
-          const clean = String(item || '').trim().toLowerCase();
-          if (HEX64_RE.test(clean) && !seen.has(clean)) {
-            seen.add(clean);
-            out.push(clean);
-          }
-        }
-        return out;
-      } catch {
-        return [];
-      }
-    }
-
-    function archiveFuelKeyHexes(hexes) {
-      const merged = readFuelKeyArchiveHexes();
-      const seen = new Set(merged);
-      const requested = [];
-      let changed = false;
-      for (const h of hexes) {
-        const clean = String(h || '').trim().toLowerCase();
-        if (!HEX64_RE.test(clean)) continue;
-        requested.push(clean);
-        if (seen.has(clean)) continue;
-        seen.add(clean);
-        merged.push(clean);
-        changed = true;
-      }
-      if (!requested.length) return true;
-      if (changed && !persistSet('fuelSkArchive', JSON.stringify(merged))) return false;
-      const verified = new Set(readFuelKeyArchiveHexes());
-      return requested.every((h) => verified.has(h));
-    }
-
-    function isFuelKeyDurablyBackedUp(privHex) {
+    function persistFuelKeySlot(privHex, knownAddress = null) {
       const clean = String(privHex || '').trim().toLowerCase();
       if (!HEX64_RE.test(clean)) return false;
-      if (readFuelKeyArchiveHexes().includes(clean)) return true;
+      let address = knownAddress;
+      if (!address) {
+        try { address = E.deriveP2trAddress(E.hexToBytes(clean), 'signet').address; } catch { return false; }
+      }
+      const slotName = `${FUEL_KEY_SLOT_PREFIX}${address}`;
+      if (!persistSet(slotName, clean)) return false;
+      return persistGet(slotName, { fallbackLegacy: false }) === clean;
+    }
+
+    function isFuelKeyDurablyBackedUp(privHex, knownAddress = null) {
+      const clean = String(privHex || '').trim().toLowerCase();
+      if (!HEX64_RE.test(clean)) return false;
+      let address = knownAddress;
+      if (!address) {
+        try { address = E.deriveP2trAddress(E.hexToBytes(clean), 'signet').address; } catch { return false; }
+      }
+      if (persistGet(`${FUEL_KEY_SLOT_PREFIX}${address}`, { fallbackLegacy: false }) === clean) return true;
       const legacy = listLegacyScopedEntries('fuelSk');
       return legacy.ok && legacy.entries.some((e) => String(e.value || '').trim().toLowerCase() === clean);
     }
 
-    function collectStoredFuelCandidates({ includeInscription = false } = {}) {
+    function collectStoredFuelCandidates() {
       const out = [];
       const seenHex = new Set();
       const addCandidate = (rawHex, meta = {}) => {
@@ -3661,13 +3669,11 @@
         try {
           const priv = E.hexToBytes(clean);
           const derived = E.deriveP2trAddress(priv, 'signet');
-          const ins = includeInscription ? deriveFuelInscriptionWallet(priv) : null;
           seenHex.add(clean);
           out.push({
             privHex: clean,
             priv,
             derived,
-            ins,
             address: derived.address,
             genesisId: meta.genesisId || null,
             isCurrentGenesis: Boolean(meta.isCurrentGenesis),
@@ -3681,8 +3687,9 @@
       for (const entry of legacy.entries) {
         addCandidate(entry.value, { genesisId: entry.genesisId, isCurrentGenesis: entry.isCurrentGenesis });
       }
-      for (const archived of readFuelKeyArchiveHexes()) {
-        addCandidate(archived);
+      const slots = listStoredFuelKeySlots();
+      for (const slot of slots.entries) {
+        addCandidate(slot.value);
       }
       return out;
     }
@@ -3698,7 +3705,7 @@
           const ins = deriveFuelInscriptionWallet(priv);
           bindFuelWalletIdentity(priv, canonical, derived, ins);
           fuelWalletState.needsLegacyAutoSelect = false;
-          archiveFuelKeyHexes([canonical]);
+          persistFuelKeySlot(canonical, derived.address);
           return fuelWalletState;
         } catch {}
       }
@@ -3706,8 +3713,9 @@
       if (candidates.length === 1) {
         const only = candidates[0];
         bindFuelWalletIdentity(only.priv, only.privHex, only.derived, deriveFuelInscriptionWallet(only.priv));
-        persistSet('fuelSk', only.privHex);
-        archiveFuelKeyHexes([only.privHex]);
+        if (isFuelKeyDurablyBackedUp(only.privHex, only.address) || persistFuelKeySlot(only.privHex, only.address)) {
+          persistSet('fuelSk', only.privHex);
+        }
         fuelWalletState.needsLegacyAutoSelect = false;
         return fuelWalletState;
       }
@@ -3723,8 +3731,9 @@
       const derived = E.deriveP2trAddress(priv, 'signet');
       const ins = deriveFuelInscriptionWallet(priv);
       bindFuelWalletIdentity(priv, privHex, derived, ins);
-      persistSet('fuelSk', privHex);
-      archiveFuelKeyHexes([privHex]);
+      if (persistFuelKeySlot(privHex, derived.address)) {
+        persistSet('fuelSk', privHex);
+      }
       fuelWalletState.needsLegacyAutoSelect = false;
       return fuelWalletState;
     }
@@ -3749,9 +3758,15 @@
         ? canonicalStoredRaw.trim().toLowerCase()
         : null;
       const replacingCanonical = Boolean(canonicalStored && canonicalStored !== clean);
-      archiveFuelKeyHexes([canonicalStored, outgoingPrivHex, clean]);
-      if (replacingCanonical && !isFuelKeyDurablyBackedUp(canonicalStored)) {
-        throw new Error('Cannot switch Fuel key: browser storage could not archive the stored Fuel key. Back up your Fuel key in Advanced or Withdraw All first.');
+      // Write-ahead immutable per-address slots: never write a key to canonical fuelSk unless both it and any replaced key have independent durable slots.
+      const incomingBackedUp = isFuelKeyDurablyBackedUp(clean, derived.address) || persistFuelKeySlot(clean, derived.address);
+      if (replacingCanonical && incomingBackedUp && !isFuelKeyDurablyBackedUp(canonicalStored)) {
+        if (!persistFuelKeySlot(canonicalStored)) {
+          throw new Error('Cannot switch Fuel key: browser storage could not archive the stored Fuel key. Back up your Fuel key in Advanced or Withdraw All first.');
+        }
+      }
+      if (outgoingPrivHex && outgoingPrivHex !== clean && outgoingPrivHex !== canonicalStored && !isFuelKeyDurablyBackedUp(outgoingPrivHex, outgoingAddress)) {
+        persistFuelKeySlot(outgoingPrivHex, outgoingAddress);
       }
       fuelWalletState.identityEpoch += 1;
       fuelWalletState.needsLegacyAutoSelect = false;
@@ -3761,7 +3776,9 @@
       }
       fuelWalletState.legacyFundedBackups = retainedBackups;
       bindFuelWalletIdentity(priv, clean, derived, ins);
-      persistSet('fuelSk', clean);
+      if (incomingBackedUp) {
+        persistSet('fuelSk', clean);
+      }
       fuelWalletState.showImportBox = false;
       addMineLog(`Imported Signet Fuel Wallet (${shortId(derived.address)})`, 'ok');
       renderSignetMinerUi();
@@ -3909,6 +3926,7 @@
         if (fw.needsLegacyAutoSelect && !busyMining) {
           const allCandidates = collectStoredFuelCandidates();
           const otherCandidates = allCandidates.filter((c) => c.privHex !== activePrivHex);
+          const backupSeq = ++fw.backupProbeSeq;
           const { probedOthers, succeededHexes, otherProbeErrors } = await probeOtherStoredFuelWallets(otherCandidates, sig);
           if (fw.identityEpoch !== startEpoch || fw.address !== activeAddr) return [];
 
@@ -3937,23 +3955,31 @@
               return [];
             }
             // Install restored identity and its validated UTXO snapshot atomically (no second fetch or stale balance window).
-            bindFuelWalletIdentity(best.priv, best.privHex, best.derived, best.ins || deriveFuelInscriptionWallet(best.priv));
+            bindFuelWalletIdentity(best.priv, best.privHex, best.derived, deriveFuelInscriptionWallet(best.priv));
             const liveBest = applyValidatedFuelUtxos(fw, best.rawUtxos);
-            persistSet('fuelSk', best.privHex);
-            archiveFuelKeyHexes(allCandidates.map((c) => c.privHex));
+            for (const c of allCandidates) persistFuelKeySlot(c.privHex, c.address);
+            if (isFuelKeyDurablyBackedUp(best.privHex, best.address)) {
+              persistSet('fuelSk', best.privHex);
+            }
             fw.needsLegacyAutoSelect = false;
-            mergeBackupProbeResults(fw, probedOthers, succeededHexes, otherProbeErrors, { excludeHex: best.privHex });
+            if (fw.backupProbeSeq === backupSeq) {
+              mergeBackupProbeResults(fw, probedOthers, succeededHexes, otherProbeErrors, { excludeHex: best.privHex });
+            }
             addMineLog(`Restored funded Signet Fuel Wallet (${shortId(best.address)}, ${fw.totalSats.toLocaleString()} sats) from prior genesis.`, 'ok');
             return liveBest;
           }
           if (canAutoSelect) {
-            persistSet('fuelSk', fw.privHex);
-            archiveFuelKeyHexes(allCandidates.map((c) => c.privHex));
+            for (const c of allCandidates) persistFuelKeySlot(c.privHex, c.address);
+            if (isFuelKeyDurablyBackedUp(fw.privHex, fw.address)) {
+              persistSet('fuelSk', fw.privHex);
+            }
             fw.needsLegacyAutoSelect = false;
           } else if (fw.needsLegacyAutoSelect && persistGet('fuelSk', { fallbackLegacy: false }) !== null) {
             fw.needsLegacyAutoSelect = false;
           }
-          mergeBackupProbeResults(fw, probedOthers, succeededHexes, otherProbeErrors);
+          if (fw.backupProbeSeq === backupSeq) {
+            mergeBackupProbeResults(fw, probedOthers, succeededHexes, otherProbeErrors);
+          }
           return liveActive;
         }
 
@@ -8721,7 +8747,7 @@
     window.addEventListener('storage', (ev) => {
       const parsed = parseManagedStorageEventKey(ev?.key ?? null);
       if (!parsed) return;
-      const isWalletKey = parsed.clearedAll || parsed.name === 'sessionSk' || parsed.name === 'fuelSk' || parsed.name === 'fuelSkArchive';
+      const isWalletKey = parsed.clearedAll || parsed.name === 'sessionSk' || parsed.name === 'fuelSk' || parsed.name === 'fuelKey';
       const isSettingsKey = parsed.clearedAll || SETTINGS_STORAGE_KEYS.includes(parsed.name);
       if (isSettingsKey) {
         Object.assign(userSettings, loadUserSettingsFromStorage());

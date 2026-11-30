@@ -14,6 +14,10 @@ export function compareTokenIds(a, b) {
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
+export function computeGenesisTokenId(chainId, ticker) {
+  return `t_${sha256Hex(`eyezero:v1:genesis-token:${chainId}:${ticker}`)}`;
+}
+
 export function createGenesisState(genesisId, params = V1_MAINNET_PARAMS, genesisBtcHeight = 0) {
   if (!isValidInscriptionId(genesisId)) {
     throw new Error(`Valid genesis inscriptionId is required, got: ${genesisId}`);
@@ -21,9 +25,31 @@ export function createGenesisState(genesisId, params = V1_MAINNET_PARAMS, genesi
   if (!Number.isInteger(genesisBtcHeight) || genesisBtcHeight < 0) {
     throw new Error(`Invalid genesisBtcHeight: ${genesisBtcHeight}`);
   }
+  const chainId = genesisId.slice(0, 16);
+  const tokens = new Map();
+  const seedTokens = Array.isArray(params?.genesisTokens) ? params.genesisTokens : [];
+  for (const gt of seedTokens) {
+    const id = computeGenesisTokenId(chainId, gt.ticker);
+    if (tokens.has(id)) {
+      throw new Error(`Duplicate genesis tokenId ${id} for ticker ${gt.ticker}`);
+    }
+    tokens.set(id, {
+      id,
+      ticker: gt.ticker,
+      name: gt.name,
+      artId: gt.artId ?? '',
+      desc: gt.desc ?? '',
+      web: gt.web ?? '',
+      x: gt.x ?? '',
+      creator: gt.creator ?? null,
+      virtualI0: params.virtualI0,
+      realI0: 0n,
+      realTok: params.initialTokSupply,
+    });
+  }
   return {
     genesisId,
-    chainId: genesisId.slice(0, 16),
+    chainId,
     height: 0,
     tipId: genesisId,
     tipBtcHeight: genesisBtcHeight,
@@ -35,7 +61,7 @@ export function createGenesisState(genesisId, params = V1_MAINNET_PARAMS, genesi
     // pubkeyHex -> { nonce: number, balances: Map<0 | string, bigint> }
     accounts: new Map(),
     // tokenId ("t_<64-hex>") -> { id, ticker, name, artId, creator, virtualI0, realI0, realTok }
-    tokens: new Map(),
+    tokens,
     // swapId (64-hex) -> { id, sender, recipient, amount, hashlock, timeoutBtcHeight }
     htlcs: new Map(),
   };

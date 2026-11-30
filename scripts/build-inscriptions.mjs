@@ -26,6 +26,7 @@ import {
   applyBlock,
   buildCandidateBlock,
   buildGenesisDoc,
+  computeGenesisTokenId,
   computeTokenId,
   createGenesisState,
   getPublicKeyHex,
@@ -48,6 +49,7 @@ const ALLOWED_VALUE_FLAGS = new Set([
   'entmoot-js-id',
   'entmoot-cfg-id',
   'entmoot-config',
+  'miner-id',
   'treasury',
   'referrer',
   'ref-fee-bps',
@@ -75,7 +77,7 @@ function parseBuildArgs(argv) {
   if (!['demo', 'signet'].includes(opts.network)) {
     throw new Error(`Unsupported --network "${opts.network}" (supported: demo, signet)`);
   }
-  for (const idKey of ['genesis', 'initial-tip', 'rules-id', 'entmoot-js-id', 'entmoot-cfg-id']) {
+  for (const idKey of ['genesis', 'initial-tip', 'rules-id', 'entmoot-js-id', 'entmoot-cfg-id', 'miner-id']) {
     if (idKey in opts && !isValidInscriptionId(opts[idKey])) {
       throw new Error(`Invalid inscription ID for --${idKey}: ${opts[idKey]}`);
     }
@@ -210,6 +212,38 @@ if (emitLocalEntmootCfg) {
   rmSync(join(OUT, 'entmoot-config.json'), { force: true });
 }
 
+// 2b. Bundle standalone zero-dependency CLI miner (eyezero-miner.mjs) by inlining g-rules.js.
+function buildStandaloneMinerBundle(engineCode, defaults) {
+  const exportedNames = [];
+  const engineBody = engineCode
+    .replace(/^export\s+(async\s+function|function|const|let|var)\s+([A-Za-z0-9_$]+)/gm, (_, decl, name) => {
+      exportedNames.push(name);
+      return `${decl} ${name}`;
+    });
+  const engineNamespace = `const E = (() => {\n${engineBody}\nreturn Object.freeze({ ${exportedNames.join(', ')} });\n})();`;
+  let minerSrc = readFileSync(join(ROOT, 'miner', 'src', 'standalone.mjs'), 'utf8');
+  minerSrc = minerSrc.replace(/^import \* as E from ['"]\.\.\/\.\.\/engine\/src\/index\.js['"];\s*$/m, () => engineNamespace);
+  minerSrc = minerSrc.replace(
+    /const STANDALONE_BUILD_DEFAULTS = Object\.freeze\(\{[\s\S]*?\}\);/,
+    () => `const STANDALONE_BUILD_DEFAULTS = Object.freeze(${JSON.stringify(defaults)});`,
+  );
+  return minerSrc;
+}
+
+const standaloneMinerDefaults = isDemo
+  ? { network: 'signet', genesisId: null, initialTipId: null, ordUrl: null, esploraUrl: null }
+  : {
+      network: opts.network,
+      genesisId: opts.genesis ?? null,
+      initialTipId: opts['initial-tip'] ?? opts.genesis ?? null,
+      ordUrl: null,
+      esploraUrl: null,
+    };
+const minerOut = buildStandaloneMinerBundle(rulesOut, standaloneMinerDefaults);
+checkJsSyntax(minerOut, 'eyezero-miner.mjs');
+writeFileSync(join(OUT, 'eyezero-miner.mjs'), minerOut, 'utf8');
+await import(`${pathToFileURL(join(OUT, 'eyezero-miner.mjs')).href}?check=${Date.now()}`);
+
 // 3. Configure ui/index.html (lossless source; Brotli-11 compresses on inscription).
 let htmlSrc = readFileSync(join(ROOT, 'ui', 'index.html'), 'utf8');
 const entmootConfigPath = opts.offline
@@ -226,6 +260,8 @@ const bootConfig = isDemo
       trustedCheckpoint: null,
       tipConfigPath: '/content/local:blocks/tip.json',
       entmootConfigPath,
+      minerId: opts['miner-id'] ?? null,
+      minerPath: opts['miner-id'] ? `/content/${opts['miner-id']}` : '/content/local:eyezero-miner.mjs',
       ...(opts.referrer ? { referrer: opts.referrer, refFeeBps: opts.refFeeBps } : {}),
     }
   : {
@@ -236,6 +272,11 @@ const bootConfig = isDemo
       trustedCheckpoint: null,
       tipConfigPath: null,
       entmootConfigPath,
+      rulesId: opts['rules-id'] ?? null,
+      entmootJsId: opts['entmoot-js-id'] ?? null,
+      entmootCfgId: opts['entmoot-cfg-id'] ?? null,
+      minerId: opts['miner-id'] ?? null,
+      minerPath: opts['miner-id'] ? `/content/${opts['miner-id']}` : null,
       ...(opts.referrer ? { referrer: opts.referrer, refFeeBps: opts.refFeeBps } : {}),
     };
 
@@ -258,6 +299,7 @@ writeFileSync(join(OUT, 'index.html'), htmlOut, 'utf8');
 const filesManifest = {
   'g-rules.js': { id: opts['rules-id'] ?? null, role: 'library', compress: 'br' },
   'entmoot-lite.js': { id: opts['entmoot-js-id'] ?? null, role: 'library', compress: 'br' },
+  'eyezero-miner.mjs': { id: opts['miner-id'] ?? null, role: 'asset', compress: 'br' },
   ...(emitLocalEntmootCfg ? { 'entmoot-config.json': { id: opts['entmoot-cfg-id'] ?? null, role: 'asset', compress: null } } : {}),
   'index.html': { id: null, role: 'parent', compress: 'br' },
 };
@@ -286,6 +328,7 @@ if (!isDemo) {
     ...(emitLocalEntmootCfg ? [['entmoot-config.json', entmootCfgOut]] : []),
     ['entmoot-lite.js', entmootOut],
     ['g-rules.js', rulesOut],
+    ['eyezero-miner.mjs', minerOut],
     ['index.html', htmlOut],
   ];
   let totalBr = 0;
@@ -393,14 +436,15 @@ pushBlock('b2', 924_102, 80_100_002, personas.miner.pk, [
 ]);
 
 const launchSpecs = [
-  { key: 'eye0', from: personas.creator, ticker: 'EYE0', name: 'EyeZero', desc: 'Zero-sequencer, zero-MEV flagship token inscribed directly on Bitcoin L1.', web: 'eyezero.themartian.app', x: 'eyezero_btc', init: 60n * UNIT, nonce: 1 },
   { key: 'btcr', from: personas.creator, ticker: 'BTCR', name: 'BitRune Native', desc: 'Deep-liquidity bonding curve benchmark with uniform batch clearing.', web: 'eyezero.themartian.app', x: 'bitrune_i0', init: 110n * UNIT, nonce: 2 },
-  { key: 'satcat', from: personas.creator, ticker: 'SATCAT', name: 'Satoshi Cat', desc: 'Bitcoin-native Ordinals cat token with 0.5% perpetual creator royalties.', web: 'eyezero.themartian.app', x: 'satoshicat_btc', init: 45n * UNIT, nonce: 3 },
+  { key: 'satcat', from: personas.creator, ticker: 'SATCAT', name: 'Satoshi Cat', desc: 'Bitcoin-native Ordinals cat token with 0.35% perpetual creator royalties.', web: 'eyezero.themartian.app', x: 'satoshicat_btc', init: 45n * UNIT, nonce: 3 },
   { key: 'zero', from: personas.creator, ticker: 'ZERO', name: 'No-MEV Club', desc: 'Uniform clearing price for every trader in the same Bitcoin block.', web: 'eyezero.themartian.app', x: 'nomev_club', init: 30n * UNIT, nonce: 4 },
   { key: 'tapr', from: personas.creator, ticker: 'TAPR', name: 'Taproot Punk', desc: 'Fresh Taproot-anchored token launched with zero pre-mine or admin keys.', web: '', x: 'taproot_punk', init: 22n * UNIT, nonce: 5 },
   { key: 'sat0', from: personas.creator, ticker: 'SAT0', name: 'Satoshi Zero', desc: 'Brand-new genesis fair-launch token on the eyezero curve.', web: '', x: 'sat0_btc', init: 14n * UNIT, nonce: 6 },
 ];
-const tokIds = {};
+const tokIds = {
+  eye0: computeGenesisTokenId(state.chainId, 'EYE0'),
+};
 const makeLaunchTx = (sp) => {
   const tx = {
     type: 'LAUNCH',
@@ -419,17 +463,17 @@ const makeLaunchTx = (sp) => {
   return signTx(state.chainId, tx, sp.from.sk);
 };
 
-// Block 3: launch EYE0 + BTCR + initial buys
+// Block 3: buy Genesis-hardcoded EYE0 + launch BTCR + initial buys
 pushBlock('b3', 924_103, 80_100_003, personas.miner.pk, [
+  signTx(state.chainId, { type: 'BUY', from: personas.creator.pk, tokenId: tokIds.eye0, i0In: (60n * UNIT).toString(), minTokOut: '1', nonce: 1, fee: '0' }, personas.creator.sk),
   makeLaunchTx(launchSpecs[0]),
-  makeLaunchTx(launchSpecs[1]),
   signTx(state.chainId, { type: 'BUY', from: personas.alice.pk, tokenId: tokIds.eye0, i0In: (45n * UNIT).toString(), minTokOut: '1', nonce: 1, fee: '0' }, personas.alice.sk),
   signTx(state.chainId, { type: 'BUY', from: personas.bob.pk, tokenId: tokIds.btcr, i0In: (70n * UNIT).toString(), minTokOut: '1', nonce: 1, fee: '0' }, personas.bob.sk),
 ]);
 
 // Block 4: launch SATCAT + momentum buys on EYE0
 pushBlock('b4', 924_104, 80_100_004, personas.miner.pk, [
-  makeLaunchTx(launchSpecs[2]),
+  makeLaunchTx(launchSpecs[1]),
   signTx(state.chainId, { type: 'BUY', from: personas.bob.pk, tokenId: tokIds.eye0, i0In: (55n * UNIT).toString(), minTokOut: '1', nonce: 2, fee: '0' }, personas.bob.sk),
   signTx(state.chainId, { type: 'BUY', from: personas.alice.pk, tokenId: tokIds.satcat, i0In: (40n * UNIT).toString(), minTokOut: '1', nonce: 2, fee: '0' }, personas.alice.sk),
 ]);
@@ -443,7 +487,7 @@ pushBlock('b5', 924_105, 80_100_005, personas.miner.pk, [
 
 // Block 6 (mandatory checkpoint block 1.5x!): launch ZERO + buys on EYE0 & BTCR
 pushBlock('b6', 924_106, 80_100_006, personas.miner.pk, [
-  makeLaunchTx(launchSpecs[3]),
+  makeLaunchTx(launchSpecs[2]),
   signTx(state.chainId, { type: 'BUY', from: personas.alice.pk, tokenId: tokIds.eye0, i0In: (65n * UNIT).toString(), minTokOut: '1', nonce: 4, fee: '0' }, personas.alice.sk),
   signTx(state.chainId, { type: 'BUY', from: personas.miner.pk, tokenId: tokIds.btcr, i0In: (95n * UNIT).toString(), minTokOut: '1', nonce: 4, fee: '0' }, personas.miner.sk),
 ]);
@@ -458,7 +502,7 @@ pushBlock('b7', 924_107, 80_100_007, personas.miner.pk, [
 
 // Block 8: launch TAPR + strong breakout buy on EYE0
 pushBlock('b8', 924_108, 80_100_008, personas.miner.pk, [
-  makeLaunchTx(launchSpecs[4]),
+  makeLaunchTx(launchSpecs[3]),
   signTx(state.chainId, { type: 'BUY', from: personas.miner.pk, tokenId: tokIds.eye0, i0In: (85n * UNIT).toString(), minTokOut: '1', nonce: 6, fee: '0' }, personas.miner.sk),
   signTx(state.chainId, { type: 'BUY', from: personas.bob.pk, tokenId: tokIds.tapr, i0In: (28n * UNIT).toString(), minTokOut: '1', nonce: 5, fee: '0' }, personas.bob.sk),
 ]);
@@ -466,7 +510,7 @@ pushBlock('b8', 924_108, 80_100_008, personas.miner.pk, [
 // Block 9: launch SAT0 + mixed two-sided batch on EYE0 + ZERO buy
 const aliceEye0Bal9 = state.accounts.get(personas.alice.pk)?.balances.get(tokIds.eye0) ?? 0n;
 pushBlock('b9', 924_109, 80_100_009, personas.miner.pk, [
-  makeLaunchTx(launchSpecs[5]),
+  makeLaunchTx(launchSpecs[4]),
   signTx(state.chainId, { type: 'BUY', from: personas.bob.pk, tokenId: tokIds.eye0, i0In: (70n * UNIT).toString(), minTokOut: '1', nonce: 6, fee: '0' }, personas.bob.sk),
   signTx(state.chainId, { type: 'SELL', from: personas.alice.pk, tokenId: tokIds.eye0, tokIn: (aliceEye0Bal9 / 4n).toString(), minI0Out: '1', nonce: 6, fee: '0' }, personas.alice.sk),
   signTx(state.chainId, { type: 'BUY', from: personas.miner.pk, tokenId: tokIds.zero, i0In: (40n * UNIT).toString(), minTokOut: '1', nonce: 7, fee: '0' }, personas.miner.sk),

@@ -7,14 +7,22 @@ import { isValidXOnlyPubkey } from './crypto.js';
 
 const CANONICAL_PUBKEY_RE = /^[0-9a-f]{64}$/;
 const CANONICAL_UINT_STR_RE = /^(?:0|[1-9]\d*)$/;
+const GENESIS_TICKER_RE = /^[A-Za-z0-9._-]{1,12}$/;
+const GENESIS_PRINTABLE_RE = /^[\x20-\x7E]*$/;
+const GENESIS_HTML_UNSAFE_RE = /[<>&"'`]/;
+const GENESIS_WEB_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?:\/[A-Za-z0-9._~:/?#[\]@!$&()*+,;=%-]*)?$/i;
+const GENESIS_X_RE = /^[A-Za-z0-9_]{1,15}$/;
+const GENESIS_INSCRIPTION_ID_RE = /^[0-9a-f]{64}i(?:0|[1-9]\d*)$/;
 
 export const GENESIS_NETWORKS = Object.freeze(['mainnet', 'signet', 'regtest', 'testnet', 'testnet4', 'demo']);
 const GENESIS_NETWORK_SET = new Set(GENESIS_NETWORKS);
 export const MAX_GENESIS_REFERRER_FEE_BPS = 1_000;
+export const MAX_GENESIS_TOKENS = 8;
 
-const TOP_KEYS = Object.freeze([
+const TOP_KEYS_REQUIRED = Object.freeze([
   'p', 'v', 'op', 'network', 'token', 'consensus', 'fees', 'curve', 'protocolTreasuryPubkey',
 ]);
+const TOP_KEYS_OPTIONAL = Object.freeze(['genesisTokens']);
 const TOKEN_KEYS = Object.freeze([
   'ticker', 'name', 'decimals', 'premine', 'initialBlockReward',
   'halvingInterval', 'maxHalvings', 'checkpointRewardNum', 'checkpointRewardDen',
@@ -23,11 +31,13 @@ const CONSENSUS_KEYS = Object.freeze([
   'powMinBits', 'retargetInterval', 'targetBtcBlocksPerBlock',
   'retargetClampNum', 'btcRefMaxLag', 'checkpointInterval',
 ]);
-const FEES_KEYS = Object.freeze([
+const FEES_KEYS_REQUIRED = Object.freeze([
   'launchFee', 'launchProtocolFeeBps', 'tradeFeeBps',
   'protocolFeeBps', 'creatorFeeBps', 'maxReferrerFeeBps', 'bpsDenom',
 ]);
+const FEES_KEYS_OPTIONAL = Object.freeze(['lpFeeBps']);
 const CURVE_KEYS = Object.freeze(['virtualI0', 'initialTokSupply']);
+const GENESIS_TOKEN_KEYS = Object.freeze(['ticker', 'name', 'artId', 'desc', 'web', 'x', 'creator']);
 
 // Canonical lowercase 64-hex x-only secp256k1 pubkey predicate shared across all boundaries.
 export function isCanonicalPubkey(pk) {
@@ -56,6 +66,71 @@ function assertExactPlainKeys(obj, expectedKeys, label) {
       throw new Error(`Invalid Genesis ${label}: missing required field "${k}"`);
     }
   }
+}
+
+function assertAllowedPlainKeys(obj, requiredKeys, optionalKeys, label) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    throw new Error(`Invalid Genesis ${label}: must be a JSON object`);
+  }
+  const allowed = new Set([...requiredKeys, ...optionalKeys]);
+  for (const k of requiredKeys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, k)) {
+      throw new Error(`Invalid Genesis ${label}: missing required field "${k}"`);
+    }
+  }
+  for (const k of Object.keys(obj)) {
+    if (!allowed.has(k)) {
+      throw new Error(`Invalid Genesis ${label}: unexpected field "${k}"`);
+    }
+  }
+}
+
+function parseGenesisTokens(rawTokens, label = 'genesisTokens') {
+  if (rawTokens === undefined) return Object.freeze([]);
+  if (!Array.isArray(rawTokens) || rawTokens.length > MAX_GENESIS_TOKENS) {
+    throw new Error(`Invalid Genesis ${label}: must be an array of at most ${MAX_GENESIS_TOKENS} tokens`);
+  }
+  const seenTickers = new Set();
+  const out = [];
+  for (let i = 0; i < rawTokens.length; i++) {
+    const t = rawTokens[i];
+    const tLabel = `${label}[${i}]`;
+    assertExactPlainKeys(t, GENESIS_TOKEN_KEYS, tLabel);
+    if (typeof t.ticker !== 'string' || !GENESIS_TICKER_RE.test(t.ticker)) {
+      throw new Error(`Invalid Genesis ${tLabel}.ticker: ${t.ticker}`);
+    }
+    const tickerKey = t.ticker.toUpperCase();
+    if (seenTickers.has(tickerKey)) {
+      throw new Error(`Duplicate Genesis ${tLabel}.ticker: ${t.ticker}`);
+    }
+    seenTickers.add(tickerKey);
+    if (typeof t.name !== 'string' || t.name.length < 1 || t.name.length > 32 || !GENESIS_PRINTABLE_RE.test(t.name) || GENESIS_HTML_UNSAFE_RE.test(t.name)) {
+      throw new Error(`Invalid Genesis ${tLabel}.name`);
+    }
+    if (typeof t.artId !== 'string' || t.artId.length > 80 || (t.artId !== '' && !GENESIS_INSCRIPTION_ID_RE.test(t.artId))) {
+      throw new Error(`Invalid Genesis ${tLabel}.artId`);
+    }
+    if (typeof t.desc !== 'string' || t.desc.length > 160 || !GENESIS_PRINTABLE_RE.test(t.desc) || GENESIS_HTML_UNSAFE_RE.test(t.desc)) {
+      throw new Error(`Invalid Genesis ${tLabel}.desc`);
+    }
+    if (typeof t.web !== 'string' || t.web.length > 128 || (t.web !== '' && (!GENESIS_WEB_RE.test(t.web) || GENESIS_HTML_UNSAFE_RE.test(t.web)))) {
+      throw new Error(`Invalid Genesis ${tLabel}.web`);
+    }
+    if (typeof t.x !== 'string' || t.x.length > 15 || (t.x !== '' && !GENESIS_X_RE.test(t.x))) {
+      throw new Error(`Invalid Genesis ${tLabel}.x`);
+    }
+    const creator = resolveCanonicalTreasuryPubkey(t.creator, `${tLabel}.creator`);
+    out.push(Object.freeze({
+      ticker: t.ticker,
+      name: t.name,
+      artId: t.artId,
+      desc: t.desc,
+      web: t.web,
+      x: t.x,
+      creator,
+    }));
+  }
+  return Object.freeze(out);
 }
 
 function parseStrictInt(val, field, min, max) {
@@ -144,6 +219,7 @@ export function buildGenesisDoc(network, params = defaultParamsForNetwork(networ
       launchFee: requireBigIntParam(params.launchFee, 'launchFee').toString(),
       launchProtocolFeeBps: requireSafeIntFromBigIntParam(params.launchProtocolFeeBps, 'launchProtocolFeeBps'),
       tradeFeeBps: requireSafeIntFromBigIntParam(params.tradeFeeBps, 'tradeFeeBps'),
+      lpFeeBps: requireSafeIntFromBigIntParam(params.lpFeeBps ?? 0n, 'lpFeeBps'),
       protocolFeeBps: requireSafeIntFromBigIntParam(params.protocolFeeBps, 'protocolFeeBps'),
       creatorFeeBps: requireSafeIntFromBigIntParam(params.creatorFeeBps, 'creatorFeeBps'),
       maxReferrerFeeBps: requireSafeIntFromBigIntParam(params.maxReferrerFeeBps, 'maxReferrerFeeBps'),
@@ -154,6 +230,15 @@ export function buildGenesisDoc(network, params = defaultParamsForNetwork(networ
       initialTokSupply: requireBigIntParam(params.initialTokSupply, 'initialTokSupply').toString(),
     },
     protocolTreasuryPubkey: treasury,
+    genesisTokens: (params.genesisTokens ?? []).map((t) => ({
+      ticker: t.ticker,
+      name: t.name,
+      artId: t.artId ?? '',
+      desc: t.desc ?? '',
+      web: t.web ?? '',
+      x: t.x ?? '',
+      creator: resolveCanonicalTreasuryPubkey(t.creator ?? null, 'genesisTokens.creator'),
+    })),
   };
   // Self-validate before returning so buildGenesisDoc can never emit an invalid Genesis document.
   parseGenesisDoc(doc, { expectedNetwork: network, baseParams: params });
@@ -162,7 +247,7 @@ export function buildGenesisDoc(network, params = defaultParamsForNetwork(networ
 
 // Strictly validate a Genesis JSON document and derive immutable consensus parameters from it.
 export function parseGenesisDoc(doc, { expectedNetwork = null, baseParams = null } = {}) {
-  assertExactPlainKeys(doc, TOP_KEYS, 'document');
+  assertAllowedPlainKeys(doc, TOP_KEYS_REQUIRED, TOP_KEYS_OPTIONAL, 'document');
   if (doc.p !== 'eyezero' || doc.v !== 1 || doc.op !== 'genesis') {
     throw new Error('Invalid Genesis header: expected {p:"eyezero", v:1, op:"genesis"}');
   }
@@ -200,7 +285,7 @@ export function parseGenesisDoc(doc, { expectedNetwork = null, baseParams = null
   const btcRefMaxLag = parseStrictInt(doc.consensus.btcRefMaxLag, 'consensus.btcRefMaxLag', 1, 144);
   const checkpointInterval = parseStrictInt(doc.consensus.checkpointInterval, 'consensus.checkpointInterval', 1, 100_000);
 
-  assertExactPlainKeys(doc.fees, FEES_KEYS, 'fees');
+  assertAllowedPlainKeys(doc.fees, FEES_KEYS_REQUIRED, FEES_KEYS_OPTIONAL, 'fees');
   const bpsDenom = BigInt(parseStrictInt(doc.fees.bpsDenom, 'fees.bpsDenom', 10_000, 10_000));
   const launchFee = parseCanonicalBigIntStr(doc.fees.launchFee, 'fees.launchFee', {
     allowZero: true,
@@ -208,10 +293,13 @@ export function parseGenesisDoc(doc, { expectedNetwork = null, baseParams = null
   });
   const launchProtocolFeeBps = BigInt(parseStrictInt(doc.fees.launchProtocolFeeBps, 'fees.launchProtocolFeeBps', 0, 10_000));
   const tradeFeeBps = BigInt(parseStrictInt(doc.fees.tradeFeeBps, 'fees.tradeFeeBps', 0, 10_000));
+  const lpFeeBps = doc.fees.lpFeeBps === undefined
+    ? 0n
+    : BigInt(parseStrictInt(doc.fees.lpFeeBps, 'fees.lpFeeBps', 0, 10_000));
   const protocolFeeBps = BigInt(parseStrictInt(doc.fees.protocolFeeBps, 'fees.protocolFeeBps', 0, 10_000));
   const creatorFeeBps = BigInt(parseStrictInt(doc.fees.creatorFeeBps, 'fees.creatorFeeBps', 0, 10_000));
-  if (protocolFeeBps + creatorFeeBps > tradeFeeBps) {
-    throw new Error('Invalid Genesis fees: protocolFeeBps + creatorFeeBps exceeds tradeFeeBps');
+  if (lpFeeBps + protocolFeeBps + creatorFeeBps > tradeFeeBps) {
+    throw new Error('Invalid Genesis fees: lpFeeBps + protocolFeeBps + creatorFeeBps exceeds tradeFeeBps');
   }
   const maxReferrerFeeBps = BigInt(parseStrictInt(doc.fees.maxReferrerFeeBps, 'fees.maxReferrerFeeBps', 0, MAX_GENESIS_REFERRER_FEE_BPS));
   if (tradeFeeBps + maxReferrerFeeBps >= bpsDenom) {
@@ -233,6 +321,7 @@ export function parseGenesisDoc(doc, { expectedNetwork = null, baseParams = null
     doc.protocolTreasuryPubkey,
     'Genesis protocolTreasuryPubkey',
   );
+  const genesisTokens = parseGenesisTokens(doc.genesisTokens, 'genesisTokens');
 
   const base = baseParams ?? defaultParamsForNetwork(doc.network);
   const params = Object.freeze({
@@ -251,6 +340,7 @@ export function parseGenesisDoc(doc, { expectedNetwork = null, baseParams = null
     launchFee,
     launchProtocolFeeBps,
     tradeFeeBps,
+    lpFeeBps,
     protocolFeeBps,
     creatorFeeBps,
     maxReferrerFeeBps,
@@ -258,6 +348,7 @@ export function parseGenesisDoc(doc, { expectedNetwork = null, baseParams = null
     virtualI0,
     initialTokSupply,
     protocolTreasuryPubkey,
+    genesisTokens,
   });
 
   return { doc, params };

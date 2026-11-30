@@ -4,6 +4,18 @@
 export const UNIT = 100_000_000n;
 export const I0_TOKEN_ID = 0;
 
+export const DEFAULT_GENESIS_TOKENS = Object.freeze([
+  Object.freeze({
+    ticker: 'EYE0',
+    name: 'EyeZero',
+    artId: '',
+    desc: 'Zero-sequencer, zero-MEV flagship token inscribed directly on Bitcoin L1.',
+    web: 'eyezero.themartian.app',
+    x: 'eyezero_btc',
+    creator: null,
+  }),
+]);
+
 export const V1_MAINNET_PARAMS = Object.freeze({
   version: 1,
   // Minimum leading zero bits for dual-bound PoW (payload workHash + display-order reveal_txid).
@@ -25,11 +37,13 @@ export const V1_MAINNET_PARAMS = Object.freeze({
   // 1.5x block reward on mandatory checkpoint blocks to cover extra inscription bytes.
   checkpointRewardNum: 3n,
   checkpointRewardDen: 2n,
-  // Hybrid fee model: 1.25% base trade fee (125 bps) split 0.50% protocol treasury / 0.50% token creator / 0.25% miner (remainder),
-  // plus optional signed referrer/frontend fee up to 0.50% (50 bps).
+  // Hybrid fee model: 1.25% base trade fee (125 bps) split 0.30% auto-deepening pool LP /
+  // 0.35% protocol treasury / 0.35% token creator (routed to pool LP when creator is null) /
+  // 0.25% miner (remainder), plus optional signed referrer/frontend fee up to 0.50% (50 bps).
   tradeFeeBps: 125n,
-  protocolFeeBps: 50n,
-  creatorFeeBps: 50n,
+  lpFeeBps: 30n,
+  protocolFeeBps: 35n,
+  creatorFeeBps: 35n,
   maxReferrerFeeBps: 50n,
   bpsDenom: 10_000n,
   // Flat launch fee paid in I0, split 50/50 between protocol treasury and block miner (100% miner if treasury is unset).
@@ -40,6 +54,8 @@ export const V1_MAINNET_PARAMS = Object.freeze({
   // Permanent bonding-curve virtual I0 cushion and total token supply per launched token.
   virtualI0: 30_000n * UNIT,
   initialTokSupply: 1_000_000_000n * UNIT,
+  // Flagship genesis-hardcoded tokens seeded at height 0 with 0 premine and realI0 = 0.
+  genesisTokens: DEFAULT_GENESIS_TOKENS,
   // Metadata & block bounds.
   maxTickerLen: 12,
   maxNameLen: 32,

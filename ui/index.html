@@ -499,6 +499,7 @@
     <button class="m-item" data-page="wallet">Wallet</button>
     <button class="m-item" data-page="mine">Mining</button>
     <button class="m-item" data-page="verify">Verify</button>
+    <button class="m-item" data-page="settings">Settings</button>
   </nav>
 
   <!-- DESKTOP VIEWFINDER RAIL SHELL -->
@@ -551,6 +552,9 @@
           <button class="nav-btn" data-page="verify">
             <span class="nav-l"><span class="nav-idx">07</span>Verify</span>
             <span class="nav-cnt" id="nav-mempool-count">0</span>
+          </button>
+          <button class="nav-btn" data-page="settings">
+            <span class="nav-l"><span class="nav-idx">08</span>Settings</span>
           </button>
         </nav>
       </div>
@@ -733,7 +737,7 @@
                     <button class="seg-b active" data-side="buy" style="flex:1">Buy</button>
                     <button class="seg-b" data-side="sell" style="flex:1">Sell</button>
                   </div>
-                  <span class="dim num" style="font-size:10.5px" id="trade-fee-lbl">0.5% CR / 0.5% MN</span>
+                  <span class="dim num" style="font-size:10.5px" id="trade-fee-lbl">0.30% LP / 0.35% CR / 0.25% MN</span>
                 </div>
 
                 <div id="trade-buy-pane" style="display:flex;flex-direction:column;gap:9px;flex:1">
@@ -799,7 +803,7 @@
               <div class="page-h1">[03] LAUNCH TOKEN</div>
               <div class="page-sub">Deploy a fair bonding curve directly on Bitcoin. No premine, no insider allocation.</div>
             </div>
-            <span class="dim num" id="launch-fee-lbl">FEE 10.00 I0 · 0.5% CR FOREVER</span>
+            <span class="dim num" id="launch-fee-lbl">FEE 10.00 I0 · 0.35% CR · 0.30% AUTO-LP</span>
           </div>
 
           <div class="split-62-38">
@@ -1124,6 +1128,72 @@
             </section>
           </div>
         </section>
+
+        <!-- ================================================================
+             08. SETTINGS — ENDPOINTS, FEE RATE & INSCRIBED MANIFEST
+             ================================================================ -->
+        <section id="view-settings" class="col" hidden>
+          <div class="page-band">
+            <div class="page-band-l">
+              <div class="page-h1"><span>[08] SETTINGS</span><span class="tag cyan" id="settings-net-chip">SIGNET</span></div>
+              <div class="page-sub">Configure your Ord viewer URL, Bitcoin Esplora API, mining fee rate, and P2P relay. Saved locally in this browser.</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn-pri cyan-f" id="settings-test-btn">Test Endpoints</button>
+              <button class="btn-ghost" id="settings-reset-btn">Reset Defaults</button>
+            </div>
+          </div>
+
+          <div class="msg-banner" id="settings-msg" hidden></div>
+
+          <div class="split-58-42">
+            <section class="pane">
+              <div class="pane-h">
+                <span>Network &amp; Endpoints</span>
+                <span class="dim num" style="font-size:10px">SAVED LOCALLY · NEVER TOUCHES KEYS</span>
+              </div>
+              <div class="pane-b" style="display:flex;flex-direction:column;gap:12px">
+                <div style="display:flex;flex-direction:column;gap:5px">
+                  <label class="dim num" for="set-ord-url" style="font-size:10.5px;letter-spacing:0.04em">ORD VIEWER / GATEWAY URL (BLANK = CURRENT VIEWER)</label>
+                  <input class="field-in num" id="set-ord-url" type="url" placeholder="Auto (uses current viewer, e.g. ordinals.com or this gateway)" style="height:32px;font-size:11.5px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 10px" />
+                  <div style="display:flex;gap:5px;flex-wrap:wrap" id="set-ord-presets"></div>
+                  <div class="dim" style="font-size:10.5px">Used for inscription links, CLI miner download commands, and optional cross-origin /r/* &amp; /content/* reads.</div>
+                </div>
+
+                <div style="display:flex;flex-direction:column;gap:5px">
+                  <label class="dim num" for="set-esplora-url" style="font-size:10.5px;letter-spacing:0.04em">BITCOIN ESPLORA / BROADCAST API URL (BLANK = /api)</label>
+                  <input class="field-in num" id="set-esplora-url" type="url" placeholder="Auto (same-origin /api proxy)" style="height:32px;font-size:11.5px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 10px" />
+                  <div style="display:flex;gap:5px;flex-wrap:wrap" id="set-esplora-presets"></div>
+                  <div class="dim" style="font-size:10.5px">Used for Fuel Wallet UTXOs, tx status, and commit/reveal broadcast. Set mempool.space API when viewing from ordinals.com.</div>
+                </div>
+
+                <div style="display:flex;gap:10px;flex-wrap:wrap">
+                  <div style="display:flex;flex-direction:column;gap:5px;flex:1;min-width:150px">
+                    <label class="dim num" for="set-fee-rate" style="font-size:10.5px;letter-spacing:0.04em">MINING FEE RATE (SAT/VB)</label>
+                    <input class="field-in num" id="set-fee-rate" type="number" min="1" max="50" step="1" value="2" style="height:32px;font-size:11.5px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 10px" />
+                  </div>
+                  <div style="display:flex;flex-direction:column;gap:5px;flex:2;min-width:220px">
+                    <label class="dim num" for="set-entmoot-addr" style="font-size:10.5px;letter-spacing:0.04em">ENTMOOT P2P RELAY OVERRIDE (OPTIONAL)</label>
+                    <input class="field-in num" id="set-entmoot-addr" type="text" placeholder="Auto (inscribed entmoot-config.json relay)" style="height:32px;font-size:11.5px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 10px" />
+                  </div>
+                </div>
+
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:2px">
+                  <button class="btn-pri ok-f" id="settings-save-btn">Save &amp; Apply</button>
+                  <button class="btn-ghost" id="settings-resync-btn">Resync Chain &amp; P2P</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="pane">
+              <div class="pane-h">
+                <span>Inscribed Protocol Manifest</span>
+                <span class="ok num" style="font-size:10px">IMMUTABLE ON-CHAIN</span>
+              </div>
+              <div class="pane-b" id="settings-manifest-body" style="display:flex;flex-direction:column;gap:10px"></div>
+            </section>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -1233,6 +1303,110 @@
 
     function isKeyPersisted(name, expectedHex) {
       return Boolean(expectedHex) && persistGet(name) === expectedHex;
+    }
+
+    // User Settings & Endpoint Routing (non-sensitive preferences; safe http(s)-only validation)
+    const SETTINGS_STORAGE_KEYS = Object.freeze(['ordBaseUrl', 'esploraBaseUrl', 'minerFeeRate', 'customEntmootAddr']);
+
+    function normalizeSettingHttpUrl(raw) {
+      const s = String(raw ?? '').trim();
+      if (!s) return '';
+      let u;
+      try { u = new URL(s); } catch { return null; }
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+      if (u.username || u.password) return null;
+      return u.toString().replace(/\/+$/, '');
+    }
+
+    function normalizeSettingFeeRate(raw, fallback = 2) {
+      const n = Math.round(Number(raw));
+      if (!Number.isSafeInteger(n) || n < 1 || n > 50) return fallback;
+      return n;
+    }
+
+    function normalizeSettingEntmootAddr(raw) {
+      const s = String(raw ?? '').trim();
+      if (!s) return '';
+      if (s.length > 256 || /[\s<>"'`]/.test(s)) return null;
+      if (s.startsWith('/') || s.startsWith('wss://') || s.startsWith('ws://')) return s;
+      return null;
+    }
+
+    function loadUserSettingsFromStorage() {
+      const ordRaw = persistGet('ordBaseUrl') || '';
+      const espRaw = persistGet('esploraBaseUrl') || '';
+      const feeRaw = persistGet('minerFeeRate');
+      const entRaw = persistGet('customEntmootAddr') || '';
+      return {
+        ordBaseUrl: normalizeSettingHttpUrl(ordRaw) || '',
+        esploraBaseUrl: normalizeSettingHttpUrl(espRaw) || '',
+        minerFeeRate: feeRaw !== null ? normalizeSettingFeeRate(feeRaw, 2) : 2,
+        customEntmootAddr: normalizeSettingEntmootAddr(entRaw) || '',
+      };
+    }
+
+    const userSettings = loadUserSettingsFromStorage();
+
+    function ordUrl(path) {
+      const p = String(path || '');
+      if (!userSettings.ordBaseUrl) return p;
+      if (p.startsWith('/')) return `${userSettings.ordBaseUrl}${p}`;
+      return p;
+    }
+
+    function ordDisplayOrigin() {
+      if (userSettings.ordBaseUrl) return userSettings.ordBaseUrl;
+      try {
+        const loc = window.location;
+        if (loc && (loc.protocol === 'https:' || loc.protocol === 'http:') && loc.origin && loc.origin !== 'null') {
+          return loc.origin.replace(/\/+$/, '');
+        }
+      } catch {}
+      return BOOT.network === 'mainnet' ? 'https://ordinals.com' : 'https://eyezero-signet.themartian.app';
+    }
+
+    function esploraUrl(path) {
+      const p = String(path || '').startsWith('/') ? String(path) : `/${String(path || '')}`;
+      if (userSettings.esploraBaseUrl) return `${userSettings.esploraBaseUrl}${p}`;
+      return `/api${p}`;
+    }
+
+    function saveUserSettings(patch = {}) {
+      const nextOrd = patch.ordBaseUrl !== undefined ? normalizeSettingHttpUrl(patch.ordBaseUrl) : userSettings.ordBaseUrl;
+      if (nextOrd === null) throw new Error('Ord Viewer URL must be blank (Auto) or a valid http(s):// URL without credentials.');
+      const nextEsp = patch.esploraBaseUrl !== undefined ? normalizeSettingHttpUrl(patch.esploraBaseUrl) : userSettings.esploraBaseUrl;
+      if (nextEsp === null) throw new Error('Bitcoin Esplora API URL must be blank (Auto) or a valid http(s):// URL without credentials.');
+      const nextFee = patch.minerFeeRate !== undefined ? Number(patch.minerFeeRate) : userSettings.minerFeeRate;
+      if (!Number.isInteger(nextFee) || nextFee < 1 || nextFee > 50) {
+        throw new Error('Mining Fee Rate must be a whole number between 1 and 50 sat/vB.');
+      }
+      const nextEnt = patch.customEntmootAddr !== undefined ? normalizeSettingEntmootAddr(patch.customEntmootAddr) : userSettings.customEntmootAddr;
+      if (nextEnt === null) throw new Error('Entmoot Relay must be blank (Auto) or a valid multiaddr (/dns4/...) or ws(s):// URL.');
+
+      userSettings.ordBaseUrl = nextOrd;
+      userSettings.esploraBaseUrl = nextEsp;
+      userSettings.minerFeeRate = nextFee;
+      userSettings.customEntmootAddr = nextEnt;
+
+      if (nextOrd) persistSet('ordBaseUrl', nextOrd); else persistRemove('ordBaseUrl');
+      if (nextEsp) persistSet('esploraBaseUrl', nextEsp); else persistRemove('esploraBaseUrl');
+      persistSet('minerFeeRate', String(nextFee));
+      if (nextEnt) persistSet('customEntmootAddr', nextEnt); else persistRemove('customEntmootAddr');
+      if (typeof signetMinerState !== 'undefined' && signetMinerState) {
+        signetMinerState.feeRate = nextFee;
+      }
+      return { ...userSettings };
+    }
+
+    function resetUserSettings() {
+      for (const k of SETTINGS_STORAGE_KEYS) persistRemove(k);
+      userSettings.ordBaseUrl = '';
+      userSettings.esploraBaseUrl = '';
+      userSettings.minerFeeRate = 2;
+      userSettings.customEntmootAddr = '';
+      if (typeof signetMinerState !== 'undefined' && signetMinerState) {
+        signetMinerState.feeRate = 2;
+      }
     }
     // End Scoped Browser Persistence
 
@@ -1366,7 +1540,7 @@
       if (artId && artId !== s?.genesisId && E.isValidInscriptionId(artId)) {
         const wrap = el('div', { style: 'width:100%;height:100%;display:grid;place-items:center' });
         const img = el('img', {
-          src: `/content/${artId}`,
+          src: ordUrl(`/content/${artId}`),
           alt: tok.ticker || 'token',
           style: 'width:100%;height:100%;object-fit:cover;display:block',
         });
@@ -1782,11 +1956,12 @@
     }
 
     async function fetchJson(url, maxBytes = MAX_ORD_BODY_BYTES) {
+      const reqUrl = (typeof url === 'string' && (url.startsWith('/r/') || url.startsWith('/content/'))) ? ordUrl(url) : url;
       let res;
-      try { res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }); }
+      try { res = await fetch(reqUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }); }
       catch (netErr) { netErr.isTransient = true; throw netErr; }
       if (!res.ok) {
-        const err = new Error(`${url} -> HTTP ${res.status}`);
+        const err = new Error(`${reqUrl} -> HTTP ${res.status}`);
         err.status = res.status;
         if (res.status >= 500 || res.status === 429) err.isTransient = true;
         throw err;
@@ -2233,17 +2408,25 @@
       return changed;
     }
 
+    let entmootDefaultAddr = null;
+
     async function connectEntmoot() {
       if (BOOT.entmootConfigPath === null) {
         setPill('net-pill', 'warn', 'Entmoot offline (no config)');
         return;
       }
       try {
+        if (entmootNet && typeof entmootNet.close === 'function') {
+          try { entmootNet.close(); } catch {}
+          entmootNet = null;
+        }
         const cfg = await fetchJson(BOOT.entmootConfigPath || '/content/local:entmoot-config.json');
+        entmootDefaultAddr = cfg.addr || null;
+        const targetAddr = userSettings.customEntmootAddr || cfg.addr;
         const keyBytes = new Uint8Array(32);
         crypto.getRandomValues(keyBytes);
         const net = await entmootJoin({
-          addr: cfg.addr, groupId: cfg.groupId, key: keyBytes, invite: cfg.invite,
+          addr: targetAddr, groupId: cfg.groupId, key: keyBytes, invite: cfg.invite,
           timeout: 12_000, onerror: (err) => console.warn('entmoot-lite:', err?.message || err),
         });
         entmootNet = net;
@@ -2973,7 +3156,7 @@
       earnedI0Session: 0n,
       pendingLoopReveal: null,
       phase: 'idle',
-      feeRate: 2,
+      feeRate: userSettings.minerFeeRate,
       hashes: 0,
       hashrate: 0,
       attemptSeq: 0,
@@ -3039,6 +3222,7 @@
       lastRefreshedAt: 0,
       showImportBox: false,
       withdrawDestInput: '',
+      customTopUpDraft: '',
     };
 
     function bindFuelWalletIdentity(priv, privHex, derived, ins) {
@@ -3184,7 +3368,7 @@
       const reconciledTxids = new Set();
       for (const amb of pending) {
         try {
-          const r = await fetch(`/api/tx/${amb.txid}/status`, { signal: sig });
+          const r = await fetch(esploraUrl(`/tx/${amb.txid}/status`), { signal: sig });
           if (r.ok) {
             const st = await r.json();
             if (st && typeof st.confirmed === 'boolean') {
@@ -3223,7 +3407,7 @@
           : (signal || AbortSignal.timeout(FETCH_TIMEOUT_MS));
         await reconcileAmbiguousFuelSpends(walletAddr, sig);
         if (fw.address !== walletAddr) return [];
-        const r = await fetch(`/api/address/${walletAddr}/utxo`, { signal: sig });
+        const r = await fetch(esploraUrl(`/address/${walletAddr}/utxo`), { signal: sig });
         if (fw.address !== walletAddr) return [];
         if (!r.ok) {
           const msg = (await r.text().catch(() => '')).trim();
@@ -3305,7 +3489,7 @@
           const sig = signal && typeof AbortSignal.any === 'function'
             ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
             : (signal || AbortSignal.timeout(FETCH_TIMEOUT_MS));
-          const r = await fetch(`/api/tx/${commitTxid}/status`, { signal: sig });
+          const r = await fetch(esploraUrl(`/tx/${commitTxid}/status`), { signal: sig });
           if (r.ok) {
             const st = await r.json();
             if (st && typeof st.confirmed === 'boolean') return true;
@@ -3811,7 +3995,7 @@
               const sig = typeof AbortSignal.any === 'function'
                 ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
                 : ctrl.signal;
-              const r = await fetch(`/api/tx/${pend.revealTxid}/status`, { signal: sig });
+              const r = await fetch(esploraUrl(`/tx/${pend.revealTxid}/status`), { signal: sig });
               if (!isLoopActive()) break;
               if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: r.status === 404 })) continue;
               if (!isLoopActive()) break;
@@ -4482,7 +4666,7 @@
       if (!HEX64_RE.test(targetTxid)) {
         return { ok: false, status: 0, message: 'Invalid expected txid' };
       }
-      const r = await fetch('/api/tx', {
+      const r = await fetch(esploraUrl('/tx'), {
         method: 'POST',
         headers: { 'content-type': 'text/plain' },
         body: rawHex,
@@ -4501,7 +4685,7 @@
         text.includes('txn-already-known')
       ) {
         try {
-          const stRes = await fetch(`/api/tx/${targetTxid}/status`, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+          const stRes = await fetch(esploraUrl(`/tx/${targetTxid}/status`), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
           if (stRes.ok) {
             const st = await stRes.json();
             if (st && typeof st.confirmed === 'boolean') {
@@ -4551,7 +4735,7 @@
           const sig = typeof AbortSignal.any === 'function'
             ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
             : ctrl.signal;
-          const r = await fetch(`/api/tx/${revealTxid}/status`, { signal: sig });
+          const r = await fetch(esploraUrl(`/tx/${revealTxid}/status`), { signal: sig });
           if (!isPollActive()) return;
           if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: r.status === 404 })) return;
           if (!isPollActive()) return;
@@ -4855,7 +5039,7 @@
         if (commitVout < 0) {
           for (let attempt = 0; attempt < 6; attempt++) {
             try {
-              const r = await fetch(`/api/tx/${commitTxid}`, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+              const r = await fetch(esploraUrl(`/tx/${commitTxid}`), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
               if (r.ok) {
                 const txObj = await r.json();
                 const idx = (txObj?.vout || []).findIndex(
@@ -5175,6 +5359,28 @@
           oninput: (e) => { fw.withdrawDestInput = e.target.value; },
         });
         const fuelSaved = isKeyPersisted('fuelSk', fw.privHex);
+        const customTopUpInput = el('input', {
+          id: 'fuel-custom-sats',
+          class: 'field-in num',
+          type: 'text',
+          inputmode: 'numeric',
+          value: fw.customTopUpDraft || '',
+          placeholder: 'Custom sats (e.g. 15000)',
+          style: 'height:28px;font-size:11px;width:155px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 8px',
+          oninput: (e) => { fw.customTopUpDraft = e.target.value; },
+          onkeydown: (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              const raw = String(fw.customTopUpDraft || '').replace(/[,\s_]/g, '');
+              const sats = Number(raw);
+              if (!/^\d+$/.test(raw) || !Number.isSafeInteger(sats) || sats < 2000 || sats > 5_000_000) {
+                showMsg('action-msg', 'Custom top-up must be a whole number between 2,000 and 5,000,000 Signet sats.', 'err-b');
+                return;
+              }
+              fundFuelWalletFromXverse(sats);
+            }
+          },
+        });
         fuelBody.push(
           el('div', { class: 'dim', style: 'font-size:11.5px' }, 'Small Signet BTC balance that pays commit fees automatically so Xverse never pops up mid-session.'),
           el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' },
@@ -5184,6 +5390,22 @@
               disabled: fw.busy || xverseState.busy,
               onclick: () => fundFuelWalletFromXverse(amt),
             }, `+${(amt / 1000).toLocaleString()}k sats`)),
+            customTopUpInput,
+            el('button', {
+              id: 'fuel-custom-btn',
+              class: 'btn-pri cyan-f',
+              style: 'height:28px;font-size:11px',
+              disabled: fw.busy || xverseState.busy,
+              onclick: () => {
+                const raw = String(fw.customTopUpDraft || '').replace(/[,\s_]/g, '');
+                const sats = Number(raw);
+                if (!/^\d+$/.test(raw) || !Number.isSafeInteger(sats) || sats < 2000 || sats > 5_000_000) {
+                  showMsg('action-msg', 'Custom top-up must be a whole number between 2,000 and 5,000,000 Signet sats.', 'err-b');
+                  return;
+                }
+                fundFuelWalletFromXverse(sats);
+              },
+            }, 'Fund'),
             el('button', {
               class: 'btn-ghost',
               style: 'height:28px;font-size:11px',
@@ -5225,11 +5447,11 @@
             }, fw.showImportBox ? 'Hide Import' : 'Import Fuel Key'),
           ),
           withdrawInput,
-          el('div', { class: fuelSaved ? 'dim' : 'warn', style: 'font-size:10.5px' },
-            fuelSaved
-              ? 'Fuel key saved in this browser across refreshes. Back up your Fuel key to move devices, or Withdraw All anytime.'
-              : 'Session-only Fuel key (not saved in browser storage, or replaced by another tab). Back up your Fuel key BEFORE funding, or Withdraw All before closing.',
-          ),
+          ...(fuelSaved
+            ? [el('div', { class: 'dim', style: 'font-size:10.5px' },
+                'Fuel key saved in this browser across refreshes. Back up your Fuel key to move devices, or Withdraw All anytime.',
+              )]
+            : []),
         ];
         if (fw.showImportBox) {
           const keyInput = el('input', {
@@ -5279,7 +5501,47 @@
           }, `[${entry.ts}] ${entry.msg}`))
         : [el('div', { class: 'dim num', style: 'font-size:11px' }, 'No mining activity yet. Fund your Fuel Wallet or switch to 1-Block Xverse mode and click START MINING.')];
 
-      const cliCmd = `node miner/src/cli.mjs --network signet --loop --allow-unchecked-funding --key-file <signet.wif> --miner-pubkey ${activePersona.pk}`;
+      const viewerOrigin = ordDisplayOrigin();
+      const minerPath = BOOT.minerPath || (BOOT.minerId ? `/content/${BOOT.minerId}` : null);
+      const minerDownloadUrl = minerPath ? `${viewerOrigin}${minerPath}` : null;
+      const cliNet = BOOT.network === 'mainnet' ? 'mainnet' : 'signet';
+      const cliFlags = [
+        `--network ${cliNet}`,
+        '--loop',
+        ...(BOOT.genesisId ? [`--genesis ${BOOT.genesisId}`] : []),
+        ...(userSettings.ordBaseUrl ? [`--ord-url ${userSettings.ordBaseUrl}`] : []),
+        ...(userSettings.esploraBaseUrl ? [`--esplora-url ${userSettings.esploraBaseUrl}`] : []),
+        ...(userSettings.minerFeeRate !== 2 ? [`--fee-rate ${userSettings.minerFeeRate}`] : []),
+        `--miner-pubkey ${activePersona.pk}`,
+      ].join(' ');
+      const cliCmd = minerDownloadUrl
+        ? `curl -fsSL "${minerDownloadUrl}" -o eyezero-miner.mjs && node eyezero-miner.mjs ${cliFlags}`
+        : `node eyezero-miner.mjs ${cliFlags}`;
+
+      async function downloadInscribedMiner() {
+        if (!minerPath) {
+          showMsg('action-msg', 'Standalone CLI miner inscription ID is not configured on this build.', 'err-b');
+          return;
+        }
+        try {
+          const res = await fetch(ordUrl(minerPath), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = await res.text();
+          const blob = new Blob([text], { type: 'application/javascript;charset=utf-8' });
+          const blobUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = blobUrl;
+          a.download = 'eyezero-miner.mjs';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+          showMsg('action-msg', 'Downloaded zero-dependency eyezero-miner.mjs directly from inscription (requires Node.js >=22).', 'ok-b');
+        } catch (err) {
+          showMsg('action-msg', `Could not download eyezero-miner.mjs (${err?.message || err}). Copy the curl command or open Settings to change Ord Viewer URL.`, 'err-b');
+        }
+      }
+
       logCard.replaceChildren(
         el('div', { class: 'pane-h' },
           el('span', null, 'Miner Feed'),
@@ -5290,8 +5552,15 @@
           el('details', { class: 'disc' },
             el('summary', null, el('span', null, '24/7 Headless CLI Miner (runs with browser closed)'), el('span', { class: 'dim num' }, '▾')),
             el('div', { class: 'disc-body' },
-              el('span', { class: 'code-box' }, cliCmd),
-              el('button', { class: 'btn-ghost', style: 'height:24px;font-size:10.5px;align-self:flex-start', onclick: () => copyText(cliCmd, 'CLI miner command') }, 'Copy CLI Command'),
+              el('div', { class: 'dim', style: 'font-size:10.5px' }, 'Zero-dependency Node.js >=22 miner inscribed directly on Bitcoin. Auto-creates a P2TR Fuel wallet in ~/.eyezero-miner (or pass --fuel-key-file). Change Ord Viewer URL anytime in Settings.'),
+              el('span', { class: 'code-box', id: 'cli-miner-cmd' }, cliCmd),
+              el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center' },
+                ...(minerPath
+                  ? [el('button', { id: 'cli-miner-dl-btn', class: 'btn-pri cyan-f', style: 'height:24px;font-size:10.5px', onclick: () => downloadInscribedMiner() }, 'Download eyezero-miner.mjs')]
+                  : []),
+                el('button', { class: 'btn-ghost', style: 'height:24px;font-size:10.5px', onclick: () => copyText(cliCmd, 'CLI miner command') }, 'Copy One-Liner'),
+                el('button', { class: 'btn-ghost', style: 'height:24px;font-size:10.5px', onclick: () => setPage('settings') }, 'Viewer Settings'),
+              ),
             ),
           ),
         ),
@@ -5414,7 +5683,7 @@
     }
 
     // Navigation
-    const PAGE_IDS = ['explore', 'token', 'launch', 'swap', 'wallet', 'mine', 'verify'];
+    const PAGE_IDS = ['explore', 'token', 'launch', 'swap', 'wallet', 'mine', 'verify', 'settings'];
     function setPage(pageId) {
       if (!PAGE_IDS.includes(pageId)) return;
       activePage = pageId;
@@ -5424,6 +5693,10 @@
       }
       if (pageId === 'mine' && BOOT.network === 'signet' && !DEMO_MODE) {
         refreshFuelWalletUtxos().catch(() => {});
+      }
+      if (pageId === 'settings') {
+        syncSettingsInputsFromState();
+        renderSettingsPage();
       }
       renderAll();
     }
@@ -5479,23 +5752,29 @@
       return ref ? { referrer: ref.referrer, refFeeBps: ref.refFeeBps } : {};
     }
 
-    function feeSplitPct() {
+    function feeSplitPct(tok = null) {
       const refBps = activeReferrer()?.refFeeBps ?? 0;
+      const creatorIsNull = Boolean(tok && tok.creator === null);
       if (typeof E.getFeeSchedule === 'function') {
         const sc = E.getFeeSchedule(PARAMS, refBps);
         const toPct = (b) => Number(((Number(b) / Number(sc.bpsDenom)) * 100).toFixed(4));
+        const rawLpBps = sc.lpBps ?? 0n;
+        const effectiveLpBps = creatorIsNull ? rawLpBps + sc.creatorBps : rawLpBps;
+        const effectiveCreatorBps = creatorIsNull ? 0n : sc.creatorBps;
+        const lpPct = toPct(effectiveLpBps);
         const protocolPct = toPct(sc.protocolBps);
-        const creatorPct = toPct(sc.creatorBps);
+        const creatorPct = toPct(effectiveCreatorBps);
         const minerPct = toPct(sc.minerBps);
         const referrerPct = toPct(sc.referrerBps);
         const basePct = toPct(sc.baseTradeBps);
         const totalPct = toPct(sc.totalTradeBps);
         const parts = [];
+        if (lpPct > 0) parts.push(`${lpPct}% LP`);
         if (protocolPct > 0) parts.push(`${protocolPct}% TR`);
-        parts.push(`${creatorPct}% CR`);
+        if (creatorPct > 0) parts.push(`${creatorPct}% CR`);
         parts.push(`${minerPct}% MN`);
         if (referrerPct > 0) parts.push(`${referrerPct}% REF`);
-        return { totalPct, basePct, protocolPct, creatorPct, minerPct, referrerPct, label: parts.join(' / ') };
+        return { totalPct, basePct, lpPct, protocolPct, creatorPct, minerPct, referrerPct, label: parts.join(' / ') };
       }
       const denom = Number(PARAMS.bpsDenom);
       const basePct = (Number(PARAMS.tradeFeeBps) / denom) * 100;
@@ -5503,11 +5782,90 @@
       const den = Number(PARAMS.creatorFeeDen ?? 2n);
       const creatorPct = basePct * (num / den);
       const minerPct = Number((basePct - creatorPct).toFixed(4));
-      return { totalPct: basePct, basePct, protocolPct: 0, creatorPct, minerPct, referrerPct: 0, label: `${creatorPct}% CR / ${minerPct}% MN` };
+      return { totalPct: basePct, basePct, lpPct: 0, protocolPct: 0, creatorPct, minerPct, referrerPct: 0, label: `${creatorPct}% CR / ${minerPct}% MN` };
     }
 
     function creatorRoyaltyPct() {
       return feeSplitPct().creatorPct;
+    }
+
+    function syncSettingsInputsFromState() {
+      const ordIn = $('set-ord-url');
+      const espIn = $('set-esplora-url');
+      const feeIn = $('set-fee-rate');
+      const entIn = $('set-entmoot-addr');
+      if (ordIn) ordIn.value = userSettings.ordBaseUrl || '';
+      if (espIn) espIn.value = userSettings.esploraBaseUrl || '';
+      if (feeIn) feeIn.value = String(userSettings.minerFeeRate || 2);
+      if (entIn) entIn.value = userSettings.customEntmootAddr || '';
+    }
+
+    function renderSettingsPage() {
+      const chip = $('settings-net-chip');
+      if (chip) chip.textContent = String(BOOT.network || 'demo').toUpperCase();
+
+      const ordPresetsBox = $('set-ord-presets');
+      if (ordPresetsBox) {
+        const presets = [
+          { label: 'Auto (Current)', val: '' },
+          { label: 'ordinals.com', val: 'https://ordinals.com' },
+          ...(BOOT.network === 'signet' ? [{ label: 'eyezero-signet.themartian.app', val: 'https://eyezero-signet.themartian.app' }] : []),
+          { label: 'localhost:8080', val: 'http://127.0.0.1:8080' },
+        ];
+        ordPresetsBox.replaceChildren(...presets.map((p) => el('button', {
+          type: 'button',
+          class: `btn-ghost num${(userSettings.ordBaseUrl || '') === p.val ? ' ok' : ''}`,
+          style: 'height:22px;font-size:10px;padding:0 7px',
+          onclick: () => { const inp = $('set-ord-url'); if (inp) inp.value = p.val; },
+        }, p.label)));
+      }
+
+      const espPresetsBox = $('set-esplora-presets');
+      if (espPresetsBox) {
+        const espPresets = [
+          { label: 'Auto (/api)', val: '' },
+          { label: 'mempool.space/signet/api', val: 'https://mempool.space/signet/api' },
+          { label: 'mempool.space/api', val: 'https://mempool.space/api' },
+        ];
+        espPresetsBox.replaceChildren(...espPresets.map((p) => el('button', {
+          type: 'button',
+          class: `btn-ghost num${(userSettings.esploraBaseUrl || '') === p.val ? ' ok' : ''}`,
+          style: 'height:22px;font-size:10px;padding:0 7px',
+          onclick: () => { const inp = $('set-esplora-url'); if (inp) inp.value = p.val; },
+        }, p.label)));
+      }
+
+      const manifestBox = $('settings-manifest-body');
+      if (manifestBox) {
+        const viewerOrigin = ordDisplayOrigin();
+        const fs = feeSplitPct();
+        const fsGen = feeSplitPct({ creator: null });
+        const rows = [
+          { k: 'ACTIVE ORD VIEWER', v: userSettings.ordBaseUrl || `Auto (${viewerOrigin})`, id: null },
+          { k: 'ACTIVE ESPLORA API', v: userSettings.esploraBaseUrl || 'Auto (same-origin /api)', id: null },
+          { k: 'ENTMOOT RELAY', v: userSettings.customEntmootAddr || entmootDefaultAddr || (BOOT.entmootConfigPath ? 'Loading...' : 'Offline'), id: null },
+          { k: 'GENESIS INSCRIPTION', v: BOOT.genesisId || 'local demo', id: BOOT.genesisId || null },
+          { k: 'CONSENSUS RULES (G_rules)', v: BOOT.rulesId || 'local build', id: BOOT.rulesId || null },
+          { k: 'CLI MINER (eyezero-miner.mjs)', v: BOOT.minerId || (BOOT.minerPath ? 'local build' : 'not pinned'), id: BOOT.minerId || null },
+          { k: 'TRADE FEE SPLIT', v: `${fs.totalPct}% (${fs.label})`, id: null },
+          { k: 'GENESIS EYE0 SPLIT', v: `${fsGen.totalPct}% (${fsGen.label})`, id: null },
+        ];
+        manifestBox.replaceChildren(
+          el('div', { class: 'kv-list num', style: 'font-size:11px' }, ...rows.map((r) => el('div', { class: 'kv' },
+            el('span', null, r.k),
+            r.id
+              ? el('span', { style: 'display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end' },
+                  el('strong', { class: 'cyan', title: r.id }, shortId(r.id)),
+                  el('button', { class: 'btn-ghost', style: 'height:20px;font-size:9.5px;padding:0 6px', onclick: () => copyText(r.id, r.k) }, 'Copy'),
+                  el('a', { class: 'btn-ghost', style: 'height:20px;font-size:9.5px;padding:0 6px;display:inline-flex;align-items:center;text-decoration:none', href: `${viewerOrigin}/content/${r.id}`, target: '_blank', rel: 'noopener noreferrer' }, 'Open'),
+                )
+              : el('strong', { style: 'word-break:break-all;text-align:right' }, r.v),
+          ))),
+          el('div', { class: 'dim', style: 'font-size:10.5px' },
+            'Changing settings only updates local endpoint preferences and fee rate — your EyeZero trading key and Signet Fuel Wallet key are never modified or cleared.',
+          ),
+        );
+      }
     }
 
     function launchFeeSplitCompat() {
@@ -5597,7 +5955,7 @@
       $('launch-desc-cnt').textContent = RULES_SUPPORT_LAUNCH_META
         ? `${$('launch-desc').value.length} / ${PARAMS.maxDescLen ?? 160}`
         : 'UNSUPPORTED ON PINNED RULES';
-      $('launch-fee-lbl').textContent = `FEE ${fmtI0(draft.launchFee)} I0 · ${draft.creatorRoyaltyPct}% CR FOREVER`;
+      $('launch-fee-lbl').textContent = `FEE ${fmtI0(draft.launchFee)} I0 · ${draft.creatorRoyaltyPct}% CR · ${feeSplitPct().lpPct}% AUTO-LP`;
       $('launch-art-preview').replaceChildren(makeTokenArtNode({ id: draft.meta.ticker || 'SAT0', ticker: draft.meta.ticker || 'SAT0', artId: draft.artRes.ok ? draft.artRes.artId : '' }, 26));
       const totalDebit = draft.initRes.ok ? draft.launchFee + draft.initRes.value : draft.launchFee;
       const lf = launchFeeSplitCompat();
@@ -6519,6 +6877,7 @@
     }
 
     function renderAll() {
+      if (activePage === 'settings') renderSettingsPage();
       const s = activeState();
       if (!s) return;
       const { projectedState, accepted } = getProjected();
@@ -6762,16 +7121,19 @@
           ),
         );
 
+        const fs = feeSplitPct(selTok);
         $('token-metrics').replaceChildren(
           el('div', { class: 'kv' }, el('span', null, 'IMMUTABLE TOKEN ID'), el('strong', null, selTok.id)),
           el('div', { class: 'kv' }, el('span', null, 'ART INSCRIPTION ID'), el('strong', { class: 'cyan' }, selTok.artId || s.genesisId)),
-          el('div', { class: 'kv' }, el('span', null, 'CREATOR PUBKEY'), el('strong', null, selTok.creator)),
+          el('div', { class: 'kv' }, el('span', null, 'CREATOR PUBKEY'), el('strong', { class: selTok.creator === null ? 'ok' : '' }, selTok.creator === null ? 'GENESIS (FAIR LAUNCH · NO CREATOR KEY)' : selTok.creator)),
           el('div', { class: 'kv' }, el('span', null, 'VIRTUAL CUSHION'), el('strong', null, `${fmtI0(selTok.virtualI0)} I0`)),
           el('div', { class: 'kv' }, el('span', null, 'CURVE TOKENS LEFT'), el('strong', null, fmtTok(pTok.realTok))),
-          el('div', { class: 'kv' }, el('span', null, 'CREATOR ROYALTY'), el('strong', { class: 'ok' }, `${creatorRoyaltyPct()}% FOREVER`)),
+          el('div', { class: 'kv' },
+            el('span', null, selTok.creator === null ? 'AUTO-LP CURVE FEE' : 'ROYALTY / AUTO-LP'),
+            el('strong', { class: 'ok' }, selTok.creator === null ? `${fs.lpPct}% PERMANENT POOL LP` : `${fs.creatorPct}% CR · ${fs.lpPct}% AUTO-LP`),
+          ),
         );
 
-        const fs = feeSplitPct();
         $('trade-fee-lbl').textContent = fs.label;
         renderInteractiveChart(selTok, pTok, accepted, candles);
         const revCandles = [...candles].reverse();
@@ -7607,6 +7969,79 @@
       } catch (err) { showMsg('mev-result', `Shuffle error: ${err.message}`, 'err-b'); }
     };
 
+    $('settings-save-btn').onclick = () => {
+      try {
+        const saved = saveUserSettings({
+          ordBaseUrl: $('set-ord-url').value,
+          esploraBaseUrl: $('set-esplora-url').value,
+          minerFeeRate: Number($('set-fee-rate').value),
+          customEntmootAddr: $('set-entmoot-addr').value,
+        });
+        syncSettingsInputsFromState();
+        renderSettingsPage();
+        renderSignetMinerUi();
+        showMsg('settings-msg', `Settings saved (Ord: ${saved.ordBaseUrl || 'Auto'}, Esplora: ${saved.esploraBaseUrl || 'Auto (/api)'}, Fee: ${saved.minerFeeRate} sat/vB).`, 'ok-b');
+      } catch (err) {
+        showMsg('settings-msg', err?.message || String(err), 'err-b');
+      }
+    };
+
+    $('settings-reset-btn').onclick = () => {
+      resetUserSettings();
+      syncSettingsInputsFromState();
+      renderSettingsPage();
+      renderSignetMinerUi();
+      showMsg('settings-msg', 'Reset endpoint & mining settings to inscribed defaults (your wallet keys were not touched).', 'ok-b');
+    };
+
+    $('settings-resync-btn').onclick = async () => {
+      showMsg('settings-msg', 'Resyncing chain from configured Ord endpoint and reconnecting Entmoot P2P...', 'ok-b');
+      try {
+        await Promise.allSettled([
+          syncFromOrd(),
+          connectEntmoot(),
+          ...(BOOT.network === 'signet' && !DEMO_MODE ? [refreshFuelWalletUtxos()] : []),
+        ]);
+        renderSettingsPage();
+        showMsg('settings-msg', 'Resync complete.', 'ok-b');
+      } catch (err) {
+        showMsg('settings-msg', `Resync error: ${err?.message || err}`, 'err-b');
+      }
+    };
+
+    $('settings-test-btn').onclick = async () => {
+      const btn = $('settings-test-btn');
+      btn.disabled = true;
+      try {
+        const draftOrd = normalizeSettingHttpUrl($('set-ord-url').value);
+        const draftEsp = normalizeSettingHttpUrl($('set-esplora-url').value);
+        if (draftOrd === null) throw new Error('Ord Viewer URL must be blank (Auto) or a valid http(s):// URL.');
+        if (draftEsp === null) throw new Error('Esplora API URL must be blank (Auto) or a valid http(s):// URL.');
+        const ordProbeUrl = draftOrd ? `${draftOrd}/r/blockheight` : '/r/blockheight';
+        const espProbeUrl = draftEsp ? `${draftEsp}/blocks/tip/height` : '/api/blocks/tip/height';
+        const probe = async (url) => {
+          const t0 = Date.now();
+          const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
+          const txt = (await r.text()).trim();
+          if (!r.ok) return { ok: false, detail: `HTTP ${r.status}` };
+          return { ok: true, detail: `#${txt.replace(/"/g, '')} (${Date.now() - t0}ms)` };
+        };
+        const [ordR, espR] = await Promise.all([
+          probe(ordProbeUrl).catch((e) => ({ ok: false, detail: e?.message || 'unreachable' })),
+          probe(espProbeUrl).catch((e) => ({ ok: false, detail: e?.message || 'unreachable' })),
+        ]);
+        const msg = `Ord (${draftOrd || 'Auto'}): ${ordR.ok ? 'OK ' + ordR.detail : 'ERR ' + ordR.detail} · Esplora (${draftEsp || '/api'}): ${espR.ok ? 'OK ' + espR.detail : 'ERR ' + espR.detail}`;
+        showMsg('settings-msg', msg, ordR.ok && espR.ok ? 'ok-b' : 'err-b');
+      } catch (err) {
+        showMsg('settings-msg', err?.message || String(err), 'err-b');
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    syncSettingsInputsFromState();
+    renderSettingsPage();
+
     renderXverseUi();
     if (getXverseProvider()) {
       trySilentReconnectXverse().catch(() => {});
@@ -7616,9 +8051,23 @@
         if (getXverseProvider()) trySilentReconnectXverse().catch(() => {});
       }, { once: true });
     }
-    window.addEventListener('storage', () => {
-      renderSignetMinerUi();
-      if (ordState) renderAll();
+    window.addEventListener('storage', (ev) => {
+      const k = ev?.key ?? null;
+      const scopePrefix = `eyezero:v1:${BOOT.network || 'demo'}:${BOOT.genesisId || 'demo'}:`;
+      if (k !== null && !k.startsWith(scopePrefix)) return;
+      const shortKey = k === null ? null : k.slice(scopePrefix.length);
+      const isWalletKey = shortKey === null || shortKey === 'sessionSk' || shortKey === 'fuelSk';
+      const isSettingsKey = shortKey === null || SETTINGS_STORAGE_KEYS.includes(shortKey);
+      if (isSettingsKey) {
+        Object.assign(userSettings, loadUserSettingsFromStorage());
+        signetMinerState.feeRate = userSettings.minerFeeRate;
+        syncSettingsInputsFromState();
+        renderSettingsPage();
+      }
+      if (isWalletKey || isSettingsKey) {
+        renderSignetMinerUi();
+        if (ordState) renderAll();
+      }
     });
     if (BOOT.network === 'signet' && !DEMO_MODE) {
       ensureFuelWallet();

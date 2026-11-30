@@ -18,6 +18,7 @@ import {
   bytesToHex,
   compareChainTips,
   computeBlockTradeStats,
+  computeGenesisTokenId,
   computeStateRoot,
   computeSwapId,
   computeTokenId,
@@ -1125,8 +1126,9 @@ describe('Signet production parameters and inscription build CLI', () => {
     const st = computeBlockTradeStats(prev, b4.txs, V1_TEST_PARAMS).get(tid);
     const tokPre = prev.tokens.get(tid);
     const tokPost = next.tokens.get(tid);
-    const expectedSettledSellGross = tokPre.realI0 + st.netBuyI0 - tokPost.realI0;
+    const expectedSettledSellGross = tokPre.realI0 + st.netBuyI0 + st.lpFeeI0 - tokPost.realI0;
     assert.equal(st.settledSellGrossI0, expectedSettledSellGross);
+    assert.ok(st.lpFeeI0 > 0n, 'expected positive auto-deepening LP fee on BUY+SELL batch');
     assert.equal(st.grossVolI0, buyAmt + expectedSettledSellGross);
     const expectedClear = Number(tokPre.virtualI0 + tokPre.realI0 + st.netBuyI0) / Number(tokPre.realTok + sellAmt);
     assert.equal(st.clearPrice, expectedClear);
@@ -1319,17 +1321,19 @@ describe('Signet production parameters and inscription build CLI', () => {
     assert.equal(getBalance(state, treasury.pk, I0_TOKEN_ID), 5n * UNIT);
 
     // 2. BUY 100 I0 with 25 bps (0.25%) referrer fee:
-    //    0.50 I0 treasury + 0.50 I0 creator + 0.25 I0 miner + 0.25 I0 referrer = 1.50 I0 total fee
+    //    0.30 I0 auto-LP + 0.35 I0 treasury + 0.35 I0 creator + 0.25 I0 miner + 0.25 I0 referrer = 1.50 I0 total fee
     const buyAmt = 100n * UNIT;
     const buySplit = splitTradeFee(buyAmt, hybridParams, 25n);
-    assert.equal(buySplit.protocolFee, (buyAmt * 50n) / 10_000n);
-    assert.equal(buySplit.creatorFee, (buyAmt * 50n) / 10_000n);
+    assert.equal(buySplit.lpFee, (buyAmt * 30n) / 10_000n);
+    assert.equal(buySplit.protocolFee, (buyAmt * 35n) / 10_000n);
+    assert.equal(buySplit.creatorFee, (buyAmt * 35n) / 10_000n);
     assert.equal(buySplit.minerFee, (buyAmt * 25n) / 10_000n);
     assert.equal(buySplit.referrerFee, (buyAmt * 25n) / 10_000n);
     assert.equal(buySplit.totalFee, (buyAmt * 150n) / 10_000n);
 
     const creatorBefore = getBalance(state, creator.pk, I0_TOKEN_ID);
     const treasuryBefore = getBalance(state, treasury.pk, I0_TOKEN_ID);
+    const realI0Before = state.tokens.get(tokId).realI0;
     const buyTx = signTx(state.chainId, {
       type: 'BUY', from: trader.pk, tokenId: tokId, i0In: buyAmt.toString(), minTokOut: '1',
       referrer: referrer.pk, refFeeBps: 25, nonce: 1, fee: '0',
@@ -1338,6 +1342,7 @@ describe('Signet production parameters and inscription build CLI', () => {
     assert.equal(getBalance(state, treasury.pk, I0_TOKEN_ID) - treasuryBefore, buySplit.protocolFee);
     assert.equal(getBalance(state, creator.pk, I0_TOKEN_ID) - creatorBefore, buySplit.creatorFee);
     assert.equal(getBalance(state, referrer.pk, I0_TOKEN_ID), buySplit.referrerFee);
+    assert.equal(state.tokens.get(tokId).realI0 - realI0Before, buySplit.netI0 + buySplit.lpFee);
 
     // 3. SELL half of trader's tokens with 50 bps (0.50% max) referrer fee
     const traderTok = getBalance(state, trader.pk, tokId);
@@ -1383,8 +1388,9 @@ describe('Signet production parameters and inscription build CLI', () => {
     //     rejects non-canonical uppercase treasury at configuration boundary,
     //     and computeBlockTradeStats rejects malformed SELL referral fields consistently with settlement!
     const sched = getFeeSchedule(hybridParams, 25n);
-    assert.equal(sched.protocolBps, 50n);
-    assert.equal(sched.creatorBps, 50n);
+    assert.equal(sched.lpBps, 30n);
+    assert.equal(sched.protocolBps, 35n);
+    assert.equal(sched.creatorBps, 35n);
     assert.equal(sched.minerBps, 25n);
     assert.equal(sched.referrerBps, 25n);
     assert.equal(sched.totalTradeBps, 150n);
@@ -1625,8 +1631,9 @@ describe('Signet production parameters and inscription build CLI', () => {
       checkpointRewardNum: 2n,
       checkpointRewardDen: 1n,
       launchFee: 20n * UNIT,
-      protocolFeeBps: 40n,
-      creatorFeeBps: 40n,
+      lpFeeBps: 20n,
+      protocolFeeBps: 30n,
+      creatorFeeBps: 30n,
       tradeFeeBps: 100n,
       maxReferrerFeeBps: 25n,
       protocolTreasuryPubkey: treasury.pk,
@@ -2082,6 +2089,7 @@ describe('Signet production parameters and inscription build CLI', () => {
         launchFee: BigInt(randInt(0, 1000)) * UNIT,
         launchProtocolFeeBps: BigInt(randInt(0, 10_000)),
         tradeFeeBps,
+        lpFeeBps: 0n,
         protocolFeeBps,
         creatorFeeBps,
         maxReferrerFeeBps,
@@ -2097,7 +2105,7 @@ describe('Signet production parameters and inscription build CLI', () => {
       const lf = splitLaunchFee(decoded);
       assert.equal(lf.protocolFee + lf.minerFee, lf.totalFee);
       const tf = splitTradeFee(100n * UNIT, decoded, maxReferrerFeeBps);
-      assert.equal(tf.protocolFee + tf.creatorFee + tf.minerFee + tf.referrerFee, tf.totalFee);
+      assert.equal(tf.lpFee + tf.protocolFee + tf.creatorFee + tf.minerFee + tf.referrerFee, tf.totalFee);
     }
 
     // Explicit lower & upper boundary table + 150 distinct mutated generated documents MUST fail closed
@@ -2118,7 +2126,12 @@ describe('Signet production parameters and inscription build CLI', () => {
       ['powMinBits upper bound (256)', (m) => { m.consensus.powMinBits = 256; }],
       ['retargetClampNum lower bound (1)', (m) => { m.consensus.retargetClampNum = 1; }],
       ['btcRefMaxLag upper bound (145)', (m) => { m.consensus.btcRefMaxLag = 145; }],
-      ['protocol+creator > tradeFeeBps', (m) => { m.fees.protocolFeeBps = 100; m.fees.creatorFeeBps = 50; m.fees.tradeFeeBps = 125; }],
+      ['lp+protocol+creator > tradeFeeBps', (m) => { m.fees.lpFeeBps = 30; m.fees.protocolFeeBps = 50; m.fees.creatorFeeBps = 50; m.fees.tradeFeeBps = 125; }],
+      ['lpFeeBps negative', (m) => { m.fees.lpFeeBps = -1; }],
+      ['genesisTokens non-array', (m) => { m.genesisTokens = {}; }],
+      ['genesisTokens duplicate ticker', (m) => { m.genesisTokens.push({ ...m.genesisTokens[0] }); }],
+      ['genesisTokens HTML-unsafe name', (m) => { m.genesisTokens[0].name = '<script>'; }],
+      ['genesisTokens bad creator pubkey', (m) => { m.genesisTokens[0].creator = 'ff'.repeat(32); }],
       ['tradeFeeBps+maxReferrerFeeBps >= bpsDenom', (m) => { m.fees.tradeFeeBps = 9500; m.fees.maxReferrerFeeBps = 500; }],
       ['maxReferrerFeeBps upper bound (1001)', (m) => { m.fees.maxReferrerFeeBps = 1001; }],
       ['bpsDenom != 10000', (m) => { m.fees.bpsDenom = 1000; }],
@@ -2139,5 +2152,80 @@ describe('Signet production parameters and inscription build CLI', () => {
       mutate(m);
       assert.throws(() => parseGenesisDoc(m), `Mutated generated doc #${i} must fail closed`);
     }
+  });
+
+  it('Genesis-hardcoded EYE0 seeds at height 0 with 0.65% auto-LP, checkpoint round-trip, and permanent realI0 growth across buy/sell round-trips', () => {
+    const miner = keyFor(107);
+    const alice = keyFor(108);
+    const treasury = keyFor(109);
+    const params = Object.freeze({
+      ...V1_TEST_PARAMS,
+      checkpointInterval: 4,
+      protocolTreasuryPubkey: treasury.pk,
+    });
+
+    // 1. Height 0 already contains flagship EYE0 with creator=null, realI0=0, realTok=initialTokSupply, and exact conservation
+    let state = createGenesisState(GENESIS_ID, params, GENESIS_BTC_H);
+    const eye0Id = computeGenesisTokenId(state.chainId, 'EYE0');
+    assert.equal(state.tokens.has(eye0Id), true, 'Genesis state must seed EYE0 at height 0');
+    const eye0At0 = state.tokens.get(eye0Id);
+    assert.equal(eye0At0.ticker, 'EYE0');
+    assert.equal(eye0At0.creator, null);
+    assert.equal(eye0At0.realI0, 0n);
+    assert.equal(eye0At0.realTok, params.initialTokSupply);
+    assertStateConservation(state, params);
+
+    // 2. Fund Alice via Block #1 -> Block #2
+    state = mineBlock(state, { miner: miner.pk, btcHeight: GENESIS_BTC_H + 1, params }).next;
+    state = mineBlock(state, {
+      miner: miner.pk,
+      btcHeight: GENESIS_BTC_H + 2,
+      params,
+      txs: [
+        signTx(state.chainId, { type: 'TRANSFER', from: miner.pk, to: alice.pk, tokenId: I0_TOKEN_ID, amount: (500n * UNIT).toString(), nonce: 1, fee: '0' }, miner.sk),
+      ],
+    }).next;
+
+    // 3. BUY 100 I0 of Genesis EYE0 in Block #3: 0.65% (lpFeeBps 30 + creatorFeeBps 35) stays in EYE0's realI0!
+    const buyAmt = 100n * UNIT;
+    const buySplit = splitTradeFee(buyAmt, params, 0n, { creatorIsNull: true });
+    assert.equal(buySplit.creatorFee, 0n);
+    assert.equal(buySplit.lpFee, (buyAmt * 65n) / 10_000n);
+    assert.equal(buySplit.protocolFee, (buyAmt * 35n) / 10_000n);
+    assert.equal(buySplit.minerFee, (buyAmt * 25n) / 10_000n);
+
+    const buyTx = signTx(state.chainId, {
+      type: 'BUY', from: alice.pk, tokenId: eye0Id, i0In: buyAmt.toString(), minTokOut: '1', nonce: 1, fee: '0',
+    }, alice.sk);
+    state = mineBlock(state, { miner: miner.pk, btcHeight: GENESIS_BTC_H + 3, params, txs: [buyTx] }).next;
+    assert.equal(state.tokens.get(eye0Id).realI0, buySplit.netI0 + buySplit.lpFee);
+    assertStateConservation(state, params);
+
+    // 4. SELL 100% of Alice's EYE0 back in checkpoint Block #4:
+    //    realI0 MUST remain strictly positive (permanent auto-LP growth) AND checkpoint must round-trip creator=null!
+    const aliceEye0 = getBalance(state, alice.pk, eye0Id);
+    assert.ok(aliceEye0 > 0n);
+    const sellTx = signTx(state.chainId, {
+      type: 'SELL', from: alice.pk, tokenId: eye0Id, tokIn: aliceEye0.toString(), minI0Out: '1', nonce: 2, fee: '0',
+    }, alice.sk);
+    const { block: b4, next: afterSell } = mineBlock(state, { miner: miner.pk, btcHeight: GENESIS_BTC_H + 4, params, txs: [sellTx] });
+    assert.equal(getBalance(afterSell, alice.pk, eye0Id), 0n);
+    assert.ok(afterSell.tokens.get(eye0Id).realI0 >= buySplit.lpFee, 'Permanent auto-LP floor must survive 100% sell-off');
+    assertStateConservation(afterSell, params);
+
+    // Verify mandatory checkpoint Block #4 preserves creator: null and exact stateRoot
+    assert.ok(b4.checkpoint, 'Block #4 must include mandatory checkpoint');
+    const restored = importCheckpoint(b4.checkpoint, { expectedStateRoot: b4.stateRoot, tipId: b4.id });
+    assert.equal(restored.tokens.get(eye0Id).creator, null);
+    assert.equal(restored.tokens.get(eye0Id).realI0, afterSell.tokens.get(eye0Id).realI0);
+    assert.equal(computeStateRoot(restored, params), b4.stateRoot);
+
+    // Legacy v1 Genesis without lpFeeBps/genesisTokens still parses cleanly with lpFeeBps=0n and genesisTokens=[]
+    const legacyDoc = buildGenesisDoc('signet', V1_SIGNET_PARAMS);
+    delete legacyDoc.fees.lpFeeBps;
+    delete legacyDoc.genesisTokens;
+    const legacyParsed = parseGenesisDoc(legacyDoc, { expectedNetwork: 'signet' });
+    assert.equal(legacyParsed.params.lpFeeBps, 0n);
+    assert.equal(legacyParsed.params.genesisTokens.length, 0);
   });
 });

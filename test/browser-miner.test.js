@@ -158,6 +158,10 @@ function loadUiMinerHarness(overrides = {}) {
     setInterval,
     clearInterval,
     Date,
+    URL,
+    Blob: globalThis.Blob,
+    atob: globalThis.atob,
+    Object,
     Uint8Array,
     BigInt,
     Number,
@@ -200,6 +204,7 @@ function loadUiMinerHarness(overrides = {}) {
     }),
     renderAll: () => {},
     renderXverseUi: () => {},
+    setPage: () => {},
     findVerifiedFillForHtlc: () => null,
     activeState: () => ctx.ordState,
     ...overrides,
@@ -224,6 +229,15 @@ function loadUiMinerHarness(overrides = {}) {
       persistSet,
       persistRemove,
       isKeyPersisted,
+      userSettings,
+      saveUserSettings,
+      resetUserSettings,
+      ordUrl,
+      ordDisplayOrigin,
+      esploraUrl,
+      normalizeSettingHttpUrl,
+      normalizeSettingFeeRate,
+      normalizeSettingEntmootAddr,
       refreshFuelWalletUtxos,
       selectFuelUtxosForTarget,
       waitForCommitVisibleOnRelay,
@@ -2232,5 +2246,480 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert(fwSandbox && fwSandbox.address.startsWith('tb1p'), 'Sandbox fallback must still derive in-memory Fuel wallet');
     assert.equal(hSandbox.persistSet('sessionSk', '55'.repeat(32)), false);
     assert.equal(await hSandbox.trySilentReconnectXverse(), false);
+  });
+
+  it('Settings endpoint routing, validation (250-case seeded fuzz), reset-without-wiping-keys, custom Fuel funding, and CLI download URL', async () => {
+    const genesisId = `${'44'.repeat(32)}i0`;
+    const minerId = `${'55'.repeat(32)}i0`;
+    const store = new Map();
+    const mockLs = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); },
+    };
+
+    const h = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId, minerId, minerPath: `/content/${minerId}` },
+      localStorage: mockLs,
+      window: { self: null, top: null, location: { hostname: 'eyezero-signet.themartian.app', protocol: 'https:', origin: 'https://eyezero-signet.themartian.app' } },
+    });
+
+    // Save private keys first so we can prove resetUserSettings NEVER touches them
+    const sw = h.createSessionWallet();
+    const fw = h.ensureFuelWallet();
+    assert.equal(h.isKeyPersisted('sessionSk', sw.sk), true);
+    assert.equal(h.isKeyPersisted('fuelSk', fw.privHex), true);
+
+    // Default routing: relative /content & /r, /api for Esplora, current origin for display
+    assert.equal(h.ordUrl(`/content/${minerId}`), `/content/${minerId}`);
+    assert.equal(h.esploraUrl('/tx'), '/api/tx');
+    assert.equal(h.ordDisplayOrigin(), 'https://eyezero-signet.themartian.app');
+
+    // Saving custom ordinals.com + mempool.space + feeRate=5 + real Ed25519 WebRTC-direct multiaddr routes fetches and persists across reload!
+    const validCerthash = Buffer.concat([Buffer.from([18, 32]), Buffer.alloc(32, 0xab)]).toString('base64url');
+    const b58Alpha = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+    const encodeB58 = (buf) => {
+      let n = 0n;
+      for (const b of buf) n = (n << 8n) + BigInt(b);
+      let s = '';
+      while (n > 0n) { s = b58Alpha[Number(n % 58n)] + s; n /= 58n; }
+      for (let i = 0; i < buf.length && buf[i] === 0; i++) s = '1' + s;
+      return s;
+    };
+    const validEd25519PeerId = encodeB58(Buffer.concat([Buffer.from([0x00, 0x24, 0x08, 0x01, 0x12, 0x20]), Buffer.alloc(32, 0x55)]));
+    const validEntmootAddr = `/ip4/203.0.113.10/udp/9090/webrtc-direct/certhash/u${validCerthash}/p2p/${validEd25519PeerId}`;
+    const validMixedIpv6Addr = `/ip6/::ffff:192.0.2.1/udp/9090/webrtc-direct/certhash/u${validCerthash}/p2p/${validEd25519PeerId}`;
+    assert.equal(h.normalizeSettingEntmootAddr(validMixedIpv6Addr), validMixedIpv6Addr, 'Valid mixed IPv6 multiaddr must be accepted');
+    // Reject non-entmoot-lite formats (/dns4, wss://), invalid IPv4 octets, invalid Base58 ('0'), and bogus short zero peer ID ('11111111')
+    assert.equal(h.normalizeSettingEntmootAddr(`/dns4/relay.example.com/tcp/443/wss/p2p/${validEd25519PeerId}`), null);
+    assert.equal(h.normalizeSettingEntmootAddr('wss://relay.example.com'), null);
+    assert.equal(h.normalizeSettingEntmootAddr(`/ip4/999.999.999.999/udp/9090/webrtc-direct/certhash/u${validCerthash}/p2p/${validEd25519PeerId}`), null);
+    assert.equal(h.normalizeSettingEntmootAddr(`/ip4/203.0.113.10/udp/9090/webrtc-direct/certhash/u${validCerthash}/p2p/0`), null);
+    assert.equal(h.normalizeSettingEntmootAddr(`/ip4/203.0.113.10/udp/9090/webrtc-direct/certhash/u${validCerthash}/p2p/11111111`), null);
+    assert.throws(() => h.saveUserSettings({ customEntmootAddr: 'wss://relay.example.com' }), /WebRTC-direct/);
+
+    const saved = h.saveUserSettings({
+      ordBaseUrl: 'https://ordinals.com/',
+      esploraBaseUrl: 'https://mempool.space/signet/api/',
+      minerFeeRate: 5,
+      customEntmootAddr: validEntmootAddr,
+    });
+    assert.equal(saved.persisted, true);
+    assert.equal(saved.ordBaseUrl, 'https://ordinals.com');
+    assert.equal(saved.esploraBaseUrl, 'https://mempool.space/signet/api');
+    assert.equal(saved.minerFeeRate, 5);
+    assert.equal(saved.customEntmootAddr, validEntmootAddr);
+    assert.equal(h.ordUrl(`/content/${minerId}`), `https://ordinals.com/content/${minerId}`);
+    assert.equal(h.esploraUrl('/address/tb1pfoo/utxo'), 'https://mempool.space/signet/api/address/tb1pfoo/utxo');
+    assert.equal(h.signetMinerState.feeRate, 5);
+
+    // Reload restores Settings AND CLI one-liner uses --compressed + shell-quoted args (verified via bash -n even with parens in URL!)
+    const h2 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId, minerId, minerPath: `/content/${minerId}` },
+      localStorage: mockLs,
+      window: { self: null, top: null, location: { hostname: 'eyezero-signet.themartian.app', protocol: 'https:', origin: 'https://eyezero-signet.themartian.app' } },
+    });
+    assert.equal(h2.userSettings.ordBaseUrl, 'https://ordinals.com');
+    assert.equal(h2.userSettings.esploraBaseUrl, 'https://mempool.space/signet/api');
+    assert.equal(h2.signetMinerState.feeRate, 5);
+    h2.ensureFuelWallet();
+    h2.renderSignetMinerUi();
+    const logCardJson = JSON.stringify(h2.domNodes['mine-log-card'].children);
+    assert(logCardJson.includes(`--compressed --globoff 'https://ordinals.com/content/${minerId}'`), 'CLI one-liner must include --compressed --globoff and quoted URL');
+    assert(logCardJson.includes(`--esplora-url 'https://mempool.space/signet/api'`), 'CLI one-liner must include quoted custom Esplora URL');
+    assert(logCardJson.includes(`--fee-rate '5'`), 'CLI one-liner must include quoted custom fee rate');
+    assert(logCardJson.includes('Download eyezero-miner.mjs'), 'Mining page must expose Download eyezero-miner.mjs button');
+
+    // On stock Ord host (ordinals.com) OR loopback (http://127.0.0.1:8080, which may be stock ord with stock CSP!),
+    // browser esploraUrl/ordUrl MUST stay same-origin so stock Ord CSP never breaks browser requests!
+    for (const loc of [
+      { hostname: 'ordinals.com', protocol: 'https:', origin: 'https://ordinals.com' },
+      { hostname: '127.0.0.1', protocol: 'http:', origin: 'http://127.0.0.1:8080' },
+    ]) {
+      const hOrd = loadUiMinerHarness({
+        BOOT: { network: 'signet', genesisId, minerId, minerPath: `/content/${minerId}` },
+        localStorage: mockLs,
+        window: { self: null, top: null, location: loc },
+      });
+      assert.equal(hOrd.esploraUrl('/tx'), '/api/tx', `${loc.origin} must keep browser Esplora fetches same-origin`);
+      assert.equal(hOrd.ordUrl(`/content/${minerId}`), `/content/${minerId}`, `${loc.origin} must keep browser Ord fetches same-origin`);
+    }
+
+    // URL path with parentheses must produce valid shell syntax (bash -n)
+    const { execFileSync } = await import('node:child_process');
+    h2.saveUserSettings({ ordBaseUrl: 'https://ordinals.com/mirror(1)' });
+    h2.renderSignetMinerUi();
+    const extractCodeBox = (node) => {
+      if (!node || typeof node !== 'object') return null;
+      if (node.attrs?.id === 'cli-miner-cmd') return String(node.kids?.[0] || '');
+      if (Array.isArray(node.kids)) {
+        for (const k of node.kids) { const r = extractCodeBox(k); if (r) return r; }
+      }
+      return null;
+    };
+    const parenCmd = extractCodeBox({ kids: h2.domNodes['mine-log-card'].children });
+    assert(parenCmd && parenCmd.includes('--compressed'), 'Expected generated cli-miner-cmd');
+    execFileSync('bash', ['-n', '-c', parenCmd], { stdio: 'pipe' });
+
+    // Custom Fuel funding input renders alongside presets and rejects invalid amounts cleanly
+    const fuelCardKids = h2.domNodes['mine-fuel-card'].children[1].kids;
+    const topUpRow = fuelCardKids[1].kids;
+    const customInput = topUpRow.find((n) => n?.attrs?.id === 'fuel-custom-sats');
+    const customBtn = topUpRow.find((n) => n?.attrs?.id === 'fuel-custom-btn');
+    assert(customInput && customBtn, 'Fuel card must include custom sats input and Fund button');
+    h2.fuelWalletState.customTopUpDraft = '500';
+    customBtn.attrs.onclick();
+    assert(h2.msgs.some((m) => m.cls === 'err-b' && m.msg.includes('2,000')), 'Custom Fuel top-up < 2,000 sats must be rejected');
+
+    // Resetting settings clears ONLY settings keys and preserves sessionSk + fuelSk!
+    const resetRes = h2.resetUserSettings();
+    assert.equal(resetRes.cleared, true);
+    assert.equal(h2.userSettings.ordBaseUrl, '');
+    assert.equal(h2.userSettings.esploraBaseUrl, '');
+    assert.equal(h2.userSettings.minerFeeRate, 2);
+    assert.equal(h2.isKeyPersisted('sessionSk', sw.sk), true, 'Reset settings must NEVER delete sessionSk');
+    assert.equal(h2.isKeyPersisted('fuelSk', fw.privHex), true, 'Reset settings must NEVER delete fuelSk');
+
+    // Quota/storage denial accurately reports persisted: false and cleared: false
+    const denyingLs = {
+      getItem: () => null,
+      setItem: () => { throw new Error('QuotaExceededError'); },
+      removeItem: () => { throw new Error('SecurityError'); },
+    };
+    const hDeny = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId, minerId },
+      localStorage: denyingLs,
+      window: { self: null, top: null, location: { hostname: 'eyezero-signet.themartian.app', protocol: 'https:', origin: 'https://eyezero-signet.themartian.app' } },
+    });
+    assert.equal(hDeny.saveUserSettings({ ordBaseUrl: 'https://ordinals.com' }).persisted, false);
+    assert.equal(hDeny.resetUserSettings().cleared, false);
+
+    // Deterministic 250-case seeded fuzzing of settings URL / fee / relay validators (rejects queries, fragments, bad schemes, creds)
+    let seed = 0x51a7c0de;
+    const nextRand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed; };
+    const badSchemes = [
+      'javascript:alert(1)',
+      'data:text/html,hi',
+      'file:///etc/passwd',
+      'ftp://example.com',
+      'https://user:pass@ordinals.com',
+      'http://admin@127.0.0.1:8080',
+      'https://ordinals.com/api?foo=bar',
+      'https://ordinals.com/api#frag',
+      'https://ordinals.com/?',
+      'https://ordinals.com/#',
+      'not a url',
+    ];
+    for (const bad of badSchemes) {
+      assert.equal(h2.normalizeSettingHttpUrl(bad), null, `Must reject unsafe/query/fragment URL ${bad}`);
+      assert.throws(() => h2.saveUserSettings({ ordBaseUrl: bad }), /Ord Viewer URL/);
+      assert.throws(() => h2.saveUserSettings({ esploraBaseUrl: bad }), /Esplora/);
+    }
+    for (let i = 0; i < 250; i++) {
+      const r = nextRand();
+      const rawUrl = r % 3 === 0
+        ? `https://node-${r % 999}.example.org:${1000 + (r % 8000)}/api/${'x'.repeat(r % 12)}///`
+        : r % 3 === 1
+          ? `${badSchemes[r % badSchemes.length]}#${r}`
+          : '';
+      const out = h2.normalizeSettingHttpUrl(rawUrl);
+      if (out !== null && out !== '') {
+        assert(out.startsWith('http://') || out.startsWith('https://'));
+        assert(!out.endsWith('/'));
+      }
+      const feeIn = (r % 120) - 20;
+      const feeOut = h2.normalizeSettingFeeRate(feeIn, 2);
+      assert(Number.isInteger(feeOut) && feeOut >= 1 && feeOut <= 50);
+    }
+  });
+
+  it('standalone zero-dependency eyezero-miner.mjs parses args, syncs Ord, mines vanity block with 0600 recovery, and bundles standalone', async () => {
+    const standalone = await import('../miner/src/standalone.mjs');
+    const { execFileSync } = await import('node:child_process');
+    const { mkdtempSync, readFileSync: readFs, rmSync, statSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'eyezero-standalone-test-'));
+    try {
+      const genesisId = `${'66'.repeat(32)}i0`;
+      const minerPk = E.getPublicKeyHex('22'.repeat(32));
+      const genParams = Object.freeze({ ...E.V1_TEST_PARAMS, powMinBits: 8 });
+      const genDoc = E.buildGenesisDoc('signet', genParams);
+
+      // 1. CLI arg validation (rejects bad schemes, query/fragment URLs, bad fee rate, missing genesis/pubkey)
+      const parsed = standalone.parseStandaloneArgs([
+        '--network', 'signet',
+        '--genesis', genesisId,
+        '--ord-url', 'https://ordinals.com/',
+        '--esplora-url', 'https://mempool.space/signet/api/',
+        '--miner-pubkey', minerPk,
+        '--fee-rate', '3',
+        '--poll-ms', '1000',
+        '--once',
+      ]);
+      assert.equal(parsed.ordUrl, 'https://ordinals.com');
+      assert.equal(parsed.esploraUrl, 'https://mempool.space/signet/api');
+      assert.equal(parsed.feeRate, 3);
+      assert.throws(() => standalone.parseStandaloneArgs(['--ord-url', 'javascript:alert(1)', '--genesis', genesisId, '--status']), /http: or https:/);
+      assert.throws(() => standalone.parseStandaloneArgs(['--ord-url', 'https://ordinals.com/api?x=1', '--genesis', genesisId, '--status']), /query/);
+      assert.throws(() => standalone.parseStandaloneArgs(['--esplora-url', 'https://mempool.space/signet/api#frag', '--genesis', genesisId, '--status']), /fragment/);
+      assert.throws(() => standalone.parseStandaloneArgs(['--fee-rate', '999', '--genesis', genesisId, '--status']), /fee-rate/);
+
+      // 2. Fuel wallet separates reveal postage vault from Fuel address & requires confirmed UTXOs
+      const fuel = standalone.loadOrCreateFuelWallet({ network: 'signet', dataDir: tmpDir });
+      assert(fuel.address.startsWith('tb1p'), 'Auto-generated Signet fuel wallet must be tb1p...');
+      assert(fuel.inscriptionAddress.startsWith('tb1p') && fuel.inscriptionAddress !== fuel.address, 'Reveal vault address must be separate from Fuel address');
+      assert.equal(statSync(fuel.sourcePath).mode & 0o777, 0o600, 'Fuel key file must be chmod 0600');
+      const fuelReloaded = standalone.loadOrCreateFuelWallet({ network: 'signet', dataDir: tmpDir });
+      assert.equal(fuelReloaded.address, fuel.address, 'Fuel wallet must reload identically from dataDir');
+      assert.equal(fuelReloaded.inscriptionAddress, fuel.inscriptionAddress, 'Vault address must reload identically');
+      assert.throws(
+        () => standalone.loadOrCreateFuelWallet({ network: 'signet', dataDir: tmpDir, ordinalsAddress: fuel.address }),
+        /distinct from the Fuel address/,
+      );
+
+      // Pending-only Fuel wallet is rejected by default (requireConfirmed: true)
+      const pendingOnlySel = standalone.selectFuelUtxos(
+        [{ txid: 'bb'.repeat(32), vout: 0, value: 50_000n, confirmed: false }],
+        2000n,
+        2,
+      );
+      assert.equal(pendingOnlySel.inputs, null, 'Unconfirmed-only Fuel UTXOs must not be spent');
+      assert.equal(pendingOnlySel.unconfirmedSats, 50_000n);
+
+      // Build a real BIP-341 Taproot Genesis envelope so Esplora verification passes!
+      const genesisPriv = E.hexToBytes('33'.repeat(32));
+      const genesisBytes = E.utf8ToBytes(JSON.stringify(genDoc));
+      const genesisCommit = standalone.deriveStandaloneCommitOutput(genesisPriv, genesisBytes, 'signet', 'application/json');
+      const genesisTxid = genesisId.slice(0, 64);
+      const genesisBlockHash = '11'.repeat(32);
+      const activeTipHash = '22'.repeat(32);
+      const genesisEsploraTx = {
+        txid: genesisTxid,
+        status: { confirmed: true, block_height: 333100, block_hash: genesisBlockHash },
+        vin: [{
+          prevout: { scriptpubkey: genesisCommit.commitSpkHex },
+          witness: ['00'.repeat(64), E.bytesToHex(genesisCommit.tapscript), E.bytesToHex(genesisCommit.controlBlock)],
+        }],
+      };
+
+      // Rejects unconfirmed Genesis (height: null) — never treats null as height 0!
+      await assert.rejects(
+        () => standalone.syncChainFromOrd({
+          ordUrl: parsed.ordUrl,
+          esploraUrl: parsed.esploraUrl,
+          genesisId,
+          network: 'signet',
+          fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
+            if (u.endsWith(`/r/inscription/${genesisId}`)) return new Response(JSON.stringify({ id: genesisId, number: 1, height: null }), { status: 200 });
+            if (u.endsWith(`/tx/${genesisTxid}`)) return new Response(JSON.stringify({ txid: genesisTxid, status: { confirmed: false } }), { status: 200 });
+            return new Response('not found', { status: 404 });
+          },
+        }),
+        /not confirmed|unconfirmed/i,
+      );
+
+      // Rejects Esplora mismatched txid or txid absent from active block txids!
+      await assert.rejects(
+        () => standalone.syncChainFromOrd({
+          ordUrl: parsed.ordUrl,
+          esploraUrl: parsed.esploraUrl,
+          genesisId,
+          network: 'signet',
+          fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
+            if (u.endsWith(`/r/inscription/${genesisId}`)) return new Response(JSON.stringify({ id: genesisId, number: 1, height: 333100 }), { status: 200 });
+            if (u.endsWith(`/tx/${genesisTxid}`)) return new Response(JSON.stringify({ ...genesisEsploraTx, txid: 'ff'.repeat(32) }), { status: 200 });
+            return new Response('not found', { status: 404 });
+          },
+        }),
+        /mismatched txid/,
+      );
+      await assert.rejects(
+        () => standalone.syncChainFromOrd({
+          ordUrl: parsed.ordUrl,
+          esploraUrl: parsed.esploraUrl,
+          genesisId,
+          network: 'signet',
+          fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
+            if (u.endsWith(`/r/inscription/${genesisId}`)) return new Response(JSON.stringify({ id: genesisId, number: 1, height: 333100 }), { status: 200 });
+            if (u.endsWith(`/tx/${genesisTxid}`)) return new Response(JSON.stringify(genesisEsploraTx), { status: 200 });
+            if (u.endsWith('/block-height/333100')) return new Response(genesisBlockHash, { status: 200 });
+            if (u.endsWith(`/block/${genesisBlockHash}/txids`)) return new Response(JSON.stringify(['ee'.repeat(32)]), { status: 200 });
+            return new Response('not found', { status: 404 });
+          },
+        }),
+        /not included in active block/,
+      );
+
+      // assertFreshAnchor rejects same-height Ord reorg, active Esplora reorg (even while Ord is stale!), AND expired confirmation window!
+      await assert.rejects(
+        () => standalone.assertFreshAnchor(parsed.ordUrl, { h: 333200, hash: activeTipHash }, 6, {
+          esploraUrl: parsed.esploraUrl,
+          fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
+            if (u.endsWith('/r/blockhash/333200')) return new Response(JSON.stringify(activeTipHash), { status: 200 });
+            if (u.endsWith('/blocks/tip/height')) return new Response('333200', { status: 200 });
+            if (u.endsWith('/block-height/333200')) return new Response('99'.repeat(32), { status: 200 });
+            return new Response('not found', { status: 404 });
+          },
+        }),
+        /reorged on Esplora/,
+      );
+      await assert.rejects(
+        () => standalone.assertFreshAnchor(parsed.ordUrl, { h: 333194, hash: activeTipHash }, 6, {
+          esploraUrl: parsed.esploraUrl,
+          fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
+            if (u.endsWith('/r/blockhash/333194')) return new Response(JSON.stringify(activeTipHash), { status: 200 });
+            if (u.endsWith('/blocks/tip/height')) return new Response('333200', { status: 200 });
+            if (u.endsWith('/block-height/333194')) return new Response(activeTipHash, { status: 200 });
+            return new Response('not found', { status: 404 });
+          },
+        }),
+        /cannot confirm within btcRefMaxLag/,
+      );
+
+      const computeRawSegwitTxid = (rawHex) => {
+        const b = Buffer.from(rawHex, 'hex');
+        let off = 0;
+        const readVi = () => {
+          const v = b[off++];
+          if (v < 0xfd) return v;
+          if (v === 0xfd) { const n = b.readUInt16LE(off); off += 2; return n; }
+          const n = b.readUInt32LE(off); off += 4; return n;
+        };
+        const version = b.subarray(0, 4); off = 4;
+        const hasWitness = b[off] === 0 && b[off + 1] === 1;
+        if (hasWitness) off += 2;
+        const bodyStart = off;
+        const vin = readVi();
+        for (let i = 0; i < vin; i++) { off += 36; const sl = readVi(); off += sl + 4; }
+        const vout = readVi();
+        for (let i = 0; i < vout; i++) { off += 8; const sl = readVi(); off += sl; }
+        const bodyEnd = off;
+        const lockTime = b.subarray(b.length - 4);
+        return doubleSha256ReversedHex(Buffer.concat([version, b.subarray(bodyStart, bodyEnd), lockTime]));
+      };
+
+      const broadcasted = [];
+      const confirmedBlockHash333201 = '33'.repeat(32);
+      const txById = new Map([[genesisTxid, genesisEsploraTx]]);
+      let ordLagMode = '404';
+      const mockFetch = async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
+        if (u.endsWith('/blocks/tip/height')) return new Response('333200', { status: 200 });
+        if (u.endsWith('/r/blockhash/333200') || u.endsWith('/block-height/333200')) return new Response(u.includes('/r/') ? JSON.stringify(activeTipHash) : activeTipHash, { status: 200 });
+        if (u.endsWith('/block-height/333100')) return new Response(genesisBlockHash, { status: 200 });
+        if (u.endsWith('/block-height/333201')) return new Response(confirmedBlockHash333201, { status: 200 });
+        if (u.endsWith(`/block/${genesisBlockHash}/txids`)) return new Response(JSON.stringify([genesisTxid]), { status: 200 });
+        if (u.endsWith(`/block/${confirmedBlockHash333201}/txids`)) {
+          return new Response(JSON.stringify(broadcasted.map((b) => b.txid)), { status: 200 });
+        }
+        if (u.endsWith(`/r/inscription/${genesisId}`)) return new Response(JSON.stringify({ id: genesisId, number: 1, height: 333100 }), { status: 200 });
+        if (u.includes('/r/inscription/')) {
+          if (ordLagMode === 'timeout') {
+            const tErr = new Error('The operation was aborted due to timeout');
+            tErr.name = 'TimeoutError';
+            throw tErr;
+          }
+          if (ordLagMode === 'reset') {
+            throw new TypeError('fetch failed: ECONNRESET');
+          }
+          return new Response('not found', { status: 404 });
+        }
+        for (const [tid, txObj] of txById.entries()) {
+          if (u.endsWith(`/tx/${tid}`)) return new Response(JSON.stringify(txObj), { status: 200 });
+        }
+        if (u.endsWith(`/address/${fuel.address}/utxo`)) {
+          return new Response(JSON.stringify([{ txid: 'aa'.repeat(32), vout: 0, value: 50_000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (u.endsWith('/tx') && init.method === 'POST') {
+          const hex = String(init.body || '');
+          const txid = computeRawSegwitTxid(hex);
+          broadcasted.push({ txid, hex });
+          if (broadcasted.length === 2) {
+            // Serve the confirmed reveal tx on Esplora so ONLY Ord is lagging!
+            const rev = parseSingleInputSegwitTx(hex);
+            const commitBuf = Buffer.from(broadcasted[0].hex, 'hex');
+            let o = 4;
+            if (commitBuf[o] === 0 && commitBuf[o + 1] === 1) o += 2;
+            const vi = () => commitBuf[o++];
+            const vinC = vi();
+            for (let i = 0; i < vinC; i++) { o += 36; const sl = vi(); o += sl + 4; }
+            vi(); // voutCount
+            o += 8; // value
+            const spkLen = vi();
+            const commitSpkHex = commitBuf.subarray(o, o + spkLen).toString('hex');
+            txById.set(txid, {
+              txid,
+              status: { confirmed: true, block_height: 333201, block_hash: confirmedBlockHash333201 },
+              vin: [{
+                prevout: { scriptpubkey: commitSpkHex },
+                witness: rev.witness.map((w) => Buffer.from(w).toString('hex')),
+              }],
+            });
+          }
+          return new Response(txid, { status: 200 });
+        }
+        if (u.includes('/tx/') && u.endsWith('/status')) {
+          return new Response(JSON.stringify({ confirmed: true, block_height: 333201, block_hash: confirmedBlockHash333201 }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      };
+
+      // 3. End-to-end runStandaloneLoop with 4 iterations while Esplora has full confirmed reveal + block txids and ONLY Ord lags
+      //    (404 on iter 2, TimeoutError on iter 3, generic ECONNRESET on iter 4): must mine height 1 ONCE (2 POSTs total)!
+      const loopLogs = [];
+      let ordAttempts = 0;
+      const wrappedFetch = async (url, init) => {
+        if (String(url).includes('/r/inscription/') && !String(url).endsWith(genesisId)) {
+          ordAttempts++;
+          ordLagMode = ordAttempts === 1 ? '404' : ordAttempts === 2 ? 'timeout' : 'reset';
+        }
+        return mockFetch(url, init);
+      };
+      await standalone.runStandaloneLoop(
+        { ...parsed, loop: true, once: false, pollIntervalMs: 10, dataDir: tmpDir },
+        fuel,
+        { fetchImpl: wrappedFetch, log: (m) => loopLogs.push(m), maxIterations: 4 },
+      );
+      assert.equal(broadcasted.length, 2, 'Loop must NOT pay for a sibling height-1 block on Ord 404, TimeoutError, or ECONNRESET');
+      assert.equal(loopLogs.filter((m) => m.includes('not yet indexed on Ord')).length, 3, 'Loop must hold ORD_INDEX_LAG across 404, TimeoutError, and ECONNRESET');
+      const revealParsed = parseSingleInputSegwitTx(broadcasted[1].hex);
+      assert.equal(
+        E.bytesToHex(revealParsed.outScriptPubKey),
+        E.bytesToHex(fuel.inscriptionScriptPubKey),
+        'Reveal postage must go to separate inscription vault, never Fuel address',
+      );
+      assert.equal(E.meetsTarget(`${broadcasted[1].txid}i0`, E.bitsToTarget(8)), true, 'Reveal inscription ID must satisfy PoW target');
+
+      // 3. Bundled inscription artifact dist/.../eyezero-miner.mjs runs cleanly standalone with --help AND wires BOOT.minerId into index.html
+      const buildOut = join(tmpDir, 'dist');
+      const minerId = `${'77'.repeat(32)}i0`;
+      execFileSync(process.execPath, [
+        'scripts/build-inscriptions.mjs',
+        '--network', 'signet',
+        '--offline',
+        '--genesis', genesisId,
+        '--miner-id', minerId,
+        '--out', buildOut,
+      ], { cwd: new URL('..', import.meta.url), stdio: 'pipe' });
+      const helpOut = execFileSync(process.execPath, [join(buildOut, 'eyezero-miner.mjs'), '--help'], { encoding: 'utf8' });
+      assert(helpOut.includes('standalone zero-dependency EyeZero'), 'Bundled eyezero-miner.mjs must run standalone');
+      const builtHtml = readFs(join(buildOut, 'index.html'), 'utf8');
+      assert(builtHtml.includes(`"minerId":"${minerId}"`), 'Built index.html must embed BOOT.minerId');
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1743,11 +1743,23 @@
     }
 
     let hintDrainPromise = null;
+    const tipHintDecisions = new Map();
+    function setTipHintDecision(tipId, decision) {
+      tipHintDecisions.set(tipId, decision);
+      if (tipHintDecisions.size > 128) {
+        const oldest = tipHintDecisions.keys().next().value;
+        if (oldest !== undefined) tipHintDecisions.delete(oldest);
+      }
+    }
+
     function enqueueTipHint(tipId) {
-      if (!genesisIdPinned || !E.isValidBlockInscriptionId(tipId)) return Promise.resolve();
-      if (queuedHintIds.size >= MAX_PENDING_HINTS) return hintDrainPromise || Promise.resolve();
+      if (!genesisIdPinned || !E.isValidBlockInscriptionId(tipId)) return Promise.resolve('inconclusive');
+      if (queuedHintIds.size >= MAX_PENDING_HINTS && !queuedHintIds.has(tipId)) {
+        return (hintDrainPromise || Promise.resolve()).then(() => 'inconclusive');
+      }
+      setTipHintDecision(tipId, 'inconclusive');
       queuedHintIds.add(tipId);
-      return drainHintQueue();
+      return drainHintQueue().then(() => tipHintDecisions.get(tipId) || 'inconclusive');
     }
 
     function drainHintQueue() {
@@ -1757,6 +1769,7 @@
         while (queuedHintIds.size > 0) {
           const tipId = queuedHintIds.values().next().value;
           queuedHintIds.delete(tipId);
+          setTipHintDecision(tipId, 'inconclusive');
           try {
             const candidate = await replayVerifiedChainFromOrd(genesisIdPinned, tipId);
             let incumbentValid = false;
@@ -1826,6 +1839,11 @@
               invalidateProjection();
               updateSyncPill();
               renderAll();
+              setTipHintDecision(tipId, 'adopted');
+            } else if (ordState && candidate.state.tipId === ordState.tipId) {
+              setTipHintDecision(tipId, 'adopted');
+            } else if (tipCmp < 0) {
+              setTipHintDecision(tipId, 'lost');
             }
             retryHints.delete(tipId);
           } catch (err) {
@@ -3018,8 +3036,11 @@
 
     async function tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement = false } = {}) {
       if (!pend || !ordConfirmationVerified || !ordState) return false;
-      const targetH = pend.announcement?.h || 0;
-      if (ordState.tipId === pend.inscriptionId) {
+      const isOwnTip = ordState.tipId === pend.inscriptionId;
+      if (!isOwnTip && (!allowSiblingRetirement || !isConfirmedTipAdopted(pend.inscriptionId, pend.announcement?.h || 0))) {
+        return false;
+      }
+      if (isOwnTip) {
         await recordConfirmedMinedAttempt({
           attemptId: pend.attemptId,
           blockHeight: Number.isInteger(ordState.tipBtcHeight) ? ordState.tipBtcHeight : signetMinerState.confirmedBtcHeight,
@@ -3027,17 +3048,14 @@
           announcement: pend.announcement,
           recoveryRec: pend.recoveryRec,
         });
-        if (signetMinerState.pendingLoopReveal?.attemptId === pend.attemptId) {
-          signetMinerState.pendingLoopReveal = null;
+      } else {
+        if (pend.recoveryRec && pend.recoveryRec.status !== 'confirmed') {
+          pend.recoveryRec.status = 'stale_before_broadcast';
         }
-        if (signetMinerState.activePollAttemptId === pend.attemptId) {
-          stopSignetMinerConfirmPoll();
-        }
-        signetMinerState.retiredAttempts.add(pend.attemptId);
-        renderSignetMinerUi();
-        return true;
+        signetMinerState.error = `Competing verified tip ${shortId(ordState.tipId)} adopted at height #${ordState.height}; retired pending reveal ${shortId(pend.inscriptionId)}.`;
+        signetMinerState.phase = 'idle';
+        addMineLog(signetMinerState.error, 'warn');
       }
-      if (!allowSiblingRetirement || !isConfirmedTipAdopted(pend.inscriptionId, targetH)) return false;
       if (signetMinerState.pendingLoopReveal?.attemptId === pend.attemptId) {
         signetMinerState.pendingLoopReveal = null;
       }
@@ -3045,12 +3063,6 @@
         stopSignetMinerConfirmPoll();
       }
       signetMinerState.retiredAttempts.add(pend.attemptId);
-      if (pend.recoveryRec && pend.recoveryRec.status !== 'confirmed') {
-        pend.recoveryRec.status = 'stale_before_broadcast';
-      }
-      signetMinerState.error = `Competing verified tip ${shortId(ordState.tipId)} adopted at height #${ordState.height}; retired pending reveal ${shortId(pend.inscriptionId)}.`;
-      signetMinerState.phase = 'idle';
-      addMineLog(signetMinerState.error, 'warn');
       renderSignetMinerUi();
       return true;
     }
@@ -3458,10 +3470,10 @@
                       recoveryRec: pend.recoveryRec,
                     });
                     if (!isLoopActive()) break;
-                    await Promise.resolve(enqueueTipHint(pend.inscriptionId));
+                    const fcDecision = await Promise.resolve(enqueueTipHint(pend.inscriptionId));
                     if (!isLoopActive()) break;
-                    // Fork choice has now seen our confirmed reveal; resolve if our reveal or a winning sibling is adopted!
-                    if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: true })) continue;
+                    // Retire a confirmed sibling ONLY if fork choice explicitly decided 'lost' (never on transient 'inconclusive'!)
+                    if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: fcDecision === 'lost' })) continue;
                     if (!isLoopActive()) break;
                     addMineLog(`Waiting for local EyeZero fork-choice to adopt confirmed Block #${pend.announcement.h} before mining next block...`, 'warn');
                     renderSignetMinerUi();
@@ -4207,10 +4219,10 @@
               recoveryRec,
             });
             if (!isPollActive()) return;
-            await Promise.resolve(enqueueTipHint(insId));
+            const fcDecision = await Promise.resolve(enqueueTipHint(insId));
             if (!isPollActive()) return;
-            // Fork choice has now seen our confirmed reveal; resolve whether our reveal or a winning sibling is adopted!
-            if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: true })) {
+            // Retire a confirmed sibling ONLY if fork choice explicitly decided 'lost' (never on transient 'inconclusive'!)
+            if (await tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement: fcDecision === 'lost' })) {
               if (ordState?.tipId === insId) {
                 showMsg('action-msg', `Signet Block #${announcement?.h} verified & confirmed at BTC #${st.block_height} (${shortId(insId)})!`, 'ok-b');
               }

@@ -1908,5 +1908,45 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hReconf.signetMinerState.blocksMinedSession, 1, 'Reconfirmation must never double-count rewards');
     assert.equal(hReconf.canRetryBrowserReveal(1), false);
     hReconf.stopSignetMinerConfirmPoll();
+
+    // 3p. Inconclusive fork-choice decision (e.g. transient incumbent-replay 503) must NOT retire a confirmed local winner;
+    //     explicit 'lost' decision retires a genuine losing sibling cleanly!
+    let incTick = null;
+    let incDecision = 'inconclusive';
+    const incTxid = '4e'.repeat(32);
+    const incInsId = `${incTxid}i0`;
+    const hIncFc = loadUiMinerHarness({
+      ordState: { ...baseState, tipId: `${'4f'.repeat(32)}i0`, height: 1, tipBtcHeight: 333114 },
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setInterval: (fn) => { incTick = fn; return 994; },
+      clearInterval: () => { incTick = null; },
+      enqueueTipHint: async () => incDecision,
+      replayVerifiedChainFromOrd: async (_g, tipId) => ({
+        confirmationVerified: true,
+        state: { tipId, height: 1, tipBtcHeight: 333114 },
+      }),
+      fetch: async () => new Response(JSON.stringify({ confirmed: true, block_height: 333114 }), { status: 200 }),
+    });
+    const incRec = { attemptId: 1, status: 'broadcasted' };
+    hIncFc.signetMinerState.activeAttemptId = 1;
+    hIncFc.signetMinerState.pendingLoopReveal = {
+      attemptId: 1,
+      revealTxid: incTxid,
+      inscriptionId: incInsId,
+      announcement: { id: incInsId, h: 1, prev: genesisId },
+      recoveryRec: incRec,
+      missingPolls: 0,
+      missingNoticeLogged: false,
+    };
+    hIncFc.startSignetMinerConfirmPoll(hIncFc.signetMinerState.pendingLoopReveal);
+    await incTick();
+    assert(hIncFc.signetMinerState.pendingLoopReveal !== null, 'Inconclusive fork-choice decision must NOT retire confirmed local reveal');
+    assert(typeof incTick === 'function', 'Passive poll must keep running after inconclusive fork-choice comparison');
+    incDecision = 'lost';
+    await incTick();
+    assert.equal(hIncFc.signetMinerState.pendingLoopReveal, null, 'Explicit fork-choice loss must retire losing sibling');
+    assert.equal(incTick, null);
+    hIncFc.stopSignetMinerConfirmPoll();
   });
 });

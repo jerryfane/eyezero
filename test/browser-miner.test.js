@@ -1426,6 +1426,10 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     await passiveTickFn();
     assert.equal(hAdopt.signetMinerState.blocksMinedSession, 1, 'Passive poll must not double-count confirmed block');
     assert(hAdopt.signetMinerState.pendingLoopReveal !== null, 'Passive poll must not clear pendingLoopReveal before tip adoption');
+    // Restarting Fuel while adoption is still held must NOT fund a second commit on the old parent!
+    await hAdopt.startContinuousSignetMining();
+    assert.equal(oldParentCommits, 1, 'Stop + passive poll + Fuel restart must never fund a second commit on the old parent before tip adoption');
+    assert.equal(hAdopt.signetMinerState.blocksMinedSession, 1, 'Restart must not double-count session reward while awaiting tip adoption');
     // Switching to 1-Block Xverse mode while pendingLoopReveal is unadopted must ALSO refuse before touching Xverse!
     let xverseBypassCalls = 0;
     hAdopt.ctx.window.BitcoinProvider = {
@@ -1441,5 +1445,76 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hAdopt.signetMinerState.phase, 'confirmed', 'Passive adoption must restore confirmed phase');
     assert.equal(hAdopt.signetMinerState.blocksMinedSession, 1, 'Passive adoption must still never double-count');
     hAdopt.stopSignetMinerConfirmPoll();
+
+    // 3h. Manually retried reveal sets pendingLoopReveal and blocks 1-Block Xverse until adopted
+    let retryXverseCalls = 0;
+    const hRetryGate = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setInterval: () => 555,
+      clearInterval: () => {},
+      fetch: async (url, opts) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        if (url === '/api/tx' && opts?.method === 'POST') return new Response('35'.repeat(32), { status: 200 });
+        return new Response('not found', { status: 404 });
+      },
+    });
+    hRetryGate.ctx.window.BitcoinProvider = {
+      addListener: () => () => {},
+      request: async () => { retryXverseCalls++; return { status: 'success', result: {} }; },
+    };
+    hRetryGate.signetMinerState.activeAttemptId = 1;
+    hRetryGate.signetMinerState.revealHex = '02000000cc' + '00'.repeat(60);
+    hRetryGate.signetMinerState.revealTxid = '35'.repeat(32);
+    hRetryGate.signetMinerState.inscriptionId = `${'35'.repeat(32)}i0`;
+    hRetryGate.signetMinerState.announcement = { id: `${'35'.repeat(32)}i0`, h: 1, prev: genesisId };
+    hRetryGate.signetMinerState.activeValidation = { candidate: cand, parentTipId: genesisId, parentHeight: 0 };
+    hRetryGate.signetMinerState.broadcastOk = false;
+    const retriedOk = await hRetryGate.retryBrowserRevealBroadcast(1);
+    assert.equal(retriedOk, true);
+    assert.equal(hRetryGate.signetMinerState.pendingLoopReveal?.revealTxid, '35'.repeat(32));
+    await hRetryGate.mineSignetBlockWithXverse();
+    assert.equal(retryXverseCalls, 0, 'Retried reveal must populate pendingLoopReveal and block 1-Block Xverse until adopted');
+    hRetryGate.stopSignetMinerConfirmPoll();
+
+    // 3i. Missing Fuel reveal after 5x404 keeps adoption gate, installs passive poll, and re-enables Retry Broadcast
+    let missingPassivePoll = false;
+    const hMissing = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setTimeout: (fn) => globalThis.setTimeout(fn, 1),
+      setInterval: () => { missingPassivePoll = true; return 666; },
+      clearInterval: () => {},
+      fetch: async (url) => {
+        if (url.startsWith('/api/tx/') && url.endsWith('/status')) return new Response('not found', { status: 404 });
+        return new Response('not found', { status: 404 });
+      },
+    });
+    hMissing.signetMinerState.activeAttemptId = 1;
+    hMissing.signetMinerState.broadcastOk = true;
+    hMissing.signetMinerState.revealHex = '02000000dd' + '00'.repeat(60);
+    hMissing.signetMinerState.revealTxid = '36'.repeat(32);
+    hMissing.signetMinerState.inscriptionId = `${'36'.repeat(32)}i0`;
+    hMissing.signetMinerState.announcement = { id: `${'36'.repeat(32)}i0`, h: 1, prev: genesisId };
+    hMissing.signetMinerState.activeValidation = { candidate: cand, parentTipId: genesisId, parentHeight: 0 };
+    hMissing.signetMinerState.pendingLoopReveal = {
+      attemptId: 1,
+      parentTipId: genesisId,
+      revealTxid: '36'.repeat(32),
+      inscriptionId: `${'36'.repeat(32)}i0`,
+      announcement: { id: `${'36'.repeat(32)}i0`, h: 1, prev: genesisId },
+      recoveryRec: { attemptId: 1, status: 'broadcasted' },
+      missingPolls: 0,
+    };
+    await hMissing.startContinuousSignetMining();
+    assert.equal(hMissing.signetMinerState.loopRunning, false);
+    assert.equal(hMissing.signetMinerState.broadcastOk, false, 'Missing reveal after 5x404 must re-enable Retry Broadcast');
+    assert.equal(hMissing.signetMinerState.phase, 'manual_push');
+    assert(hMissing.signetMinerState.pendingLoopReveal !== null, 'Missing reveal must keep adoption gate active');
+    assert.equal(missingPassivePoll, true, 'Missing reveal must hand off to passive confirmation poll');
+    hMissing.stopSignetMinerConfirmPoll();
   });
 });

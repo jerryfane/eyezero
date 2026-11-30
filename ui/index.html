@@ -2955,6 +2955,33 @@
       return lastRes;
     }
 
+    function registerBroadcastedReveal({
+      attemptId,
+      parentTipId,
+      revealTxid,
+      inscriptionId,
+      announcement,
+      recoveryRec,
+      startPassivePoll = false,
+    }) {
+      signetMinerState.broadcastOk = true;
+      signetMinerState.phase = 'waiting_confirm';
+      signetMinerState.error = null;
+      if (recoveryRec) recoveryRec.status = 'broadcasted';
+      signetMinerState.pendingLoopReveal = {
+        attemptId,
+        parentTipId: parentTipId || announcement?.prev || null,
+        revealTxid,
+        inscriptionId,
+        announcement,
+        recoveryRec,
+        missingPolls: 0,
+      };
+      if (startPassivePoll) {
+        startSignetMinerConfirmPoll(attemptId, revealTxid, announcement, recoveryRec);
+      }
+    }
+
     async function retryBrowserRevealBroadcast(expectedAttemptId = signetMinerState.activeAttemptId) {
       const attemptId = Number(expectedAttemptId);
       if (!Number.isInteger(attemptId) || attemptId <= 0) return false;
@@ -2983,12 +3010,16 @@
         });
         if (!isOwned()) return false;
         if (bRes.ok) {
-          signetMinerState.broadcastOk = true;
-          signetMinerState.phase = 'waiting_confirm';
-          signetMinerState.error = null;
-          if (recoveryRec) recoveryRec.status = 'broadcasted';
+          registerBroadcastedReveal({
+            attemptId,
+            parentTipId: validationCtx.parentTipId,
+            revealTxid,
+            inscriptionId,
+            announcement,
+            recoveryRec,
+            startPassivePoll: true,
+          });
           addMineLog(`Retry broadcast succeeded: ${shortId(inscriptionId)}`, 'ok');
-          startSignetMinerConfirmPoll(attemptId, revealTxid, announcement, recoveryRec);
           showMsg('action-msg', `Reveal tx broadcast succeeded: ${inscriptionId}`, 'ok-b');
           return true;
         }
@@ -3290,9 +3321,12 @@
               if (r.status === 404) {
                 pend.missingPolls = (pend.missingPolls || 0) + 1;
                 if (pend.missingPolls >= 5) {
-                  signetMinerState.error = `Reveal ${shortId(pend.revealTxid)} missing on relay; stopped loop to preserve recovery bundle.`;
-                  signetMinerState.phase = 'error';
+                  signetMinerState.broadcastOk = false;
+                  if (pend.recoveryRec) pend.recoveryRec.status = 'manual_push';
+                  signetMinerState.error = `Reveal ${shortId(pend.revealTxid)} missing on relay; click RETRY BROADCAST or keep waiting for confirmation.`;
+                  signetMinerState.phase = 'manual_push';
                   addMineLog(signetMinerState.error, 'bad');
+                  startSignetMinerConfirmPoll(pend.attemptId, pend.revealTxid, pend.announcement, pend.recoveryRec);
                   signetMinerState.loopRunning = false;
                   break;
                 }
@@ -3596,26 +3630,19 @@
               throw staleErr;
             }
             if (bRes.ok) {
-              signetMinerState.broadcastOk = true;
-              recoveryRec.status = 'broadcasted';
-              signetMinerState.phase = 'waiting_confirm';
-              signetMinerState.pendingLoopReveal = {
+              const loopStoppedDuringPost = !isLoopActive();
+              registerBroadcastedReveal({
                 attemptId,
                 parentTipId,
                 revealTxid: revealed.revealTxid,
                 inscriptionId: revealed.inscriptionId,
                 announcement: signetMinerState.announcement,
                 recoveryRec,
-                missingPolls: 0,
-              };
+                startPassivePoll: loopStoppedDuringPost,
+              });
               addMineLog(`Mined & broadcast Block #${candidate.h} (${revealed.hashes.toLocaleString()} H @ ${revealed.hashrate.toLocaleString()} H/s) -> ${shortId(revealed.inscriptionId)}`, 'ok');
-              // If user pressed STOP while the reveal POST was already in-flight, immediately hand off to passive confirmation tracking!
-              if (!isLoopActive()) {
-                startSignetMinerConfirmPoll(attemptId, revealed.revealTxid, signetMinerState.announcement, recoveryRec);
-                renderSignetMinerUi();
-                break;
-              }
               renderSignetMinerUi();
+              if (loopStoppedDuringPost) break;
             } else {
               recoveryRec.status = 'manual_push';
               signetMinerState.phase = 'manual_push';
@@ -4387,11 +4414,16 @@
           throw new Error(`Reveal signed (${shortId(revealed.inscriptionId)}), but candidate became stale before broadcast: ${staleErr?.message || staleErr}. Recovery bundle preserved below.`);
         }
         if (bRes.ok) {
-          signetMinerState.broadcastOk = true;
-          recoveryRec.status = 'broadcasted';
-          signetMinerState.phase = 'waiting_confirm';
+          registerBroadcastedReveal({
+            attemptId,
+            parentTipId,
+            revealTxid: revealed.revealTxid,
+            inscriptionId: revealed.inscriptionId,
+            announcement: signetMinerState.announcement,
+            recoveryRec,
+            startPassivePoll: true,
+          });
           addMineLog(`Mined & broadcast Block #${candidate.h} (${revealed.hashes.toLocaleString()} H @ ${revealed.hashrate.toLocaleString()} H/s) -> ${shortId(revealed.inscriptionId)}`, 'ok');
-          startSignetMinerConfirmPoll(attemptId, revealed.revealTxid, signetMinerState.announcement, recoveryRec);
           showMsg('action-msg', `Mined & broadcast Signet Block #${candidate.h}: ${revealed.inscriptionId} (${revealed.hashes.toLocaleString()} hashes @ ${revealed.hashrate.toLocaleString()} H/s)!`, 'ok-b');
         } else {
           recoveryRec.status = 'manual_push';

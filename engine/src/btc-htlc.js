@@ -10,13 +10,16 @@
 import {
   bytesToHex,
   concatBytes,
+  getPublicKey,
   getPublicKeyHex,
   hexToBytes,
   isValidXOnlyPubkey,
   schnorrSign,
+  schnorrVerify,
   sha256,
   sha256Hex,
   taggedHash,
+  taprootTweakPrivkey,
   taprootTweakPubkey,
 } from './crypto.js';
 
@@ -591,4 +594,170 @@ export function buildAndSignHtlcRefundTx({
     outScriptPubKey,
     witnessItems: [sig, verifiedHtlc.refundScript, verifiedHtlc.controlBlockRefund],
   });
+}
+
+/**
+ * Derive a standard BIP-341 key-path-only P2TR (Taproot) address from a 32-byte private key.
+ */
+export function deriveP2trAddress(privKeyBytes, network = 'signet') {
+  const hrp = HRP_BY_NETWORK[network];
+  if (!hrp) throw new Error(`Unsupported network: ${network}`);
+  const internalPubKey = getPublicKey(privKeyBytes);
+  const { xOnly: outputKey, parity } = taprootTweakPubkey(internalPubKey, null);
+  const scriptPubKey = concatBytes(new Uint8Array([0x51, 0x20]), outputKey);
+  const address = encodeSegwitAddress(hrp, 1, outputKey);
+  return {
+    network,
+    internalPubKey,
+    outputKey,
+    parity,
+    scriptPubKey,
+    scriptPubKeyHex: bytesToHex(scriptPubKey),
+    address,
+  };
+}
+
+/**
+ * Compute BIP-341 Taproot key-path sighash (SIGHASH_DEFAULT = 0x00, spend_type = 0x00)
+ * for a multi-input, multi-output transaction.
+ */
+export function computeTaprootKeyPathSighash({ version = 2, lockTime = 0, inputs, outputs, inputIndex }) {
+  if (!Array.isArray(inputs) || inputs.length === 0) throw new Error('At least one input is required');
+  if (!Array.isArray(outputs) || outputs.length === 0) throw new Error('At least one output is required');
+  if (!Number.isInteger(inputIndex) || inputIndex < 0 || inputIndex >= inputs.length) {
+    throw new Error(`Invalid inputIndex: ${inputIndex}`);
+  }
+  const shaPrevouts = sha256(
+    concatBytes(...inputs.map((inp) => concatBytes(inp.prevTxidLE, u32LE(inp.vout)))),
+  );
+  const shaAmounts = sha256(concatBytes(...inputs.map((inp) => u64LE(inp.amount))));
+  const shaScriptPubKeys = sha256(
+    concatBytes(...inputs.map((inp) => concatBytes(encodeVarInt(inp.scriptPubKey.length), inp.scriptPubKey))),
+  );
+  const shaSequences = sha256(concatBytes(...inputs.map((inp) => u32LE(inp.sequence))));
+  const shaOutputs = sha256(
+    concatBytes(...outputs.map((out) => concatBytes(u64LE(out.amount), encodeVarInt(out.scriptPubKey.length), out.scriptPubKey))),
+  );
+  const sigMsg = concatBytes(
+    new Uint8Array([0x00]), // epoch 0
+    new Uint8Array([0x00]), // SIGHASH_DEFAULT
+    u32LE(version),
+    u32LE(lockTime),
+    shaPrevouts,
+    shaAmounts,
+    shaScriptPubKeys,
+    shaSequences,
+    shaOutputs,
+    new Uint8Array([0x00]), // spend_type: ext_flag=0 (key-path), no annex
+    u32LE(inputIndex),
+  );
+  return taggedHash('TapSighash', sigMsg);
+}
+
+/**
+ * Build and sign a standard BIP-341 Taproot key-path transaction spending 1..N P2TR UTXOs
+ * controlled by `privKey` to 1..M outputs.
+ */
+export function buildAndSignP2trKeyPathTx({
+  privKey,
+  inputs,
+  outputs,
+  version = 2,
+  lockTime = 0,
+  sequence = 0xfffffffd,
+  auxRandFactory = null,
+}) {
+  if (!Array.isArray(inputs) || inputs.length === 0) throw new Error('P2TR tx requires at least one input');
+  if (!Array.isArray(outputs) || outputs.length === 0) throw new Error('P2TR tx requires at least one output');
+
+  const { privKey: tweakedPriv, outputKey } = taprootTweakPrivkey(privKey, null);
+  const ownSpk = concatBytes(new Uint8Array([0x51, 0x20]), outputKey);
+
+  const seenOutpoints = new Set();
+  let totalIn = 0n;
+  const normInputs = inputs.map((inp, idx) => {
+    const txid = typeof inp?.txid === 'string' ? inp.txid.trim().toLowerCase() : '';
+    if (!HTLC_HEX64_RE.test(txid)) throw new Error(`Invalid input[${idx}] txid`);
+    if (!Number.isInteger(inp?.vout) || inp.vout < 0 || inp.vout > 0xffffffff) {
+      throw new Error(`Invalid input[${idx}] vout: ${inp?.vout}`);
+    }
+    const opKey = `${txid}:${inp.vout}`;
+    if (seenOutpoints.has(opKey)) throw new Error(`Duplicate input outpoint: ${opKey}`);
+    seenOutpoints.add(opKey);
+    const val = BigInt(inp.value ?? inp.amount);
+    if (val <= 0n || val > MAX_BTC_SATS) throw new Error(`Invalid input[${idx}] value: ${val}`);
+    totalIn += val;
+    const seq = inp.sequence !== undefined ? inp.sequence : sequence;
+    return {
+      txid,
+      prevTxidLE: new Uint8Array([...hexToBytes(txid)].reverse()),
+      vout: inp.vout,
+      amount: val,
+      scriptPubKey: ownSpk,
+      sequence: seq >>> 0,
+    };
+  });
+
+  let totalOut = 0n;
+  const normOutputs = outputs.map((out, idx) => {
+    const amount = BigInt(out?.amount ?? out?.value);
+    if (amount < 330n || amount > MAX_BTC_SATS) throw new Error(`Output[${idx}] amount below Taproot dust or out of range: ${amount}`);
+    const spk = out?.scriptPubKey instanceof Uint8Array
+      ? out.scriptPubKey
+      : (typeof out?.scriptPubKeyHex === 'string' ? hexToBytes(out.scriptPubKeyHex) : null);
+    if (!spk || spk.length < 2) throw new Error(`Invalid output[${idx}] scriptPubKey`);
+    totalOut += amount;
+    return { amount, scriptPubKey: spk };
+  });
+
+  if (totalOut >= totalIn) {
+    throw new Error(`Outputs (${totalOut} sats) must be strictly less than inputs (${totalIn} sats) to pay fee`);
+  }
+  const feeSats = totalIn - totalOut;
+
+  const signatures = normInputs.map((_, inputIndex) => {
+    const sighash = computeTaprootKeyPathSighash({
+      version,
+      lockTime,
+      inputs: normInputs,
+      outputs: normOutputs,
+      inputIndex,
+    });
+    const aux = typeof auxRandFactory === 'function' ? auxRandFactory(inputIndex) : new Uint8Array(32);
+    const sig = schnorrSign(sighash, tweakedPriv, aux);
+    if (!schnorrVerify(sighash, outputKey, sig)) {
+      throw new Error(`P2TR key-path signature self-verification failed for input[${inputIndex}]`);
+    }
+    return sig;
+  });
+
+  const baseParts = [
+    u32LE(version),
+    encodeVarInt(normInputs.length),
+    ...normInputs.map((inp) => concatBytes(inp.prevTxidLE, u32LE(inp.vout), encodeVarInt(0), u32LE(inp.sequence))),
+    encodeVarInt(normOutputs.length),
+    ...normOutputs.map((out) => concatBytes(u64LE(out.amount), encodeVarInt(out.scriptPubKey.length), out.scriptPubKey)),
+  ];
+  const baseBody = concatBytes(...baseParts);
+  const legacyTx = concatBytes(baseBody, u32LE(lockTime));
+  const txidBytes = sha256(sha256(legacyTx));
+  const txid = bytesToHex(new Uint8Array([...txidBytes].reverse()));
+
+  const witnessParts = signatures.map((sig) => concatBytes(encodeVarInt(1), encodeVarInt(sig.length), sig));
+  const witnessBlob = concatBytes(...witnessParts);
+  const fullTx = concatBytes(
+    u32LE(version),
+    new Uint8Array([0x00, 0x01]),
+    baseBody.subarray(4),
+    witnessBlob,
+    u32LE(lockTime),
+  );
+  const weight = legacyTx.length * 4 + 2 + witnessBlob.length;
+  return {
+    txHex: bytesToHex(fullTx),
+    txid,
+    feeSats,
+    weight,
+    vsize: Math.ceil(weight / 4),
+  };
 }

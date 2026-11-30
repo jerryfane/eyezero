@@ -305,6 +305,29 @@ export function taprootTweakPubkey(internalPubkeyBytes, merkleRootBytes) {
   };
 }
 
+// Taproot (BIP-341) key-path secret key tweak: d' = (even_y(d) + t) mod N.
+// Returns { privKey: Uint8Array(32), outputKey: Uint8Array(32), parity: 0 | 1 }.
+export function taprootTweakPrivkey(privKeyBytes, merkleRootBytes = null) {
+  const priv = typeof privKeyBytes === 'string' ? hexToBytes(privKeyBytes) : privKeyBytes;
+  if (priv.length !== 32) throw new Error('Private key must be 32 bytes');
+  const d0 = bytesToBigInt(priv);
+  if (d0 <= 0n || d0 >= N) throw new Error('Private key out of range');
+  const Ppt = toAffine(jMul(G_J, d0));
+  const d = (Ppt[1] & 1n) === 0n ? d0 : N - d0;
+  const internalPub = bigIntToBytes32(Ppt[0]);
+  const tweakInput = merkleRootBytes && merkleRootBytes.length > 0 ? concatBytes(internalPub, merkleRootBytes) : internalPub;
+  const t = bytesToBigInt(taggedHash('TapTweak', tweakInput));
+  if (t >= N) throw new Error('TapTweak >= N');
+  const dTweaked = (d + t) % N;
+  if (dTweaked === 0n) throw new Error('Tweaked private key is zero');
+  const Q = toAffine(jMul(G_J, dTweaked));
+  return {
+    privKey: bigIntToBytes32(dTweaked),
+    outputKey: bigIntToBytes32(Q[0]),
+    parity: Number(Q[1] & 1n),
+  };
+}
+
 export function schnorrSign(msgBytes, privKeyBytes, auxRandBytes = new Uint8Array(32)) {
   const msg = typeof msgBytes === 'string' ? hexToBytes(msgBytes) : msgBytes;
   const priv = typeof privKeyBytes === 'string' ? hexToBytes(privKeyBytes) : privKeyBytes;

@@ -134,6 +134,11 @@ function loadUiMinerHarness(overrides = {}) {
   const domNodes = {
     'signet-mine-btn': { hidden: false, disabled: false, title: '', textContent: '' },
     'signet-miner-card': { hidden: false, children: [], replaceChildren(...kids) { this.children = kids; } },
+    'mine-nav-dot': { hidden: true },
+    'mine-kpis': { children: [], replaceChildren(...kids) { this.children = kids; } },
+    'mine-control-card': { children: [], replaceChildren(...kids) { this.children = kids; } },
+    'mine-fuel-card': { children: [], replaceChildren(...kids) { this.children = kids; } },
+    'mine-log-card': { children: [], replaceChildren(...kids) { this.children = kids; } },
   };
   const ctx = {
     E,
@@ -201,8 +206,20 @@ function loadUiMinerHarness(overrides = {}) {
     code + `\n;this.__api = {
       xverseState,
       signetMinerState,
+      fuelWalletState,
       connectXverse,
       resetXverseSession,
+      ensureFuelWallet,
+      importFuelWalletKeyHex,
+      refreshFuelWalletUtxos,
+      selectFuelUtxosForTarget,
+      waitForCommitVisibleOnRelay,
+      postRevealWithPropagationRetry,
+      fundFuelWalletFromXverse,
+      withdrawFuelWalletTo,
+      startContinuousSignetMining,
+      stopContinuousSignetMining,
+      renderSignetMinerUi,
       deriveBrowserCommitOutput,
       estimateBrowserRevealSizes,
       findCommitVoutInRawTxHex,
@@ -216,6 +233,7 @@ function loadUiMinerHarness(overrides = {}) {
     ctx,
   );
   ctx.__api.msgs = msgs;
+  ctx.__api.domNodes = domNodes;
   ctx.__api.ctx = ctx;
   return ctx.__api;
 }
@@ -702,5 +720,331 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hPoll.signetMinerState.activePollAttemptId, 2);
     assert.equal(hPoll.signetMinerState.confirmedBtcHeight, null);
     hPoll.stopSignetMinerConfirmPoll();
+  });
+
+  it('signs BIP-341 Taproot key-path transactions verified against independent OpenSSL sighash & validates /api/address/<addr>/utxo', async () => {
+    const parseMultiSegwitTx = (rawHex) => {
+      const b = E.hexToBytes(rawHex.toLowerCase());
+      let off = 0;
+      const readU32 = () => { const v = (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0; off += 4; return v; };
+      const readU64 = () => { let v = 0n; for (let i = 0; i < 8; i++) v |= BigInt(b[off + i]) << BigInt(8 * i); off += 8; return v; };
+      const readVarInt = () => {
+        const f = b[off++];
+        if (f < 0xfd) return f;
+        if (f === 0xfd) { const v = b[off] | (b[off + 1] << 8); off += 2; return v; }
+        return readU32();
+      };
+      const version = readU32();
+      assert.equal(b[off], 0x00);
+      assert.equal(b[off + 1], 0x01);
+      off += 2;
+      const bodyStart = off;
+      const vinCount = readVarInt();
+      const inputs = [];
+      for (let i = 0; i < vinCount; i++) {
+        const prevTxidLE = b.subarray(off, off + 32); off += 32;
+        const vout = readU32();
+        const sLen = readVarInt();
+        off += sLen;
+        const sequence = readU32();
+        inputs.push({ prevTxidLE, vout, sequence });
+      }
+      const voutCount = readVarInt();
+      const outputs = [];
+      for (let i = 0; i < voutCount; i++) {
+        const amount = readU64();
+        const spkLen = readVarInt();
+        const scriptPubKey = b.subarray(off, off + spkLen); off += spkLen;
+        outputs.push({ amount, scriptPubKey });
+      }
+      const bodyEnd = off;
+      const witnesses = [];
+      for (let i = 0; i < vinCount; i++) {
+        const wCount = readVarInt();
+        const items = [];
+        for (let j = 0; j < wCount; j++) {
+          const len = readVarInt();
+          items.push(b.subarray(off, off + len)); off += len;
+        }
+        witnesses.push(items);
+      }
+      const lockTime = readU32();
+      assert.equal(off, b.length);
+      const legacy = E.concatBytes(E.u32LE(version), b.subarray(bodyStart, bodyEnd), E.u32LE(lockTime));
+      return { version, inputs, outputs, witnesses, lockTime, txid: doubleSha256ReversedHex(legacy) };
+    };
+
+    const independentKeyPathSighash = ({ version, lockTime, inputs, prevAmounts, prevSpk, outputs, inputIndex }) => {
+      const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0, 0); return b; };
+      const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v), 0); return b; };
+      const shaPrevouts = nodeSha256(...inputs.map((i) => Buffer.concat([Buffer.from(i.prevTxidLE), u32(i.vout)])));
+      const shaAmounts = nodeSha256(...prevAmounts.map((a) => u64(a)));
+      const shaSpks = nodeSha256(...inputs.map(() => Buffer.concat([nodeVarInt(prevSpk.length), Buffer.from(prevSpk)])));
+      const shaSeqs = nodeSha256(...inputs.map((i) => u32(i.sequence)));
+      const shaOuts = nodeSha256(...outputs.map((o) => Buffer.concat([u64(o.amount), nodeVarInt(o.scriptPubKey.length), Buffer.from(o.scriptPubKey)])));
+      return new Uint8Array(nodeTaggedHash(
+        'TapSighash',
+        Buffer.from([0x00, 0x00]),
+        u32(version),
+        u32(lockTime),
+        shaPrevouts,
+        shaAmounts,
+        shaSpks,
+        shaSeqs,
+        shaOuts,
+        Buffer.from([0x00]),
+        u32(inputIndex),
+      ));
+    };
+
+    // Test multiple random keys (covers both even-Y and odd-Y internal keys)
+    for (let k = 0; k < 4; k++) {
+      const priv = new Uint8Array(randomBytes(32));
+      const wallet = E.deriveP2trAddress(priv, 'signet');
+      const dec = E.decodeSegwitAddress(wallet.address, 'signet');
+      assert.equal(dec.witnessVersion, 1);
+      assert.equal(E.bytesToHex(dec.program), E.bytesToHex(wallet.outputKey));
+
+      const destSpk = E.deriveP2trAddress(new Uint8Array(randomBytes(32)), 'signet').scriptPubKey;
+      const signed = E.buildAndSignP2trKeyPathTx({
+        privKey: priv,
+        inputs: [
+          { txid: 'aa'.repeat(32), vout: 0, value: 15_000 },
+          { txid: 'bb'.repeat(32), vout: 1, value: 10_000 },
+        ],
+        outputs: [
+          { amount: 12_000n, scriptPubKey: destSpk },
+          { amount: 12_500n, scriptPubKey: wallet.scriptPubKey },
+        ],
+      });
+      assert.equal(signed.feeSats, 500n);
+      const parsed = parseMultiSegwitTx(signed.txHex);
+      assert.equal(parsed.txid, signed.txid);
+      assert.equal(parsed.inputs.length, 2);
+      assert.equal(parsed.outputs.length, 2);
+      for (let i = 0; i < 2; i++) {
+        assert.equal(parsed.witnesses[i].length, 1);
+        assert.equal(parsed.witnesses[i][0].length, 64);
+        const sh = independentKeyPathSighash({
+          version: parsed.version,
+          lockTime: parsed.lockTime,
+          inputs: parsed.inputs,
+          prevAmounts: [15_000n, 10_000n],
+          prevSpk: wallet.scriptPubKey,
+          outputs: parsed.outputs,
+          inputIndex: i,
+        });
+        assert.equal(E.schnorrVerify(sh, wallet.outputKey, parsed.witnesses[i][0]), true);
+      }
+
+      // Guard checks: duplicate outpoint, dust output, zero/negative fee
+      assert.throws(() => E.buildAndSignP2trKeyPathTx({
+        privKey: priv,
+        inputs: [{ txid: 'aa'.repeat(32), vout: 0, value: 5000 }, { txid: 'aa'.repeat(32), vout: 0, value: 5000 }],
+        outputs: [{ amount: 9000n, scriptPubKey: destSpk }],
+      }), /Duplicate input outpoint/);
+      assert.throws(() => E.buildAndSignP2trKeyPathTx({
+        privKey: priv,
+        inputs: [{ txid: 'aa'.repeat(32), vout: 0, value: 5000 }],
+        outputs: [{ amount: 200n, scriptPubKey: destSpk }],
+      }), /dust/);
+      assert.throws(() => E.buildAndSignP2trKeyPathTx({
+        privKey: priv,
+        inputs: [{ txid: 'aa'.repeat(32), vout: 0, value: 5000 }],
+        outputs: [{ amount: 5000n, scriptPubKey: destSpk }],
+      }), /strictly less than inputs/);
+    }
+
+    // Verify Signet gateway /api/address/<tb1...>/utxo accepts Signet and rejects Mainnet
+    const signetAddr = E.deriveP2trAddress(new Uint8Array(randomBytes(32)), 'signet').address;
+    const mainnetAddr = E.deriveP2trAddress(new Uint8Array(randomBytes(32)), 'mainnet').address;
+    const mockEsplora = createServer((req, res) => {
+      if (req.url === `/address/${signetAddr}/utxo`) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify([{ txid: 'cc'.repeat(32), vout: 0, value: 25000, status: { confirmed: true, block_height: 333115 } }]));
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise((r) => mockEsplora.listen(0, '127.0.0.1', r));
+    const gw = createSignetGateway({ esploraUrl: `http://127.0.0.1:${mockEsplora.address().port}` });
+    await new Promise((r) => gw.listen(0, '127.0.0.1', r));
+    const gwBase = `http://127.0.0.1:${gw.address().port}`;
+    try {
+      const okRes = await fetch(`${gwBase}/api/address/${signetAddr}/utxo`);
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.headers.get('cache-control'), 'no-store');
+      const list = await okRes.json();
+      assert.equal(list.length, 1);
+      assert.equal(list[0].value, 25000);
+
+      const mainRes = await fetch(`${gwBase}/api/address/${mainnetAddr}/utxo`);
+      assert.equal(mainRes.status, 400);
+
+      const badPath = await fetch(`${gwBase}/api/address/${signetAddr}/txs`);
+      assert.equal(badPath.status, 400);
+    } finally {
+      gw.close();
+      mockEsplora.close();
+    }
+  });
+
+  it('auto-retries commit propagation races and runs hands-free continuous Fuel Wallet mining, stop handoff, import guard, and withdrawal', async () => {
+    const genesisId = `${'11'.repeat(32)}i0`;
+    const baseState = E.createGenesisState(genesisId, E.V1_SIGNET_PARAMS, 333109);
+    const easyParams = { ...E.V1_SIGNET_PARAMS, powMinBits: 4 };
+
+    // 1. Propagation helper forwards raw commit hex and retries transient bad-txns-inputs-missingorspent
+    const postedHexes = [];
+    let revealAttempts = 0;
+    const hRetry = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setTimeout: (fn) => { fn(); return 0; },
+      fetch: async (url, opts) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        if (url === '/api/tx' && opts?.method === 'POST') {
+          postedHexes.push(opts.body);
+          if (opts.body.startsWith('02000000aa')) return new Response('12'.repeat(32), { status: 200 });
+          revealAttempts++;
+          if (revealAttempts < 3) {
+            return new Response('sendrawtransaction RPC error: {"code":-25,"message":"bad-txns-inputs-missingorspent"}', { status: 400 });
+          }
+          return new Response('34'.repeat(32), { status: 200 });
+        }
+        if (url === `/api/tx/${'12'.repeat(32)}/status`) {
+          return new Response(JSON.stringify({ confirmed: false }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const visible = await hRetry.waitForCommitVisibleOnRelay('12'.repeat(32), {
+      commitHex: '02000000aa' + '00'.repeat(60),
+      maxAttempts: 2,
+      delayMs: 1,
+    });
+    assert.equal(visible, true);
+    assert.equal(postedHexes.length, 1);
+
+    const { block: cand } = E.buildCandidateBlock(
+      baseState,
+      { miner: hRetry.ctx.activePersona.pk, btcRef: { h: 333110, hash: '00'.repeat(32) }, txs: [], grindWork: true },
+      null,
+      easyParams,
+    );
+    const retryRes = await hRetry.postRevealWithPropagationRetry(
+      '02000000bb' + '00'.repeat(60),
+      '34'.repeat(32),
+      { candidate: cand, parentTipId: genesisId, parentHeight: 0 },
+      { maxAttempts: 4, delayMs: 1 },
+    );
+    assert.equal(retryRes.ok, true);
+    assert.equal(revealAttempts, 3);
+
+    // 2. End-to-end hands-free Fuel Wallet continuous miner: mines 1 block with zero Xverse popups, retries missing-input once, confirms, stops cleanly, and sweeps remaining fuel!
+    const broadcastTxs = [];
+    let firstRevealRejected = false;
+    let minedRevealTxid = null;
+    let confirmPollCount = 0;
+    let hLoop;
+    hLoop = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setTimeout: (fn) => globalThis.setTimeout(fn, 1),
+      enqueueTipHint: () => {
+        // Stop right after the first block confirms and is announced
+        hLoop.stopContinuousSignetMining();
+      },
+      replayVerifiedChainFromOrd: async (_g, tipId) => ({
+        confirmationVerified: true,
+        state: { tipId, height: 1 },
+      }),
+      fetch: async (url, opts) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        if (url.startsWith('/api/address/') && url.endsWith('/utxo')) {
+          return new Response(JSON.stringify([
+            { txid: '77'.repeat(32), vout: 0, value: 25_000, status: { confirmed: true, block_height: 333109 } },
+          ]), { status: 200 });
+        }
+        if (url === '/api/tx' && opts?.method === 'POST') {
+          const hex = String(opts.body);
+          if (broadcastTxs.length === 1 && !firstRevealRejected) {
+            firstRevealRejected = true;
+            return new Response('bad-txns-inputs-missingorspent', { status: 400 });
+          }
+          let txid;
+          try {
+            txid = parseSingleInputSegwitTx(hex).txid;
+          } catch {
+            txid = hLoop.signetMinerState.commitTxid || doubleSha256ReversedHex(E.hexToBytes(hex));
+          }
+          broadcastTxs.push({ hex, txid });
+          if (broadcastTxs.length === 2) minedRevealTxid = txid;
+          return new Response(txid, { status: 200 });
+        }
+        if (url.startsWith('/api/tx/') && url.endsWith('/status')) {
+          const txid = url.split('/')[3];
+          if (minedRevealTxid && txid === minedRevealTxid) {
+            confirmPollCount++;
+            if (confirmPollCount >= 1) {
+              return new Response(JSON.stringify({ confirmed: true, block_height: 333111 }), { status: 200 });
+            }
+          }
+          return new Response(JSON.stringify({ confirmed: false }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    await hLoop.startContinuousSignetMining();
+    assert.equal(firstRevealRejected, true, 'Expected transient reveal retry during hands-free loop');
+    assert.equal(broadcastTxs.length, 2, 'Expected commit tx + reveal tx broadcast');
+    assert.equal(hLoop.signetMinerState.blocksMinedSession, 1);
+    assert.equal(hLoop.signetMinerState.earnedI0Session, E.blockRewardForHeight(1, easyParams));
+    assert.equal(hLoop.signetMinerState.loopRunning, false);
+    assert(hLoop.fuelWalletState.pendingChangeUtxo !== null, 'Expected change UTXO tracked for next block/withdraw');
+    assert(hLoop.domNodes['mine-kpis'].children.length === 4, 'Expected 4 KPI tiles on Mining page');
+    assert(hLoop.domNodes['mine-control-card'].children.length === 2, 'Expected Mining control card rendered');
+    assert(hLoop.domNodes['mine-fuel-card'].children.length === 2, 'Expected Fuel Wallet card rendered');
+    assert(hLoop.domNodes['mine-log-card'].children.length === 2, 'Expected Live Mining Log card rendered');
+
+    // Withdraw remaining change UTXO back to a Signet address
+    const withdrawDest = E.deriveP2trAddress(new Uint8Array(randomBytes(32)), 'signet').address;
+    const withdrew = await hLoop.withdrawFuelWalletTo(withdrawDest);
+    assert.equal(withdrew, true);
+    assert.equal(broadcastTxs.length, 3, 'Expected withdrawal tx broadcast');
+    assert.equal(hLoop.fuelWalletState.pendingChangeUtxo, null);
+
+    // Import key validation + guard while running
+    assert.throws(() => hLoop.importFuelWalletKeyHex('not-hex'), /64 hex/);
+    const importedKeyHex = '42'.repeat(32);
+    const importedAddr = hLoop.importFuelWalletKeyHex(importedKeyHex);
+    assert.equal(importedAddr, E.deriveP2trAddress(importedKeyHex, 'signet').address);
+
+    // Refuses import and withdraw while loopRunning is true
+    hLoop.signetMinerState.loopRunning = true;
+    assert.throws(() => hLoop.importFuelWalletKeyHex('43'.repeat(32)), /Stop mining/);
+    const blockedWithdraw = await hLoop.withdrawFuelWalletTo(withdrawDest);
+    assert.equal(blockedWithdraw, false);
+    hLoop.signetMinerState.loopRunning = false;
+
+    // Stopping while an already-broadcast reveal is pending hands off to passive confirm poll without mining another block
+    let pollTriggered = false;
+    hLoop.ctx.setInterval = (fn) => { pollTriggered = true; return 456; };
+    hLoop.signetMinerState.pendingLoopReveal = {
+      attemptId: 99,
+      revealTxid: '99'.repeat(32),
+      inscriptionId: `${'99'.repeat(32)}i0`,
+      announcement: { id: `${'99'.repeat(32)}i0`, h: 2, prev: genesisId },
+      recoveryRec: null,
+    };
+    hLoop.stopContinuousSignetMining();
+    assert.equal(pollTriggered, true, 'Expected stop while pending reveal to start passive confirmation poll');
+    assert.equal(hLoop.signetMinerState.phase, 'waiting_confirm');
+    hLoop.stopSignetMinerConfirmPoll();
   });
 });

@@ -2957,7 +2957,6 @@
 
     function registerBroadcastedReveal({
       attemptId,
-      parentTipId,
       revealTxid,
       inscriptionId,
       announcement,
@@ -2970,7 +2969,6 @@
       if (recoveryRec) recoveryRec.status = 'broadcasted';
       signetMinerState.pendingLoopReveal = {
         attemptId,
-        parentTipId: parentTipId || announcement?.prev || null,
         revealTxid,
         inscriptionId,
         announcement,
@@ -2980,6 +2978,16 @@
       if (startPassivePoll) {
         startSignetMinerConfirmPoll(attemptId, revealTxid, announcement, recoveryRec);
       }
+    }
+
+    function markPendingRevealMissingOnRelay({ attemptId, revealTxid, recoveryRec }) {
+      if (signetMinerState.activeAttemptId !== attemptId) return;
+      signetMinerState.broadcastOk = false;
+      if (recoveryRec) recoveryRec.status = 'manual_push';
+      signetMinerState.error = `Reveal ${shortId(revealTxid)} missing on relay; click RETRY BROADCAST or keep waiting for confirmation.`;
+      signetMinerState.phase = 'manual_push';
+      addMineLog(signetMinerState.error, 'bad');
+      renderSignetMinerUi();
     }
 
     async function retryBrowserRevealBroadcast(expectedAttemptId = signetMinerState.activeAttemptId) {
@@ -3012,7 +3020,6 @@
         if (bRes.ok) {
           registerBroadcastedReveal({
             attemptId,
-            parentTipId: validationCtx.parentTipId,
             revealTxid,
             inscriptionId,
             announcement,
@@ -3027,8 +3034,19 @@
         return false;
       } catch (staleErr) {
         if (!isOwned()) return false;
-        if (recoveryRec) recoveryRec.status = 'stale_before_broadcast';
-        signetMinerState.error = `Refused stale reveal retry: ${staleErr?.message || staleErr}`;
+        if (staleErr?.isStaleCandidate) {
+          if (recoveryRec) recoveryRec.status = 'stale_before_broadcast';
+          if (signetMinerState.pendingLoopReveal?.attemptId === attemptId) {
+            signetMinerState.pendingLoopReveal = null;
+          }
+          if (signetMinerState.activePollAttemptId === attemptId) {
+            stopSignetMinerConfirmPoll();
+          }
+          signetMinerState.phase = 'error';
+          signetMinerState.error = `Refused stale reveal retry (mining gate retired, recovery bundle preserved): ${staleErr.message}`;
+        } else {
+          signetMinerState.error = `Reveal retry validation failed: ${staleErr?.message || staleErr}`;
+        }
         showMsg('action-msg', signetMinerState.error, 'err-b');
         return false;
       } finally {
@@ -3237,10 +3255,12 @@
 
     async function recordConfirmedMinedAttempt({ attemptId, blockHeight, inscriptionId, announcement, recoveryRec }) {
       const h = announcement?.h || 1;
+      signetMinerState.broadcastOk = true;
+      signetMinerState.error = null;
+      signetMinerState.confirmedBtcHeight = blockHeight;
+      if (recoveryRec) recoveryRec.status = 'confirmed';
       if (!signetMinerState.recordedConfirmAttempts.has(attemptId)) {
         signetMinerState.recordedConfirmAttempts.add(attemptId);
-        if (recoveryRec) recoveryRec.status = 'confirmed';
-        signetMinerState.confirmedBtcHeight = blockHeight;
         signetMinerState.blocksMinedSession += 1;
         signetMinerState.earnedI0Session += E.blockRewardForHeight(h, PARAMS);
         signetMinerState.phase = 'confirmed';
@@ -3248,8 +3268,8 @@
           try { await entmootNet.publish('i0-blk', JSON.stringify(announcement)); } catch {}
         }
         addMineLog(`CONFIRMED Block #${h} @ BTC #${blockHeight} (+${fmtI0(E.blockRewardForHeight(h, PARAMS))} I0) -> ${shortId(inscriptionId)}`, 'ok');
-        renderSignetMinerUi();
       }
+      renderSignetMinerUi();
     }
 
     function isConfirmedTipAdopted(inscriptionId, targetHeight) {
@@ -3321,11 +3341,11 @@
               if (r.status === 404) {
                 pend.missingPolls = (pend.missingPolls || 0) + 1;
                 if (pend.missingPolls >= 5) {
-                  signetMinerState.broadcastOk = false;
-                  if (pend.recoveryRec) pend.recoveryRec.status = 'manual_push';
-                  signetMinerState.error = `Reveal ${shortId(pend.revealTxid)} missing on relay; click RETRY BROADCAST or keep waiting for confirmation.`;
-                  signetMinerState.phase = 'manual_push';
-                  addMineLog(signetMinerState.error, 'bad');
+                  markPendingRevealMissingOnRelay({
+                    attemptId: pend.attemptId,
+                    revealTxid: pend.revealTxid,
+                    recoveryRec: pend.recoveryRec,
+                  });
                   startSignetMinerConfirmPoll(pend.attemptId, pend.revealTxid, pend.announcement, pend.recoveryRec);
                   signetMinerState.loopRunning = false;
                   break;
@@ -3633,7 +3653,6 @@
               const loopStoppedDuringPost = !isLoopActive();
               registerBroadcastedReveal({
                 attemptId,
-                parentTipId,
                 revealTxid: revealed.revealTxid,
                 inscriptionId: revealed.inscriptionId,
                 announcement: signetMinerState.announcement,
@@ -3934,20 +3953,25 @@
     }
 
     async function revalidateCandidateAnchor(candidate, expectedParentId, expectedParentHeight) {
+      const staleError = (msg) => {
+        const e = new Error(msg);
+        e.isStaleCandidate = true;
+        return e;
+      };
       const preElig = getSignetMinerEligibility();
       if (!preElig.ok) throw new Error(preElig.reason);
       if (ordState.tipId !== expectedParentId || ordState.height !== expectedParentHeight) {
-        throw new Error(`EyeZero chain tip moved (${shortId(expectedParentId)} -> ${shortId(ordState.tipId)}); aborting stale block #${candidate.h}`);
+        throw staleError(`EyeZero chain tip moved (${shortId(expectedParentId)} -> ${shortId(ordState.tipId)}); aborting stale block #${candidate.h}`);
       }
       // Verify parent block itself is Merkle-verified on the active Bitcoin chain FIRST,
       // then re-read live tip & anchor hash AFTER replay so any reorg during parent replay fails closed!
       if (expectedParentId && expectedParentId !== genesisIdPinned) {
         const parentReplay = await replayVerifiedChainFromOrd(genesisIdPinned, expectedParentId);
         if (!parentReplay?.confirmationVerified || parentReplay.state?.tipId !== expectedParentId) {
-          throw new Error(`Parent block ${shortId(expectedParentId)} failed active-chain Merkle verification`);
+          throw staleError(`Parent block ${shortId(expectedParentId)} failed active-chain Merkle verification`);
         }
         if (parentReplay.state.tipBtcHeight > candidate.btcRef.h) {
-          throw new Error(`Parent block ${shortId(expectedParentId)} reconfirmed at #${parentReplay.state.tipBtcHeight} above candidate anchor #${candidate.btcRef.h}`);
+          throw staleError(`Parent block ${shortId(expectedParentId)} reconfirmed at #${parentReplay.state.tipBtcHeight} above candidate anchor #${candidate.btcRef.h}`);
         }
       }
       const [liveHeightRaw, liveAnchorHashRaw] = await Promise.all([
@@ -3957,19 +3981,19 @@
       const liveHeight = Number(liveHeightRaw);
       const liveAnchorHash = String(liveAnchorHashRaw || '').toLowerCase();
       if (!Number.isInteger(liveHeight) || liveHeight < candidate.btcRef.h) {
-        throw new Error(`Signet tip #${liveHeight} is behind candidate anchor #${candidate.btcRef.h}`);
+        throw staleError(`Signet tip #${liveHeight} is behind candidate anchor #${candidate.btcRef.h}`);
       }
       if (!HEX64_RE.test(liveAnchorHash) || liveAnchorHash !== candidate.btcRef.hash.toLowerCase()) {
-        throw new Error(`Signet anchor block #${candidate.btcRef.h} reorged (${shortId(candidate.btcRef.hash)} -> ${shortId(liveAnchorHash)})`);
+        throw staleError(`Signet anchor block #${candidate.btcRef.h} reorged (${shortId(candidate.btcRef.hash)} -> ${shortId(liveAnchorHash)})`);
       }
       if (liveHeight + 1 > candidate.btcRef.h + PARAMS.btcRefMaxLag) {
-        throw new Error(`Candidate anchor #${candidate.btcRef.h} expired at Signet tip #${liveHeight} (max lag ${PARAMS.btcRefMaxLag})`);
+        throw staleError(`Candidate anchor #${candidate.btcRef.h} expired at Signet tip #${liveHeight} (max lag ${PARAMS.btcRefMaxLag})`);
       }
       // Re-check eligibility and selected parent AFTER all awaits!
       const postElig = getSignetMinerEligibility();
       if (!postElig.ok) throw new Error(postElig.reason);
       if (ordState.tipId !== expectedParentId || ordState.height !== expectedParentHeight) {
-        throw new Error(`EyeZero chain tip moved during validation (${shortId(expectedParentId)} -> ${shortId(ordState.tipId)})`);
+        throw staleError(`EyeZero chain tip moved during validation (${shortId(expectedParentId)} -> ${shortId(ordState.tipId)})`);
       }
       return { liveHeight, liveAnchorHash };
     }
@@ -4031,6 +4055,10 @@
       let inFlight = false;
 
       const isPollActive = () => signetMinerState.activePollAttemptId === attemptId && !ctrl.signal.aborted;
+      let missingPolls = signetMinerState.pendingLoopReveal?.attemptId === attemptId
+        ? (signetMinerState.pendingLoopReveal.missingPolls || 0)
+        : 0;
+      let missingNoticeShown = missingPolls >= 5;
 
       const tick = async () => {
         if (!isPollActive() || inFlight) return;
@@ -4040,9 +4068,25 @@
             ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
             : ctrl.signal;
           const r = await fetch(`/api/tx/${revealTxid}/status`, { signal: sig });
-          if (!isPollActive() || !r.ok) return;
+          if (!isPollActive()) return;
+          if (r.status === 404) {
+            missingPolls += 1;
+            if (signetMinerState.pendingLoopReveal?.attemptId === attemptId) {
+              signetMinerState.pendingLoopReveal.missingPolls = missingPolls;
+            }
+            if (missingPolls >= 5 && !missingNoticeShown) {
+              missingNoticeShown = true;
+              markPendingRevealMissingOnRelay({ attemptId, revealTxid, recoveryRec });
+            }
+            return;
+          }
+          if (!r.ok) return;
           const st = await r.json();
           if (!isPollActive()) return;
+          missingPolls = 0;
+          if (signetMinerState.pendingLoopReveal?.attemptId === attemptId) {
+            signetMinerState.pendingLoopReveal.missingPolls = 0;
+          }
           if (st?.confirmed && Number.isInteger(st.block_height) && st.block_height >= 1) {
             // Verify full EyeZero consensus replay before marking confirmed (Bitcoin inclusion alone is not EyeZero validity)
             const insId = announcement?.id || `${revealTxid}i0`;
@@ -4416,7 +4460,6 @@
         if (bRes.ok) {
           registerBroadcastedReveal({
             attemptId,
-            parentTipId,
             revealTxid: revealed.revealTxid,
             inscriptionId: revealed.inscriptionId,
             announcement: signetMinerState.announcement,

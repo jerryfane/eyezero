@@ -98,14 +98,16 @@ describe('Zero-node Esplora miner and --loop mode', () => {
     const txUnconfId = '33'.repeat(32);
     const txReorgId = '44'.repeat(32);
     const txBadSpkId = '55'.repeat(32);
+    const txMissingId = '66'.repeat(32);
     const activeBlockHash = 'aa'.repeat(32);
 
     const txs = new Map([
-      [txRawId, { status: { confirmed: true, block_height: 333109, block_hash: activeBlockHash }, vin: [{ witness: rawFix.witness, prevout: { scriptpubkey: rawFix.scriptpubkey } }] }],
-      [txBrId, { status: { confirmed: true, block_height: 333109, block_hash: activeBlockHash }, vin: [{ witness: brFix.witness, prevout: { scriptpubkey: brFix.scriptpubkey } }] }],
-      [txUnconfId, { status: { confirmed: false }, vin: [{ witness: rawFix.witness, prevout: { scriptpubkey: rawFix.scriptpubkey } }] }],
-      [txReorgId, { status: { confirmed: true, block_height: 333109, block_hash: 'bb'.repeat(32) }, vin: [{ witness: rawFix.witness, prevout: { scriptpubkey: rawFix.scriptpubkey } }] }],
-      [txBadSpkId, { status: { confirmed: true, block_height: 333109, block_hash: activeBlockHash }, vin: [{ witness: rawFix.witness, prevout: { scriptpubkey: `5120${'ff'.repeat(32)}` } }] }],
+      [txRawId, { txid: txRawId, status: { confirmed: true, block_height: 333109, block_hash: activeBlockHash }, vin: [{ witness: rawFix.witness, prevout: { scriptpubkey: rawFix.scriptpubkey } }] }],
+      [txBrId, { txid: txBrId, status: { confirmed: true, block_height: 333109, block_hash: activeBlockHash }, vin: [{ witness: brFix.witness, prevout: { scriptpubkey: brFix.scriptpubkey } }] }],
+      [txUnconfId, { txid: txUnconfId, status: { confirmed: false }, vin: [{ witness: rawFix.witness, prevout: { scriptpubkey: rawFix.scriptpubkey } }] }],
+      [txReorgId, { txid: txReorgId, status: { confirmed: true, block_height: 333109, block_hash: 'bb'.repeat(32) }, vin: [{ witness: rawFix.witness, prevout: { scriptpubkey: rawFix.scriptpubkey } }] }],
+      [txBadSpkId, { txid: txBadSpkId, status: { confirmed: true, block_height: 333109, block_hash: activeBlockHash }, vin: [{ witness: rawFix.witness, prevout: { scriptpubkey: `5120${'ff'.repeat(32)}` } }] }],
+      [txMissingId, { status: { confirmed: true, block_height: 333109, block_hash: activeBlockHash }, vin: [{ witness: rawFix.witness, prevout: { scriptpubkey: rawFix.scriptpubkey } }] }],
     ]);
 
     const srv = createServer((req, res) => {
@@ -136,6 +138,7 @@ describe('Zero-node Esplora miner and --loop mode', () => {
       await assert.rejects(() => fetchInscriptionFromEsplora(base, `${txUnconfId}i0`), /not yet confirmed/);
       await assert.rejects(() => fetchInscriptionFromEsplora(base, `${txReorgId}i0`), /not on active chain/);
       await assert.rejects(() => fetchInscriptionFromEsplora(base, `${txBadSpkId}i0`), /commitment does not match P2TR prevout/);
+      await assert.rejects(() => fetchInscriptionFromEsplora(base, `${txMissingId}i0`), /missing or mismatched txid/);
     } finally {
       srv.close();
     }
@@ -171,11 +174,11 @@ describe('Zero-node Esplora miner and --loop mode', () => {
       if (req.url === '/block-height/101') { res.writeHead(200); return res.end(h101Hash); }
       if (req.url === `/tx/${genTxid}`) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ status: { confirmed: true, block_height: 100, block_hash: h100Hash }, vin: [{ witness: genFix.witness, prevout: { scriptpubkey: genFix.scriptpubkey } }] }));
+        return res.end(JSON.stringify({ txid: genTxid, status: { confirmed: true, block_height: 100, block_hash: h100Hash }, vin: [{ witness: genFix.witness, prevout: { scriptpubkey: genFix.scriptpubkey } }] }));
       }
       if (req.url === `/tx/${b1Txid}`) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ status: { confirmed: true, block_height: 101, block_hash: h101Hash }, vin: [{ witness: b1Fix.witness, prevout: { scriptpubkey: b1Fix.scriptpubkey } }] }));
+        return res.end(JSON.stringify({ txid: b1Txid, status: { confirmed: true, block_height: 101, block_hash: h101Hash }, vin: [{ witness: b1Fix.witness, prevout: { scriptpubkey: b1Fix.scriptpubkey } }] }));
       }
       res.writeHead(404);
       res.end('not found');
@@ -225,10 +228,17 @@ describe('Zero-node Esplora miner and --loop mode', () => {
     const fixB = makeTaprootRevealFixture({ bodyBytes: Buffer.from(JSON.stringify(payB), 'utf8') });
 
     let serveTxids = true;
+    let failFirstTxids = false;
+    let txidsCalls = 0;
     const srv = createServer((req, res) => {
       if (req.url === '/block-height/100') { res.writeHead(200); return res.end(h100Hash); }
       if (req.url === '/block-height/101') { res.writeHead(200); return res.end(h101Hash); }
       if (req.url === `/block/${h101Hash}/txids` && serveTxids) {
+        txidsCalls += 1;
+        if (failFirstTxids && txidsCalls === 1) {
+          res.writeHead(503);
+          return res.end('transient txids error');
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify(['00'.repeat(32), b1BTxid, b1ATxid])); // B is earlier in block than A!
       }
@@ -255,6 +265,16 @@ describe('Zero-node Esplora miner and --loop mode', () => {
       const r2 = await syncBestTipFromOrd({ ordUrl: null, esploraUrl: base, genesisId: genId, candidateTipIds: [b1BId, b1AId], params: testParams });
       assert.equal(r1.state.tipId, b1BId);
       assert.equal(r2.state.tipId, b1BId);
+
+      // Even when the first /block/<hash>/txids returns HTTP 503 and the second succeeds, the 0 sentinel must NEVER win!
+      failFirstTxids = true;
+      txidsCalls = 0;
+      const r3 = await syncBestTipFromOrd({ ordUrl: null, esploraUrl: base, genesisId: genId, candidateTipIds: [b1AId, b1BId], params: testParams });
+      assert.equal(r3.state.tipId, b1BId);
+      txidsCalls = 0;
+      const r4 = await syncBestTipFromOrd({ ordUrl: null, esploraUrl: base, genesisId: genId, candidateTipIds: [b1BId, b1AId], params: testParams });
+      assert.equal(r4.state.tipId, b1BId);
+      failFirstTxids = false;
 
       // Without /block/<hash>/txids, equal-work same-block tie MUST error instead of picking first hint!
       serveTxids = false;
@@ -332,6 +352,23 @@ describe('Zero-node Esplora miner and --loop mode', () => {
       assert.equal(summary.minedBlocks, 0);
       assert.equal(summary.stopped, true);
       assert.equal(events[0].event, 'waiting');
+
+      // Caller-supplied >16 explicit hints must never be silently dropped!
+      const manyHints = Array.from({ length: 18 }, (_, i) => `${i.toString(16).padStart(2, '0').repeat(32)}i0`);
+      const ac2 = new AbortController();
+      ac2.abort();
+      const s2 = await runMinerLoop(
+        {
+          network: 'signet',
+          genesis: `${'aa'.repeat(32)}i0`,
+          'esplora-url': base,
+          'tip-hints': manyHints.join(','),
+          'miner-pubkey': getPublicKeyHex('42'.repeat(32)),
+          'dry-run': true,
+        },
+        { signal: ac2.signal, onEvent: () => {} },
+      );
+      for (const h of manyHints) assert(s2.knownTips.includes(h), `Missing explicit hint ${h}`);
     } finally {
       srv.close();
     }

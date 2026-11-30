@@ -306,7 +306,8 @@ async function waitForEsploraTxVisible(esploraUrl, txid, signal = null) {
   return false;
 }
 
-async function rpcCall(rpcUrl, rpcAuth, method, params = []) {
+async function rpcCall(rpcUrl, rpcAuth, method, params = [], signal = null) {
+  if (signal?.aborted) throw makeAbortError(`RPC ${method} aborted`);
   const headers = { 'content-type': 'application/json' };
   if (rpcAuth) {
     headers.authorization = `Basic ${Buffer.from(rpcAuth).toString('base64')}`;
@@ -315,9 +316,12 @@ async function rpcCall(rpcUrl, rpcAuth, method, params = []) {
     method: 'POST',
     headers,
     body: JSON.stringify({ jsonrpc: '1.0', id: 1, method, params }),
-    signal: AbortSignal.timeout(ORD_TIMEOUT_MS),
+    signal: combinedTimeoutSignal(ORD_TIMEOUT_MS, signal),
   });
-  if (!r.ok) throw new Error(`RPC ${method} HTTP ${r.status}`);
+  if (!r.ok) {
+    await r.body?.cancel?.().catch(() => {});
+    throw new Error(`RPC ${method} HTTP ${r.status}`);
+  }
   const body = await r.json();
   if (body.error) throw new Error(`RPC ${method}: ${body.error.message}`);
   return body.result;
@@ -551,8 +555,8 @@ export async function fetchInscriptionFromEsplora(esploraUrl, inscriptionId, { s
   const revealTxid = inscriptionId.slice(0, 64).toLowerCase();
   const envelopeIndex = Number(inscriptionId.slice(65));
   const tx = await esploraJson(esploraUrl, `/tx/${revealTxid}`, MAX_ESPLORA_TX_BYTES, signal);
-  if (tx?.txid !== undefined && String(tx.txid).toLowerCase() !== revealTxid) {
-    throw new Error(`Esplora /tx/${revealTxid} returned mismatched txid ${tx.txid}`);
+  if (typeof tx?.txid !== 'string' || tx.txid.toLowerCase() !== revealTxid) {
+    throw new Error(`Esplora /tx/${revealTxid} returned missing or mismatched txid (${tx?.txid ?? 'missing'})`);
   }
   if (!tx?.status?.confirmed || !Number.isInteger(tx.status.block_height) || tx.status.block_height < 1) {
     throw new Error(`Inscription ${inscriptionId} is not yet confirmed on Esplora`);
@@ -617,18 +621,20 @@ export async function verifyRevealOnBitcoind(
   rpcUrl,
   rpcAuth,
   { revealTxid, envelopeIndex = 0, expectedBodyBytes, expectedBtcHeight, expectedRefH, expectedRefHash },
+  signal = null,
 ) {
+  if (signal?.aborted) throw makeAbortError('bitcoind reveal verification aborted');
   if (!HEX64_RE.test(revealTxid)) throw new Error(`Invalid reveal txid: ${revealTxid}`);
   if (!Number.isInteger(envelopeIndex) || envelopeIndex < 0) {
     throw new Error(`Invalid inscription envelope index: ${envelopeIndex}`);
   }
 
   const rpcQueries = [
-    rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [revealTxid, true]),
-    rpcCall(rpcUrl, rpcAuth, 'getblockhash', [expectedBtcHeight]),
+    rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [revealTxid, true], signal),
+    rpcCall(rpcUrl, rpcAuth, 'getblockhash', [expectedBtcHeight], signal),
   ];
   const checkRef = expectedRefH !== undefined;
-  if (checkRef) rpcQueries.push(rpcCall(rpcUrl, rpcAuth, 'getblockhash', [expectedRefH]));
+  if (checkRef) rpcQueries.push(rpcCall(rpcUrl, rpcAuth, 'getblockhash', [expectedRefH], signal));
   const [revealTx, activeBlockHash, activeRefHash] = await Promise.all(rpcQueries);
 
   if (!revealTx?.confirmations || revealTx.confirmations < 1) {
@@ -651,7 +657,7 @@ export async function verifyRevealOnBitcoind(
   if (controlBlock.length < 33 || (controlBlock.length - 33) % 32 !== 0) {
     throw new Error(`Reveal tx ${revealTxid} vin[${vinIdx}] has invalid Taproot control block length (${controlBlock.length})`);
   }
-  const prevTx = await rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [targetVin.txid, true]);
+  const prevTx = await rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [targetVin.txid, true], signal);
   const prevOut = prevTx?.vout?.[targetVin.vout];
   const spkHex = prevOut?.scriptPubKey?.hex?.toLowerCase();
   if (!prevOut || prevOut.scriptPubKey?.type !== 'witness_v1_taproot' || !spkHex || !/^5120[0-9a-f]{64}$/.test(spkHex)) {
@@ -729,7 +735,7 @@ async function loadAuthenticatedGenesis({
         envelopeIndex: Number(genesisId.slice(65)),
         expectedBodyBytes: rawGenesis,
         expectedBtcHeight: genesisMeta.height,
-      });
+      }, signal);
     }
   } else {
     const res = await fetchInscriptionFromEsplora(esploraUrl, genesisId, { signal, blockTxidsCache });
@@ -742,7 +748,7 @@ async function loadAuthenticatedGenesis({
         envelopeIndex: Number(genesisId.slice(65)),
         expectedBodyBytes: rawGenesis,
         expectedBtcHeight: genesisMeta.height,
-      });
+      }, signal);
     }
   }
   let rawGenesisDoc;
@@ -817,7 +823,7 @@ export async function syncChainFromOrd({
         envelopeIndex: Number(genesisId.slice(65)),
         expectedBodyBytes: genesisBodyBytes,
         expectedBtcHeight: genesisMeta.height,
-      });
+      }, signal);
     }
     genesisBtcHeight = genesisMeta.height;
   } else {
@@ -828,7 +834,7 @@ export async function syncChainFromOrd({
         envelopeIndex: Number(genesisId.slice(65)),
         expectedBodyBytes: genRes.rawBodyBytes,
         expectedBtcHeight: genRes.meta.height,
-      });
+      }, signal);
     }
     genesisBtcHeight = genRes.meta.height;
   }
@@ -880,7 +886,7 @@ export async function syncChainFromOrd({
     }
     if (!hashCache.has(content.btcRef.h)) {
       const refHash = rpcUrl
-        ? String(await rpcCall(rpcUrl, rpcAuth, 'getblockhash', [content.btcRef.h])).toLowerCase()
+        ? String(await rpcCall(rpcUrl, rpcAuth, 'getblockhash', [content.btcRef.h], signal)).toLowerCase()
         : ordUrl
           ? String(await ordJson(ordUrl, `/r/blockhash/${content.btcRef.h}`, MAX_ORD_BODY_BYTES, signal)).toLowerCase()
           : (await esploraText(esploraUrl, `/block-height/${content.btcRef.h}`, 16 * 1024, signal)).toLowerCase();
@@ -896,7 +902,7 @@ export async function syncChainFromOrd({
         expectedBtcHeight: meta.height,
         expectedRefH: content.btcRef.h,
         expectedRefHash: hashCache.get(content.btcRef.h),
-      });
+      }, signal);
     }
     if (sharedBlockCache) sharedBlockCache.set(cursor, cached);
 
@@ -957,6 +963,7 @@ export async function syncChainFromOrd({
   fetched.reverse();
 
   let state = checkpointBoot ?? createGenesisState(genesisId, replayParams, genesisBtcHeight);
+  let lastMeta = null;
   for (const { block, meta } of fetched) {
     state = applyBlock(
       state,
@@ -964,13 +971,19 @@ export async function syncChainFromOrd({
       { btcHeight: meta.height, inscriptionNumber: meta.number, getBlockHash: (h) => hashCache.get(h) ?? null },
       replayParams,
     );
+    lastMeta = meta;
   }
+  const tipNumberResolved = lastMeta
+    ? (ordUrl ? (Number.isSafeInteger(lastMeta.number) && lastMeta.number >= 0) : Boolean(lastMeta.numberResolved))
+    : true;
   return {
     state,
     blockCount: state.height,
     replayedBlocks: fetched.length,
     bootedFromCheckpoint: Boolean(checkpointBoot),
     genesisBtcHeight,
+    tipNumberResolved,
+    tipBlockHash: lastMeta?.blockhash ?? null,
     trustModel: rpcUrl
       ? 'bitcoind-rpc-verified-p2tr-envelope'
       : ordUrl
@@ -997,8 +1010,7 @@ export async function syncBestTipFromOrd({
   const sharedBlockCache = new Map();
   const txidsCache = blockTxidsCache ?? new Map();
   const deadlineMs = Date.now() + totalBudgetMs;
-  let best = null;
-  let tiedTipIds = [];
+  const byTipId = new Map();
   let lastErr = null;
   for (const tipId of uniqueTips) {
     if (signal?.aborted) throw makeAbortError('Fork-choice sync aborted');
@@ -1019,31 +1031,73 @@ export async function syncBestTipFromOrd({
         deadlineMs,
         signal,
       });
-      if (!best) {
-        best = res;
-        tiedTipIds = [res.state.tipId];
-      } else {
-        const cmp = compareChainTips(res.state, best.state);
-        if (cmp > 0) {
-          best = res;
-          tiedTipIds = [res.state.tipId];
-        } else if (cmp === 0 && res.state.tipId !== best.state.tipId) {
-          tiedTipIds.push(res.state.tipId);
-        }
+      if (!byTipId.has(res.state.tipId)) {
+        byTipId.set(res.state.tipId, res);
       }
     } catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
       lastErr = err;
     }
   }
-  if (!best) throw new Error(`No valid confirmed chain found among candidate tips${lastErr ? `: ${lastErr.message}` : ''}`);
-  if (tiedTipIds.length > 1) {
+  if (byTipId.size === 0) {
+    throw new Error(`No valid confirmed chain found among candidate tips${lastErr ? `: ${lastErr.message}` : ''}`);
+  }
+  const candidates = [...byTipId.values()];
+  let maxWork = candidates[0].state.cumulativeWork;
+  for (const c of candidates) {
+    if (c.state.cumulativeWork > maxWork) maxWork = c.state.cumulativeWork;
+  }
+  const maxWorkCandidates = candidates.filter((c) => c.state.cumulativeWork === maxWork);
+  let minBtcHeight = maxWorkCandidates[0].state.tipBtcHeight;
+  for (const c of maxWorkCandidates) {
+    if (c.state.tipBtcHeight < minBtcHeight) minBtcHeight = c.state.tipBtcHeight;
+  }
+  const sameBlockTop = maxWorkCandidates.filter((c) => c.state.tipBtcHeight === minBtcHeight);
+  if (sameBlockTop.length === 1) return sameBlockTop[0];
+
+  // Equal-work same-block tie: NEVER let an unresolved 0 sentinel win!
+  // Reconcile all contenders from the same /block/<hash>/txids list when using Esplora.
+  if (!ordUrl && esploraUrl && sameBlockTop.some((c) => !c.tipNumberResolved)) {
+    const sharedHash = sameBlockTop.find((c) => c.tipBlockHash)?.tipBlockHash ?? null;
+    if (sharedHash) {
+      let txids = txidsCache.get(sharedHash) ?? null;
+      if (!txids) {
+        try {
+          const fetched = await esploraJson(esploraUrl, `/block/${sharedHash}/txids`, MAX_ESPLORA_TX_BYTES, signal);
+          if (Array.isArray(fetched)) {
+            txids = fetched.map((id) => String(id).toLowerCase());
+            txidsCache.set(sharedHash, txids);
+          }
+        } catch (err) {
+          if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        }
+      }
+      if (Array.isArray(txids)) {
+        for (const c of sameBlockTop) {
+          if (c.tipBlockHash !== sharedHash) continue;
+          const idx = txids.indexOf(c.state.tipId.slice(0, 64).toLowerCase());
+          if (idx >= 0) {
+            c.state.tipInscriptionNumber = idx;
+            c.tipNumberResolved = true;
+          }
+        }
+      }
+    }
+  }
+  if (sameBlockTop.some((c) => !c.tipNumberResolved)) {
     throw new Error(
-      `Unresolved equal-work same-block fork tie between ${tiedTipIds.join(', ')}: ` +
-      'provide --ord-url or an Esplora server supporting /block/<hash>/txids to resolve ordinal order deterministically',
+      `Unresolved equal-work same-block fork tie between ${sameBlockTop.map((c) => c.state.tipId).join(', ')}: ` +
+      'could not resolve deterministic in-block ordinal order for every contending tip',
     );
   }
-  return best;
+  sameBlockTop.sort((a, b) => a.state.tipInscriptionNumber - b.state.tipInscriptionNumber);
+  if (sameBlockTop[0].state.tipInscriptionNumber === sameBlockTop[1].state.tipInscriptionNumber) {
+    throw new Error(
+      `Unresolved equal-work same-block fork tie between ${sameBlockTop.map((c) => c.state.tipId).join(', ')}: ` +
+      'contending tips report identical ordinal order',
+    );
+  }
+  return sameBlockTop[0];
 }
 
 function readEntmootTopic({ entmootBin, entmootData, groupId, topic, limit = 500 }) {
@@ -1129,6 +1183,8 @@ export function resolveMinerOptions(rawOpts) {
 async function checkAndAnnounceConfirmation({
   ordUrl = null,
   esploraBase = null,
+  rpcUrl = null,
+  rpcAuth = null,
   inscriptionId,
   revealTxid,
   announcement,
@@ -1143,8 +1199,36 @@ async function checkAndAnnounceConfirmation({
       if (Number.isInteger(meta?.height) && meta.height >= 1) confirmedHeight = meta.height;
     } catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
-      if (err?.status === 404) missingStatus = true;
-      else throw err;
+      if (err?.status === 404) {
+        // An ord 404 may simply mean ord has not indexed the tx yet; verify with the broadcast backend before declaring dropped!
+        if (esploraBase) {
+          try {
+            const st = await esploraJson(esploraBase, `/tx/${revealTxid}/status`, 16 * 1024, signal);
+            if (st && typeof st.confirmed === 'boolean') {
+              missingStatus = false;
+            } else {
+              missingStatus = true;
+            }
+          } catch (espErr) {
+            if (espErr?.name === 'AbortError' || signal?.aborted) throw espErr;
+            if (espErr?.status === 404) missingStatus = true;
+            else throw espErr;
+          }
+        } else if (rpcUrl) {
+          try {
+            await rpcCall(rpcUrl, rpcAuth, 'getrawtransaction', [revealTxid, false], signal);
+            missingStatus = false;
+          } catch (rpcErr) {
+            if (rpcErr?.name === 'AbortError' || signal?.aborted) throw rpcErr;
+            if (/No such mempool or blockchain transaction|-5/i.test(rpcErr?.message || '')) missingStatus = true;
+            else throw rpcErr;
+          }
+        } else {
+          missingStatus = true;
+        }
+      } else {
+        throw err;
+      }
     }
   } else if (esploraBase) {
     try {
@@ -1351,8 +1435,8 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
 
   const fetchFreshBitcoinTip = async () => {
     if (opts['rpc-url']) {
-      const h = Number(await rpcCall(opts['rpc-url'], opts['rpc-auth'], 'getblockcount'));
-      const hash = String(await rpcCall(opts['rpc-url'], opts['rpc-auth'], 'getblockhash', [h])).toLowerCase();
+      const h = Number(await rpcCall(opts['rpc-url'], opts['rpc-auth'], 'getblockcount', [], signal));
+      const hash = String(await rpcCall(opts['rpc-url'], opts['rpc-auth'], 'getblockhash', [h], signal)).toLowerCase();
       return { h, hash };
     }
     if (esploraBase) {
@@ -1369,7 +1453,7 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
 
   const fetchFreshBlockHash = async (height) => {
     if (opts['rpc-url']) {
-      return String(await rpcCall(opts['rpc-url'], opts['rpc-auth'], 'getblockhash', [height])).toLowerCase();
+      return String(await rpcCall(opts['rpc-url'], opts['rpc-auth'], 'getblockhash', [height], signal)).toLowerCase();
     }
     if (esploraBase) {
       const hash = (await fetchEsploraText(`/block-height/${height}`)).toLowerCase();
@@ -1549,7 +1633,7 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
     if (opts['rpc-url']) {
       const preflight = await rpcCall(opts['rpc-url'], opts['rpc-auth'], 'testmempoolaccept', [
         [mined.commitHex, mined.revealHex],
-      ]);
+      ], signal);
       if (
         !Array.isArray(preflight) ||
         preflight.length !== 2 ||
@@ -1567,30 +1651,69 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
     }
 
     const broadcastPairTx = async (hex, txSignal = null) => {
-      if (opts['rpc-url']) return provider.broadcast(hex);
+      if (opts['rpc-url']) return rpcCall(opts['rpc-url'], opts['rpc-auth'], 'sendrawtransaction', [hex], txSignal);
       return esploraBroadcastTx(esploraBase, hex, txSignal);
     };
 
-    await broadcastPairTx(mined.commitHex, signal);
-    if (!opts['rpc-url']) {
-      await waitForEsploraTxVisible(esploraBase, mined.commitTxid, null);
-    }
+    // Single internal pending-pair record constructed BEFORE dispatching commit so ANY ambiguous commit/visibility/reveal failure or abort retains recovery!
+    const pairRecord = {
+      commitTxid: mined.commitTxid,
+      revealTxid: mined.revealTxid,
+      commitHex: mined.commitHex,
+      revealHex: mined.revealHex,
+      inscriptionId: mined.inscriptionId,
+      announcement,
+      recoveryPath,
+      commitBroadcasted: false,
+      revealBroadcasted: false,
+    };
+
     try {
-      await broadcastPairTx(mined.revealHex, null);
+      await broadcastPairTx(mined.commitHex, signal);
+      pairRecord.commitBroadcasted = true;
+    } catch (commitErr) {
+      const err = new Error(
+        `Commit ${mined.commitTxid} broadcast returned ambiguous/error result (${commitErr.message}). ` +
+        `Recovery bundle durably saved at: ${recoveryPath}`,
+      );
+      if (commitErr?.name === 'AbortError' || signal?.aborted) err.name = 'AbortError';
+      err.partialSubmission = { ...pairRecord };
+      throw err;
+    }
+
+    if (!opts['rpc-url']) {
+      let visible = false;
+      try {
+        visible = await waitForEsploraTxVisible(esploraBase, mined.commitTxid, signal);
+      } catch (visErr) {
+        const err = new Error(
+          `Commit ${mined.commitTxid} submitted, but visibility check failed (${visErr.message}). ` +
+          `Recovery bundle durably saved at: ${recoveryPath}`,
+        );
+        if (visErr?.name === 'AbortError' || signal?.aborted) err.name = 'AbortError';
+        err.partialSubmission = { ...pairRecord };
+        throw err;
+      }
+      if (!visible) {
+        const err = new Error(
+          `Commit ${mined.commitTxid} did not become visible on Esplora after retries; deferring reveal to recovery path. ` +
+          `Recovery bundle durably saved at: ${recoveryPath}`,
+        );
+        err.partialSubmission = { ...pairRecord };
+        throw err;
+      }
+    }
+
+    try {
+      await broadcastPairTx(mined.revealHex, signal);
+      pairRecord.revealBroadcasted = true;
     } catch (revealErr) {
       const err = new Error(
         `Commit ${mined.commitTxid} broadcast succeeded, but reveal ${mined.revealTxid} failed (${revealErr.message}). ` +
         `Recovery bundle durably saved at: ${recoveryPath}`,
       );
-      err.partialSubmission = {
-        commitTxid: mined.commitTxid,
-        revealTxid: mined.revealTxid,
-        revealHex: mined.revealHex,
-        inscriptionId: mined.inscriptionId,
-        announcement,
-        recoveryPath,
-        revealBroadcasted: false,
-      };
+      if (revealErr?.name === 'AbortError' || signal?.aborted) err.name = 'AbortError';
+      err.partialSubmission = { ...pairRecord };
       throw err;
     }
     result.broadcast = true;
@@ -1606,6 +1729,8 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
           const chk = await checkAndAnnounceConfirmation({
             ordUrl,
             esploraBase,
+            rpcUrl: opts['rpc-url'] ?? null,
+            rpcAuth: opts['rpc-auth'] ?? null,
             inscriptionId: mined.inscriptionId,
             revealTxid: mined.revealTxid,
             announcement,
@@ -1643,6 +1768,9 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
               : 'Timed out waiting for confirmation before announcing #i0-blk';
       }
     }
+    if (!result.confirmedBtcHeight) {
+      Object.defineProperty(result, '_pendingPair', { value: pairRecord, enumerable: false });
+    }
   }
 
   return result;
@@ -1659,25 +1787,44 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
   const intervalMs = parsePositiveIntOption(opts['interval-ms'], 'interval-ms', { min: 1000 }) ?? 15_000;
   const maxBlocks = parsePositiveIntOption(opts['max-blocks'], 'max-blocks', { min: 1 }) ?? 0;
 
-  // Keep active frontier tips newest-first (prune superseded parent ancestors so replay budget never starves the newest tip).
-  const frontierTips = [];
-  const promoteFrontierTip = (tipId, supersededPrevId = null) => {
+  // Keep caller-supplied explicit hints intact (never silently capped) and cap only learned frontier tips.
+  const explicitTips = [];
+  const addExplicitTip = (tipId) => {
     if (!isValidInscriptionId(tipId)) return;
-    if (supersededPrevId) {
-      const pIdx = frontierTips.indexOf(supersededPrevId);
-      if (pIdx >= 0) frontierTips.splice(pIdx, 1);
-    }
-    const existing = frontierTips.indexOf(tipId);
-    if (existing >= 0) frontierTips.splice(existing, 1);
-    frontierTips.unshift(tipId);
-    if (frontierTips.length > 16) frontierTips.length = 16;
+    if (!explicitTips.includes(tipId)) explicitTips.push(tipId);
   };
+  if (opts.tip) addExplicitTip(opts.tip);
   if (typeof opts['tip-hints'] === 'string') {
     for (const t of opts['tip-hints'].split(',')) {
-      if (t.trim()) promoteFrontierTip(t.trim());
+      if (t.trim()) addExplicitTip(t.trim());
     }
   }
-  if (opts.tip) promoteFrontierTip(opts.tip);
+
+  const learnedFrontierTips = [];
+  let lastVerifiedFallback = explicitTips[0] ?? opts.genesis ?? null;
+  const promoteLearnedTip = (tipId, supersededPrevId = null) => {
+    if (!isValidInscriptionId(tipId)) return;
+    if (supersededPrevId && isValidInscriptionId(supersededPrevId)) {
+      lastVerifiedFallback = supersededPrevId;
+      const pIdx = learnedFrontierTips.indexOf(supersededPrevId);
+      if (pIdx >= 0) learnedFrontierTips.splice(pIdx, 1);
+    }
+    const existing = learnedFrontierTips.indexOf(tipId);
+    if (existing >= 0) learnedFrontierTips.splice(existing, 1);
+    learnedFrontierTips.unshift(tipId);
+    if (learnedFrontierTips.length > 16) learnedFrontierTips.length = 16;
+  };
+  const buildCandidateTipList = () => {
+    const out = [];
+    const seen = new Set();
+    for (const id of [...learnedFrontierTips, ...explicitTips, lastVerifiedFallback, opts.genesis]) {
+      if (id && isValidInscriptionId(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  };
 
   const loopController = new AbortController();
   const loopSignal = loopController.signal;
@@ -1696,17 +1843,65 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
   let unresolvedSubmission = null;
   const ordUrl = opts['ord-url'] || null;
   const esploraBase = opts['esplora-url'] ? opts['esplora-url'].replace(/\/$/, '') : null;
+  const rpcUrl = opts['rpc-url'] || null;
+  const rpcAuth = opts['rpc-auth'] || null;
+  const network = opts.network ?? 'regtest';
+  const baseParams = network === 'signet' ? V1_SIGNET_PARAMS : V1_TEST_PARAMS;
+
+  const verifyAndPromoteConfirmedTip = async (tipId, supersededPrevId) => {
+    if (!isValidBlockInscriptionId(tipId)) return false;
+    try {
+      const verifiedGenesis = await loadAuthenticatedGenesis({
+        ordUrl,
+        esploraUrl: esploraBase,
+        genesisId: opts.genesis,
+        expectedNetwork: network,
+        baseParams,
+        rpcUrl,
+        rpcAuth,
+        signal: loopSignal,
+      });
+      await syncBestTipFromOrd({
+        ordUrl,
+        esploraUrl: esploraBase,
+        genesisId: opts.genesis,
+        candidateTipIds: [tipId],
+        params: verifiedGenesis.params,
+        rpcUrl,
+        rpcAuth,
+        verifiedGenesis,
+        signal: loopSignal,
+      });
+      promoteLearnedTip(tipId, supersededPrevId);
+      return true;
+    } catch (err) {
+      if (err?.name === 'AbortError' || loopSignal.aborted) throw err;
+      onEvent({
+        event: 'promotion_skipped',
+        inscriptionId: tipId,
+        reason: err?.message || String(err),
+      });
+      return false;
+    }
+  };
+
+  const broadcastLoopTx = async (hex) => {
+    if (rpcUrl) return rpcCall(rpcUrl, rpcAuth, 'sendrawtransaction', [hex], loopSignal);
+    if (esploraBase) return esploraBroadcastTx(esploraBase, hex, loopSignal);
+    throw new Error('No broadcast backend configured for recovery');
+  };
 
   try {
-    while (!loopSignal.aborted && (maxBlocks === 0 || minedCount < maxBlocks)) {
+    // Gate only creation of NEW pairs on maxBlocks; ALWAYS finish reconciling an in-flight pending pair!
+    while (!loopSignal.aborted && (pendingMined !== null || maxBlocks === 0 || minedCount < maxBlocks)) {
       if (pendingMined && !opts['dry-run']) {
-        // Reconcile or recover any already-committed pair before ever building a new commit!
-        if (!pendingMined.revealBroadcasted) {
+        // Reconcile or recover any already-committed (or ambiguous-commit) pair before ever building a new commit!
+        if (!pendingMined.commitBroadcasted || !pendingMined.revealBroadcasted) {
           if (pendingMined.revealRetries >= 3) {
             unresolvedSubmission = pendingMined;
             onEvent({
               event: 'recovery_required',
-              reason: 'Reveal broadcast failed repeatedly after commit was submitted',
+              reason: 'Commit/reveal recovery failed repeatedly; stopping to prevent duplicate spend',
               commitTxid: pendingMined.commitTxid,
               revealTxid: pendingMined.revealTxid,
               recoveryPath: pendingMined.recoveryPath,
@@ -1714,17 +1909,20 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
             break;
           }
           try {
-            if (esploraBase) {
-              await waitForEsploraTxVisible(esploraBase, pendingMined.commitTxid, loopSignal);
-              await esploraBroadcastTx(esploraBase, pendingMined.revealHex, loopSignal);
-              pendingMined.revealBroadcasted = true;
-              pendingMined.missingPolls = 0;
-              onEvent({ event: 'reveal_recovered', inscriptionId: pendingMined.inscriptionId, recoveryPath: pendingMined.recoveryPath });
-            } else {
-              unresolvedSubmission = pendingMined;
-              onEvent({ event: 'recovery_required', reason: 'Manual reveal recovery required', recoveryPath: pendingMined.recoveryPath });
-              break;
+            if (!pendingMined.commitBroadcasted) {
+              if (!pendingMined.commitHex) throw new Error('Missing commitHex for ambiguous commit recovery');
+              await broadcastLoopTx(pendingMined.commitHex);
+              pendingMined.commitBroadcasted = true;
             }
+            if (!rpcUrl && esploraBase) {
+              const visible = await waitForEsploraTxVisible(esploraBase, pendingMined.commitTxid, loopSignal);
+              if (!visible) throw new Error(`Commit ${pendingMined.commitTxid} still not visible on Esplora`);
+            }
+            if (!pendingMined.revealHex) throw new Error('Missing revealHex for reveal recovery');
+            await broadcastLoopTx(pendingMined.revealHex);
+            pendingMined.revealBroadcasted = true;
+            pendingMined.missingPolls = 0;
+            onEvent({ event: 'reveal_recovered', inscriptionId: pendingMined.inscriptionId, recoveryPath: pendingMined.recoveryPath });
           } catch (err) {
             if (err?.name === 'AbortError' || loopSignal.aborted) break;
             pendingMined.revealRetries += 1;
@@ -1744,6 +1942,8 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
           const chk = await checkAndAnnounceConfirmation({
             ordUrl,
             esploraBase,
+            rpcUrl,
+            rpcAuth,
             inscriptionId: pendingMined.inscriptionId,
             revealTxid: pendingMined.revealTxid,
             announcement: pendingMined.announcement,
@@ -1751,19 +1951,25 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
             signal: loopSignal,
           });
           if (chk.confirmed) {
-            promoteFrontierTip(pendingMined.inscriptionId, pendingMined.announcement?.prev ?? null);
+            const promoted = await verifyAndPromoteConfirmedTip(
+              pendingMined.inscriptionId,
+              pendingMined.announcement?.prev ?? null,
+            );
+            minedCount += 1;
             onEvent({
               event: 'confirmed',
+              iteration: minedCount,
               inscriptionId: pendingMined.inscriptionId,
               confirmedBtcHeight: chk.confirmedBtcHeight,
               announced: chk.announced,
+              promoted,
               ...(chk.announceError ? { announceError: chk.announceError } : {}),
             });
             pendingMined = null;
+            if (maxBlocks > 0 && minedCount >= maxBlocks) break;
           } else if (chk.missingStatus) {
             pendingMined.missingPolls = (pendingMined.missingPolls || 0) + 1;
             if (pendingMined.missingPolls >= 5) {
-              // Reveal disappeared / was dropped from mempool — try re-broadcasting once via revealHex, else stop with recoveryPath!
               if (pendingMined.revealHex && pendingMined.revealRetries < 3) {
                 pendingMined.revealBroadcasted = false;
                 pendingMined.revealRetries += 1;
@@ -1803,35 +2009,44 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
         }
       }
 
-      if (loopSignal.aborted) break;
+      if (loopSignal.aborted || (maxBlocks > 0 && minedCount >= maxBlocks)) break;
+      const allTips = buildCandidateTipList();
       const iterationOpts = {
         ...opts,
-        tip: frontierTips[0] ?? opts.tip,
-        ...(frontierTips.length > 1 ? { 'tip-hints': frontierTips.slice(1).join(',') } : {}),
+        tip: allTips[0] ?? opts.tip,
+        ...(allTips.length > 1 ? { 'tip-hints': allTips.slice(1).join(',') } : {}),
         'wait-confirm': opts['dry-run'] ? false : true,
       };
       try {
         const res = await runMinerOnce(iterationOpts, { signal: loopSignal });
-        minedCount += 1;
-        if (res.broadcast && !res.confirmedBtcHeight) {
-          pendingMined = {
+        if (opts['dry-run']) {
+          minedCount += 1;
+          onEvent({ event: 'mined', iteration: minedCount, ...res });
+        } else if (res.broadcast && !res.confirmedBtcHeight) {
+          const pair = res._pendingPair ?? {
             commitTxid: res.commitTxid,
             revealTxid: res.revealTxid,
+            commitHex: null,
             revealHex: null,
             inscriptionId: res.inscriptionId,
             announcement: res.announcement,
             recoveryPath: res.recoveryPath,
+            commitBroadcasted: true,
             revealBroadcasted: true,
+          };
+          pendingMined = {
+            ...pair,
             revealRetries: 0,
             missingPolls: res.revealMissing ? 5 : 0,
           };
-          if (res.recoveryPath) {
-            try { pendingMined.revealHex = JSON.parse(readFileSync(res.recoveryPath, 'utf8')).revealHex ?? null; } catch {}
-          }
-        } else if (res.inscriptionId && isValidBlockInscriptionId(res.inscriptionId)) {
-          promoteFrontierTip(res.inscriptionId, res.announcement?.prev ?? null);
+          onEvent({ event: 'submitted_pending_confirm', ...res });
+        } else {
+          const promoted = res.inscriptionId
+            ? await verifyAndPromoteConfirmedTip(res.inscriptionId, res.announcement?.prev ?? null)
+            : false;
+          minedCount += 1;
+          onEvent({ event: 'mined', iteration: minedCount, promoted, ...res });
         }
-        onEvent({ event: 'mined', iteration: minedCount, ...res });
       } catch (err) {
         if (err?.partialSubmission) {
           pendingMined = {
@@ -1839,6 +2054,17 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
             revealRetries: 0,
             missingPolls: 0,
           };
+          if (err?.name === 'AbortError' || loopSignal.aborted) {
+            unresolvedSubmission = pendingMined;
+            onEvent({
+              event: 'recovery_required',
+              reason: err.message,
+              commitTxid: pendingMined.commitTxid,
+              revealTxid: pendingMined.revealTxid,
+              recoveryPath: pendingMined.recoveryPath,
+            });
+            break;
+          }
           onEvent({
             event: 'partial_submission',
             reason: err.message,
@@ -1853,13 +2079,23 @@ export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON
           onEvent({ event: 'waiting', reason: err?.message || String(err), retryInMs: intervalMs });
         }
       }
-      if (!loopSignal.aborted && (maxBlocks === 0 || minedCount < maxBlocks)) {
+      if (!loopSignal.aborted && (pendingMined !== null || maxBlocks === 0 || minedCount < maxBlocks)) {
         await sleepWithSignal(intervalMs, loopSignal);
       }
     }
+    if (!unresolvedSubmission && pendingMined) {
+      unresolvedSubmission = pendingMined;
+      onEvent({
+        event: 'recovery_required',
+        reason: 'Miner loop stopped while a committed pair is still pending confirmation/recovery',
+        commitTxid: pendingMined.commitTxid,
+        revealTxid: pendingMined.revealTxid,
+        recoveryPath: pendingMined.recoveryPath,
+      });
+    }
     return {
       minedBlocks: minedCount,
-      knownTips: frontierTips.slice(),
+      knownTips: buildCandidateTipList(),
       stopped: loopSignal.aborted || Boolean(unresolvedSubmission),
       ...(unresolvedSubmission ? { unresolvedSubmission } : {}),
     };

@@ -96,6 +96,7 @@ export async function mineVanityInscription({
   feeRate = 3,
   postage = 546,
   network = 'regtest',
+  allowUncheckedFunding = false,
   maxHashes = 5_000_000,
 }) {
   if (network === 'mainnet') {
@@ -113,6 +114,7 @@ export async function mineVanityInscription({
     destination: receiveAddress,
     changeAddress,
     ...(ownAddresses ? { ownAddresses } : {}),
+    ...(allowUncheckedFunding && network !== 'mainnet' ? { options: { allowUncheckedFunding: true } } : {}),
   };
 
   const planned = ordInscribe.plan(planInput);

@@ -617,16 +617,9 @@ export function deriveP2trAddress(privKeyBytes, network = 'signet') {
   };
 }
 
-/**
- * Compute BIP-341 Taproot key-path sighash (SIGHASH_DEFAULT = 0x00, spend_type = 0x00)
- * for a multi-input, multi-output transaction.
- */
-export function computeTaprootKeyPathSighash({ version = 2, lockTime = 0, inputs, outputs, inputIndex }) {
+function prepareTaprootKeyPathSighashCache({ version = 2, lockTime = 0, inputs, outputs }) {
   if (!Array.isArray(inputs) || inputs.length === 0) throw new Error('At least one input is required');
   if (!Array.isArray(outputs) || outputs.length === 0) throw new Error('At least one output is required');
-  if (!Number.isInteger(inputIndex) || inputIndex < 0 || inputIndex >= inputs.length) {
-    throw new Error(`Invalid inputIndex: ${inputIndex}`);
-  }
   const shaPrevouts = sha256(
     concatBytes(...inputs.map((inp) => concatBytes(inp.prevTxidLE, u32LE(inp.vout)))),
   );
@@ -638,20 +631,37 @@ export function computeTaprootKeyPathSighash({ version = 2, lockTime = 0, inputs
   const shaOutputs = sha256(
     concatBytes(...outputs.map((out) => concatBytes(u64LE(out.amount), encodeVarInt(out.scriptPubKey.length), out.scriptPubKey))),
   );
-  const sigMsg = concatBytes(
-    new Uint8Array([0x00]), // epoch 0
-    new Uint8Array([0x00]), // SIGHASH_DEFAULT
-    u32LE(version),
-    u32LE(lockTime),
-    shaPrevouts,
-    shaAmounts,
-    shaScriptPubKeys,
-    shaSequences,
-    shaOutputs,
-    new Uint8Array([0x00]), // spend_type: ext_flag=0 (key-path), no annex
-    u32LE(inputIndex),
-  );
-  return taggedHash('TapSighash', sigMsg);
+  return {
+    prefix: concatBytes(
+      new Uint8Array([0x00]), // epoch 0
+      new Uint8Array([0x00]), // SIGHASH_DEFAULT
+      u32LE(version),
+      u32LE(lockTime),
+      shaPrevouts,
+      shaAmounts,
+      shaScriptPubKeys,
+      shaSequences,
+      shaOutputs,
+      new Uint8Array([0x00]), // spend_type: ext_flag=0 (key-path), no annex
+    ),
+    inputCount: inputs.length,
+  };
+}
+
+function finalizeTaprootKeyPathSighash(cache, inputIndex) {
+  if (!Number.isInteger(inputIndex) || inputIndex < 0 || inputIndex >= cache.inputCount) {
+    throw new Error(`Invalid inputIndex: ${inputIndex}`);
+  }
+  return taggedHash('TapSighash', concatBytes(cache.prefix, u32LE(inputIndex)));
+}
+
+/**
+ * Compute BIP-341 Taproot key-path sighash (SIGHASH_DEFAULT = 0x00, spend_type = 0x00)
+ * for a multi-input, multi-output transaction.
+ */
+export function computeTaprootKeyPathSighash({ version = 2, lockTime = 0, inputs, outputs, inputIndex }) {
+  const cache = prepareTaprootKeyPathSighashCache({ version, lockTime, inputs, outputs });
+  return finalizeTaprootKeyPathSighash(cache, inputIndex);
 }
 
 /**
@@ -715,14 +725,14 @@ export function buildAndSignP2trKeyPathTx({
   }
   const feeSats = totalIn - totalOut;
 
+  const sighashCache = prepareTaprootKeyPathSighashCache({
+    version,
+    lockTime,
+    inputs: normInputs,
+    outputs: normOutputs,
+  });
   const signatures = normInputs.map((_, inputIndex) => {
-    const sighash = computeTaprootKeyPathSighash({
-      version,
-      lockTime,
-      inputs: normInputs,
-      outputs: normOutputs,
-      inputIndex,
-    });
+    const sighash = finalizeTaprootKeyPathSighash(sighashCache, inputIndex);
     const aux = typeof auxRandFactory === 'function' ? auxRandFactory(inputIndex) : new Uint8Array(32);
     const sig = schnorrSign(sighash, tweakedPriv, aux);
     if (!schnorrVerify(sighash, outputKey, sig)) {

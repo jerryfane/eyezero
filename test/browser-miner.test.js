@@ -172,7 +172,6 @@ function loadUiMinerHarness(overrides = {}) {
     el: (tag, attrs, ...kids) => ({ tag, attrs, kids }),
     fmtI0: () => '0',
     shortId: (s) => String(s || '').slice(0, 8),
-    copyText: () => {},
     showMsg: (_id, msg, cls) => msgs.push({ msg, cls }),
     isSimulatedView: () => Boolean(ctx.simActive),
     simActive: false,
@@ -215,6 +214,8 @@ function loadUiMinerHarness(overrides = {}) {
       selectFuelUtxosForTarget,
       waitForCommitVisibleOnRelay,
       postRevealWithPropagationRetry,
+      retryBrowserRevealBroadcast,
+      copyText,
       fundFuelWalletFromXverse,
       withdrawFuelWalletTo,
       startContinuousSignetMining,
@@ -881,6 +882,14 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       const mainRes = await fetch(`${gwBase}/api/address/${mainnetAddr}/utxo`);
       assert.equal(mainRes.status, 400);
 
+      // Mixed-case Bech32 must be rejected (BIP-173/350), while valid ALL-UPPERCASE succeeds
+      const mixedCaseAddr = signetAddr.slice(0, 6).toUpperCase() + signetAddr.slice(6);
+      const mixedRes = await fetch(`${gwBase}/api/address/${mixedCaseAddr}/utxo`);
+      assert.equal(mixedRes.status, 400);
+
+      const upperRes = await fetch(`${gwBase}/api/address/${signetAddr.toUpperCase()}/utxo`);
+      assert.equal(upperRes.status, 200);
+
       const badPath = await fetch(`${gwBase}/api/address/${signetAddr}/txs`);
       assert.equal(badPath.status, 400);
     } finally {
@@ -1007,6 +1016,13 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hLoop.signetMinerState.earnedI0Session, E.blockRewardForHeight(1, easyParams));
     assert.equal(hLoop.signetMinerState.loopRunning, false);
     assert(hLoop.fuelWalletState.pendingChangeUtxo !== null, 'Expected change UTXO tracked for next block/withdraw');
+    assert.notEqual(hLoop.fuelWalletState.inscriptionAddress, hLoop.fuelWalletState.address);
+    assert(hLoop.fuelWalletState.protectedOutpoints.has(`${minedRevealTxid}:0`));
+    assert.equal(
+      E.bytesToHex(parseSingleInputSegwitTx(broadcastTxs[1].hex).outScriptPubKey),
+      E.bytesToHex(hLoop.fuelWalletState.inscriptionSpk),
+      'Reveal inscription postage must pay separate inscriptionAddress, never spendable Fuel address',
+    );
     assert(hLoop.domNodes['mine-kpis'].children.length === 4, 'Expected 4 KPI tiles on Mining page');
     assert(hLoop.domNodes['mine-control-card'].children.length === 2, 'Expected Mining control card rendered');
     assert(hLoop.domNodes['mine-fuel-card'].children.length === 2, 'Expected Fuel Wallet card rendered');
@@ -1046,5 +1062,237 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(pollTriggered, true, 'Expected stop while pending reveal to start passive confirmation poll');
     assert.equal(hLoop.signetMinerState.phase, 'waiting_confirm');
     hLoop.stopSignetMinerConfirmPoll();
+
+    // 3. Regression coverage for all PR #21 review findings:
+    // 3a. Imported key also derives a distinct inscription vault address
+    assert.notEqual(hLoop.fuelWalletState.inscriptionAddress, hLoop.fuelWalletState.address);
+
+    // 3b. copyText works cleanly with selectable fallback when clipboard is unavailable
+    hLoop.copyText('secret-fuel-key-hex', 'Fuel key');
+    assert.equal(hLoop.signetMinerState.exportFallback?.text, 'secret-fuel-key-hex');
+
+    // 3c. Ambiguous commit receipt reserves inputs and blocks competing commits AND withdrawals until reconciled
+    let ambPosts = 0;
+    let ambCommitTxid = null;
+    let ambKnownOnRelay = false;
+    const hAmbFuel = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setTimeout: (fn) => globalThis.setTimeout(fn, 1),
+      fetch: async (url, opts) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        if (url.startsWith('/api/address/') && url.endsWith('/utxo')) {
+          return new Response(JSON.stringify([{ txid: '88'.repeat(32), vout: 0, value: 25_000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (url === '/api/tx' && opts?.method === 'POST') {
+          ambPosts++;
+          ambCommitTxid = hAmbFuel.signetMinerState.commitTxid;
+          return new Response('upstream 502 gateway timeout', { status: 502 });
+        }
+        if (url.startsWith('/api/tx/') && url.endsWith('/status')) {
+          if (ambKnownOnRelay && ambCommitTxid && url.includes(ambCommitTxid)) {
+            return new Response(JSON.stringify({ confirmed: false }), { status: 200 });
+          }
+          return new Response('not found', { status: 404 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    await hAmbFuel.startContinuousSignetMining();
+    assert.equal(ambPosts, 1);
+    assert.equal(hAmbFuel.fuelWalletState.ambiguousSpends.length, 1);
+    assert(hAmbFuel.fuelWalletState.reservedOutpoints.has(`${'88'.repeat(32)}:0`));
+    // Restarting mining or withdrawing MUST NOT post a competing spend of the reserved outpoint
+    await hAmbFuel.startContinuousSignetMining();
+    assert.equal(ambPosts, 1, 'Restarting after ambiguous commit must not double-spend');
+    const ambWithdraw = await hAmbFuel.withdrawFuelWalletTo(withdrawDest);
+    assert.equal(ambWithdraw, false, 'Withdraw must refuse while ambiguous spend is unreconciled');
+    assert.equal(ambPosts, 1);
+    // Once relay confirms seeing the exact txid, refresh reconciles it into spentOutpoints
+    ambKnownOnRelay = true;
+    await hAmbFuel.refreshFuelWalletUtxos();
+    assert.equal(hAmbFuel.fuelWalletState.ambiguousSpends.length, 0);
+    assert(hAmbFuel.fuelWalletState.spentOutpoints.has(`${'88'.repeat(32)}:0`));
+
+    // 3d. Xverse withdrawal falls back from P2SH payment address to valid Signet Taproot ordinals address,
+    //     AND aborts if Xverse disconnects during UTXO refresh!
+    const xverseTaprootAddr = E.deriveP2trAddress(new Uint8Array(randomBytes(32)), 'signet').address;
+    let disconnectDuringUtxo = false;
+    let xverseWithdrawPosts = 0;
+    const makeWithdrawProv = () => {
+      const listeners = new Map();
+      return {
+        emit(name, ev) { for (const cb of listeners.get(name) || []) cb(ev); },
+        addListener(a, b) {
+          const name = typeof a === 'string' ? a : a.eventName;
+          const cb = typeof a === 'string' ? b : a.cb;
+          if (!listeners.has(name)) listeners.set(name, new Set());
+          listeners.get(name).add(cb);
+          return () => listeners.get(name)?.delete(cb);
+        },
+        async request(method) {
+          if (method === 'wallet_connect') return { status: 'success', result: { addresses: [{ purpose: 'payment', address: '2N3oefVeg6stiTb5Kh3ozCSkaqmx91FDbsm' }, { purpose: 'ordinals', address: xverseTaprootAddr }], network: 'Signet' } };
+          if (method === 'wallet_getNetwork') return { status: 'success', result: { bitcoin: { name: 'Signet' } } };
+          if (method === 'getAddresses') return { status: 'success', result: { addresses: [{ purpose: 'payment', address: '2N3oefVeg6stiTb5Kh3ozCSkaqmx91FDbsm' }, { purpose: 'ordinals', address: xverseTaprootAddr }] } };
+          return { status: 'error', error: { code: -32601, message: 'unsupported' } };
+        },
+      };
+    };
+    const provW = makeWithdrawProv();
+    const hW = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      fetch: async (url, opts) => {
+        if (url.startsWith('/api/address/') && url.endsWith('/utxo')) {
+          if (disconnectDuringUtxo) provW.emit('accountDisconnected');
+          return new Response(JSON.stringify([{ txid: '91'.repeat(32), vout: 0, value: 12_000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (url === '/api/tx' && opts?.method === 'POST') {
+          xverseWithdrawPosts++;
+          return new Response(parseSingleInputSegwitTx(opts.body).txid, { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    hW.ctx.window.BitcoinProvider = provW;
+    // Disconnect during UTXO refresh -> must NOT POST!
+    disconnectDuringUtxo = true;
+    const abortedW = await hW.withdrawFuelWalletTo();
+    assert.equal(abortedW, false);
+    assert.equal(xverseWithdrawPosts, 0);
+    // Clean session with P2SH payment + Taproot ordinals -> selects Taproot and withdraws cleanly!
+    disconnectDuringUtxo = false;
+    const okW = await hW.withdrawFuelWalletTo();
+    assert.equal(okW, true);
+    assert.equal(xverseWithdrawPosts, 1);
+
+    // 3e. Stopping while reveal POST is in-flight still hands off to passive confirmation poll upon receipt
+    let resolveInFlightReveal;
+    let inFlightPollStarted = false;
+    let inFlightPostCount = 0;
+    let hStopMid;
+    hStopMid = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setTimeout: (fn) => globalThis.setTimeout(fn, 1),
+      setInterval: () => { inFlightPollStarted = true; return 789; },
+      clearInterval: () => {},
+      fetch: async (url, opts) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        if (url.startsWith('/api/address/') && url.endsWith('/utxo')) {
+          return new Response(JSON.stringify([{ txid: '92'.repeat(32), vout: 0, value: 25_000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (url === '/api/tx' && opts?.method === 'POST') {
+          inFlightPostCount++;
+          if (inFlightPostCount === 1) {
+            return new Response(hStopMid.signetMinerState.commitTxid, { status: 200 });
+          }
+          const revTxid = parseSingleInputSegwitTx(opts.body).txid;
+          return new Promise((resolve) => {
+            resolveInFlightReveal = () => resolve(new Response(revTxid, { status: 200 }));
+            // Simulate user clicking STOP MINING while reveal POST is still in-flight, then server responds OK!
+            setImmediate(() => {
+              hStopMid.stopContinuousSignetMining();
+              resolveInFlightReveal();
+            });
+          });
+        }
+        if (url.startsWith('/api/tx/') && url.endsWith('/status')) {
+          return new Response(JSON.stringify({ confirmed: false }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    await hStopMid.startContinuousSignetMining();
+    assert.equal(inFlightPostCount, 2);
+    assert.equal(inFlightPollStarted, true, 'Stopping during in-flight reveal POST must hand off to passive confirm poll');
+    assert.equal(hStopMid.signetMinerState.phase, 'waiting_confirm');
+    hStopMid.stopSignetMinerConfirmPoll();
+
+    // 3f. Retired manual retry must NOT POST once a newer attempt takes ownership during anchor revalidation
+    let retiredRetryPosts = 0;
+    let releaseRetryValidation;
+    const hRetired = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      fetch: async (url, opts) => {
+        if (url === '/r/blockheight') {
+          return new Promise((resolve) => {
+            releaseRetryValidation = () => resolve(new Response(JSON.stringify(333110), { status: 200 }));
+          });
+        }
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        if (url === '/api/tx' && opts?.method === 'POST') {
+          retiredRetryPosts++;
+          return new Response('34'.repeat(32), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    hRetired.signetMinerState.activeAttemptId = 1;
+    const retryPromise = hRetired.retryBrowserRevealBroadcast({
+      attemptId: 1,
+      revealHex: '02000000bb' + '00'.repeat(60),
+      revealTxid: '34'.repeat(32),
+      inscriptionId: `${'34'.repeat(32)}i0`,
+      announcement: { id: `${'34'.repeat(32)}i0`, h: 1, prev: genesisId },
+      validationCtx: { candidate: cand, parentTipId: genesisId, parentHeight: 0 },
+      recoveryRec: null,
+    });
+    // Wait until revalidateCandidateAnchor hits /r/blockheight, then supersede attemptId -> 2 before resolving!
+    await new Promise((r) => setTimeout(r, 10));
+    hRetired.signetMinerState.activeAttemptId = 2;
+    releaseRetryValidation();
+    const retiredOk = await retryPromise;
+    assert.equal(retiredOk, false);
+    assert.equal(retiredRetryPosts, 0, 'Retired retry must never POST after losing attempt ownership');
+
+    // 3g. Continuous miner must NOT fund a second commit on the old parent if confirmed tip has not been adopted into ordState yet
+    let oldParentCommits = 0;
+    let adoptionPolls = 0;
+    let hAdopt;
+    hAdopt = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setTimeout: (fn) => globalThis.setTimeout(fn, 1),
+      enqueueTipHint: async () => {
+        // Simulate delayed fork-choice adoption (ordState stays at height 0 on poll 1, then stops on poll 2)
+        adoptionPolls++;
+        if (adoptionPolls >= 2) hAdopt.stopContinuousSignetMining();
+      },
+      replayVerifiedChainFromOrd: async (_g, tipId) => ({
+        confirmationVerified: true,
+        state: { tipId, height: 1 },
+      }),
+      fetch: async (url, opts) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        if (url.startsWith('/api/address/') && url.endsWith('/utxo')) {
+          return new Response(JSON.stringify([{ txid: '93'.repeat(32), vout: 0, value: 25_000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (url === '/api/tx' && opts?.method === 'POST') {
+          let txid;
+          try { txid = parseSingleInputSegwitTx(opts.body).txid; }
+          catch { oldParentCommits++; txid = hAdopt.signetMinerState.commitTxid; }
+          return new Response(txid, { status: 200 });
+        }
+        if (url.startsWith('/api/tx/') && url.endsWith('/status')) {
+          const txid = url.split('/')[3];
+          const isRev = hAdopt.signetMinerState.revealTxid && txid === hAdopt.signetMinerState.revealTxid;
+          return new Response(JSON.stringify(isRev ? { confirmed: true, block_height: 333111 } : { confirmed: false }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    await hAdopt.startContinuousSignetMining();
+    assert.equal(oldParentCommits, 1, 'Must never fund a second commit on the old parent before tip adoption');
+    assert.equal(hAdopt.signetMinerState.blocksMinedSession, 1, 'Must not double-count session reward while awaiting tip adoption');
+    hAdopt.stopSignetMinerConfirmPoll();
   });
 });

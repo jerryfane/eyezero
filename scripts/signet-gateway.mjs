@@ -350,13 +350,14 @@ export function createSignetGateway({
           res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
           return res.end('invalid address utxo path');
         }
-        const addr = m[1].toLowerCase();
+        const rawAddr = m[1];
         try {
-          decodeSegwitAddress(addr, 'signet');
+          decodeSegwitAddress(rawAddr, 'signet');
         } catch {
           res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
           return res.end('invalid Signet segwit address');
         }
+        const addr = rawAddr.toLowerCase();
         const rawUtxos = await fetchEsplora(`/address/${addr}/utxo`, { maxBytes: MAX_BODY_BYTES });
         const parsed = JSON.parse(rawUtxos);
         if (!Array.isArray(parsed)) {

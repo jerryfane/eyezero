@@ -207,9 +207,14 @@ function loadUiMinerHarness(overrides = {}) {
       signetMinerState,
       fuelWalletState,
       connectXverse,
+      disconnectXverse,
+      trySilentReconnectXverse,
       resetXverseSession,
       ensureFuelWallet,
       importFuelWalletKeyHex,
+      persistGet,
+      persistSet,
+      persistRemove,
       refreshFuelWalletUtxos,
       selectFuelUtxosForTarget,
       waitForCommitVisibleOnRelay,
@@ -1948,5 +1953,117 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hIncFc.signetMinerState.pendingLoopReveal, null, 'Explicit fork-choice loss must retire losing sibling');
     assert.equal(incTick, null);
     hIncFc.stopSignetMinerConfirmPoll();
+  });
+
+  it('persists Signet Fuel Wallet key and silently reconnects Xverse across refreshes while falling back cleanly in sandboxed iframes', async () => {
+    const genesisId = `${'11'.repeat(32)}i0`;
+    const signetAddr = E.encodeSegwitAddress('tb', 1, E.getPublicKey(new Uint8Array(randomBytes(32))));
+
+    // Shared in-memory localStorage mock simulating browser storage across page reloads
+    const backing = new Map();
+    const mockStorage = {
+      getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+      setItem: (k, v) => { backing.set(k, String(v)); },
+      removeItem: (k) => { backing.delete(k); },
+    };
+
+    const makeProv = ({ authorizeSilent = true } = {}) => {
+      const calls = [];
+      return {
+        calls,
+        addListener: () => () => {},
+        async request(method) {
+          calls.push(method);
+          if (method === 'wallet_connect') {
+            return { result: { addresses: [{ address: signetAddr, purpose: 'payment' }, { address: signetAddr, purpose: 'ordinals' }], network: { bitcoin: { name: 'Signet' } } } };
+          }
+          if (method === 'wallet_getAccount') {
+            if (!authorizeSilent) return { error: { code: 4001, message: 'Unauthorized' } };
+            return { result: { addresses: [{ address: signetAddr, purpose: 'payment' }, { address: signetAddr, purpose: 'ordinals' }] } };
+          }
+          if (method === 'wallet_getNetwork') {
+            return { result: { bitcoin: { name: 'Signet' } } };
+          }
+          if (method === 'wallet_renouncePermissions') {
+            return { result: null };
+          }
+          return { error: { code: -32601, message: 'Unsupported' } };
+        },
+      };
+    };
+
+    // Session 1: generate Fuel Wallet + connect Xverse
+    const prov1 = makeProv();
+    const h1 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: prov1 } },
+    });
+    const fw1 = h1.ensureFuelWallet();
+    assert(fw1 && fw1.address.startsWith('tb1p'), 'Expected Signet Fuel P2TR address');
+    const connOk = await h1.connectXverse({ targetNetwork: 'Signet', quiet: true });
+    assert.equal(connOk, true);
+    assert.equal(h1.persistGet('xverseConnected'), '1');
+
+    // Session 2 (simulated page refresh with same localStorage):
+    // Fuel Wallet restores the EXACT same address & private key, and Xverse reconnects silently via wallet_getAccount (0 wallet_connect popups!)
+    const prov2 = makeProv({ authorizeSilent: true });
+    const h2 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: prov2 } },
+    });
+    const fw2 = h2.ensureFuelWallet();
+    assert.equal(fw2.address, fw1.address, 'Fuel address must persist across page refreshes');
+    assert.equal(fw2.inscriptionAddress, fw1.inscriptionAddress, 'Fuel inscription vault must persist across refreshes');
+    assert.equal(fw2.privHex, fw1.privHex, 'Fuel private key must persist across refreshes');
+
+    const silentOk = await h2.trySilentReconnectXverse();
+    assert.equal(silentOk, true, 'Expected silent Xverse reconnect after reload');
+    assert.equal(h2.xverseState.connected, true);
+    assert.equal(h2.xverseState.network, 'Signet');
+    assert.equal(h2.xverseState.paymentAddress, signetAddr);
+    assert(!prov2.calls.includes('wallet_connect'), 'Silent reconnect must never call wallet_connect popup');
+    assert(prov2.calls.includes('wallet_getAccount'), 'Silent reconnect must query wallet_getAccount');
+
+    // Importing a new Fuel key overwrites persisted key for future refreshes
+    const importedHex = '22'.repeat(32);
+    const importedAddr = h2.importFuelWalletKeyHex(importedHex);
+    const h3 = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId }, localStorage: mockStorage });
+    assert.equal(h3.ensureFuelWallet().address, importedAddr, 'Imported Fuel key must persist across refreshes');
+
+    // Explicit disconnect clears auto-reconnect flag so reload stays disconnected
+    await h2.disconnectXverse();
+    assert.equal(h2.persistGet('xverseConnected'), null);
+    const prov3 = makeProv({ authorizeSilent: true });
+    const h4 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: prov3 } },
+    });
+    assert.equal(await h4.trySilentReconnectXverse(), false);
+    assert.equal(prov3.calls.length, 0, 'After explicit disconnect, reload must not touch Xverse');
+
+    // Revoked Xverse permission clears persisted auto-reconnect cleanly
+    h4.persistSet('xverseConnected', '1');
+    const provRevoked = makeProv({ authorizeSilent: false });
+    const h5 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: provRevoked } },
+    });
+    assert.equal(await h5.trySilentReconnectXverse(), false);
+    assert.equal(h5.persistGet('xverseConnected'), null, 'Revoked permission must clear auto-reconnect');
+
+    // Sandboxed iframe throwing SecurityError on localStorage degrades cleanly without throwing
+    const throwingStorage = {
+      getItem: () => { throw new Error('SecurityError'); },
+      setItem: () => { throw new Error('SecurityError'); },
+      removeItem: () => { throw new Error('SecurityError'); },
+    };
+    const hSandbox = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId }, localStorage: throwingStorage });
+    const fwSandbox = hSandbox.ensureFuelWallet();
+    assert(fwSandbox && fwSandbox.address.startsWith('tb1p'), 'Sandbox fallback must still derive in-memory Fuel wallet');
+    assert.equal(await hSandbox.trySilentReconnectXverse(), false);
   });
 });

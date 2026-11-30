@@ -1038,7 +1038,7 @@
               </div>
 
               <div id="wtab-keys" class="pane-b rail-steady" hidden>
-                <div class="dim" style="font-size:11.5px">BIP-340 EyeZero key is saved locally in this browser (in-memory only inside sandboxed iframes) and never sent over the network.</div>
+                <div class="dim" id="wallet-key-storage-note" style="font-size:11.5px">BIP-340 EyeZero key never leaves this browser.</div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
                   <button class="btn-ghost" id="wallet-reveal-btn">Reveal Hex</button>
                   <button class="btn-ghost" id="wallet-new-btn">New Key</button>
@@ -1155,10 +1155,9 @@
     const HEX64_RE = /^[0-9a-f]{64}$/;
     const SVG_NS = 'http://www.w3.org/2000/svg';
 
-    // Scoped Browser Persistence (dedicated app origin only for private keys; safe no-op in framed/opaque sandboxes)
+    // Scoped Browser Persistence (wallet-only origins for private keys; safe no-op in framed/shared/opaque contexts)
     const DEDICATED_APP_HOSTS = new Set([
       'eyezero-signet.themartian.app',
-      'eyezero.themartian.app',
       'localhost',
       '127.0.0.1',
       '[::1]',
@@ -1416,12 +1415,12 @@
       const saved = persistGet('sessionSk');
       if (saved && HEX64_RE.test(saved)) {
         try {
-          return { id: 'local', name: 'Session Wallet', demo: false, sk: saved, pk: E.getPublicKeyHex(saved) };
+          return { id: 'local', name: 'Session Wallet', demo: false, sk: saved, pk: E.getPublicKeyHex(saved), persisted: true };
         } catch {}
       }
       const sk = randomHex32();
-      persistSet('sessionSk', sk);
-      return { id: 'local', name: 'Session Wallet', demo: false, sk, pk: E.getPublicKeyHex(sk) };
+      const persisted = persistSet('sessionSk', sk);
+      return { id: 'local', name: 'Session Wallet', demo: false, sk, pk: E.getPublicKeyHex(sk), persisted };
     }
 
     let localWallet = createSessionWallet();
@@ -2572,6 +2571,7 @@
         renderXverseUi();
         return false;
       }
+      const startEpoch = xverseState.sessionEpoch;
       xverseState.busy = true;
       renderXverseUi();
       try {
@@ -2580,11 +2580,13 @@
           message: 'Connect Xverse BTC wallet to EyeZero',
           network: targetNetwork,
         });
+        if (xverseState.sessionEpoch !== startEpoch) return false;
         if (!res.ok && res.code === -32601) {
           res = await xverseRpc(prov, 'getAddresses', {
             purposes: ['payment', 'ordinals'],
             message: 'Connect Xverse BTC wallet to EyeZero',
           });
+          if (xverseState.sessionEpoch !== startEpoch) return false;
         }
         if (!res.ok) {
           if (!quiet) showMsg('action-msg', `Xverse connect failed: ${res.message}`, 'err-b');
@@ -3132,6 +3134,7 @@
           const derived = E.deriveP2trAddress(priv, 'signet');
           const ins = deriveFuelInscriptionWallet(priv);
           bindFuelWalletIdentity(priv, saved, derived, ins);
+          fuelWalletState.persisted = true;
           return fuelWalletState;
         } catch {}
       }
@@ -3141,7 +3144,7 @@
       const derived = E.deriveP2trAddress(priv, 'signet');
       const ins = deriveFuelInscriptionWallet(priv);
       bindFuelWalletIdentity(priv, privHex, derived, ins);
-      persistSet('fuelSk', privHex);
+      fuelWalletState.persisted = persistSet('fuelSk', privHex);
       return fuelWalletState;
     }
 
@@ -3158,7 +3161,7 @@
       const derived = E.deriveP2trAddress(priv, 'signet');
       const ins = deriveFuelInscriptionWallet(priv);
       bindFuelWalletIdentity(priv, clean, derived, ins);
-      persistSet('fuelSk', clean);
+      fuelWalletState.persisted = persistSet('fuelSk', clean);
       fuelWalletState.utxos = [];
       fuelWalletState.confirmedSats = 0;
       fuelWalletState.unconfirmedSats = 0;
@@ -5213,8 +5216,10 @@
             }, fw.showImportBox ? 'Hide Import' : 'Import Fuel Key'),
           ),
           withdrawInput,
-          el('div', { class: 'dim', style: 'font-size:10.5px' },
-            'Fuel key is saved automatically in this browser across refreshes (in-memory only inside sandboxed explorer iframes). Back up your Fuel key to move devices, or Withdraw All anytime.',
+          el('div', { class: fw.persisted ? 'dim' : 'warn', style: 'font-size:10.5px' },
+            fw.persisted
+              ? 'Fuel key saved in this browser across refreshes. Back up your Fuel key to move devices, or Withdraw All anytime.'
+              : 'Session-only Fuel key (not saved in browser storage on this origin/quota). Back up your Fuel key BEFORE funding, or Withdraw All before closing this tab.',
           ),
         ];
         if (fw.showImportBox) {
@@ -6822,6 +6827,13 @@
       $('mempool-list').replaceChildren(...buildMempoolNodes(s, accepted, projectedState));
       $('wallet-sk-box').hidden = !revealSecretVisible;
       $('wallet-sk-box').textContent = revealSecretVisible ? localWallet.sk : '';
+      const keyNote = $('wallet-key-storage-note');
+      if (keyNote) {
+        keyNote.className = localWallet.persisted ? 'dim' : 'warn';
+        keyNote.textContent = localWallet.persisted
+          ? 'BIP-340 EyeZero key is saved locally in this browser across refreshes and never sent over the network.'
+          : 'Session-only BIP-340 key (not saved in browser storage on this origin/quota) — back up your key before funding or closing this tab.';
+      }
       $('wallet-reveal-btn').textContent = revealSecretVisible ? 'HIDE HEX' : 'REVEAL HEX';
 
       const mySwaps = [...s.htlcs.values()].filter((h) => h.sender === activePersona.pk || h.recipient === activePersona.pk);
@@ -7443,6 +7455,7 @@
         localWallet.sk = sk;
         localWallet.pk = E.getPublicKeyHex(sk);
         const saved = persistSet('sessionSk', sk);
+        localWallet.persisted = saved;
         $('wallet-import-sk').value = '';
         activePersona = localWallet;
         refreshWalletSelects();
@@ -7455,6 +7468,7 @@
       localWallet.sk = randomHex32();
       localWallet.pk = E.getPublicKeyHex(localWallet.sk);
       const saved = persistSet('sessionSk', localWallet.sk);
+      localWallet.persisted = saved;
       activePersona = localWallet;
       refreshWalletSelects();
       showMsg('action-msg', `${saved ? 'Generated & saved new' : 'Generated new session-only'} BIP-340 key (${localWallet.pk.slice(0, 14)}...)`, 'ok-b');

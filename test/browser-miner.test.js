@@ -128,10 +128,13 @@ function loadUiMinerHarness(overrides = {}) {
   const psStart = html.indexOf('    // Scoped Browser Persistence');
   const psEnd = html.indexOf('    // End Scoped Browser Persistence');
   assert(psStart > 0 && psEnd > psStart, 'Could not locate Scoped Browser Persistence section in ui/index.html');
+  const swStart = html.indexOf('    function randomHex32()');
+  const swEnd = html.indexOf('    let localWallet = createSessionWallet();');
+  assert(swStart > 0 && swEnd > swStart, 'Could not locate createSessionWallet in ui/index.html');
   const xvStart = html.indexOf('    // Xverse Bitcoin Wallet Integration');
   const navStart = html.indexOf('    // Navigation');
   assert(xvStart > 0 && navStart > xvStart, 'Could not locate Xverse + browser miner section in ui/index.html');
-  const code = html.slice(psStart, psEnd) + '\n' + html.slice(xvStart, navStart);
+  const code = html.slice(psStart, psEnd) + '\n' + html.slice(swStart, swEnd) + '\n' + html.slice(xvStart, navStart);
 
   const msgs = [];
   const domNodes = {
@@ -210,6 +213,7 @@ function loadUiMinerHarness(overrides = {}) {
       xverseState,
       signetMinerState,
       fuelWalletState,
+      createSessionWallet,
       connectXverse,
       disconnectXverse,
       trySilentReconnectXverse,
@@ -1996,31 +2000,39 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       };
     };
 
-    // Session 1: generate Fuel Wallet + connect Xverse
+    // Session 1: generate Trading Wallet + Fuel Wallet + connect Xverse
     const prov1 = makeProv();
     const h1 = loadUiMinerHarness({
       BOOT: { network: 'signet', genesisId },
       localStorage: mockStorage,
       window: { self: null, top: null, XverseProviders: { BitcoinProvider: prov1 } },
     });
+    const sw1 = h1.createSessionWallet();
+    assert.equal(sw1.persisted, true, 'Dedicated wallet origin must persist trading wallet');
     const fw1 = h1.ensureFuelWallet();
     assert(fw1 && fw1.address.startsWith('tb1p'), 'Expected Signet Fuel P2TR address');
+    assert.equal(fw1.persisted, true, 'Dedicated wallet origin must persist Fuel wallet');
     const connOk = await h1.connectXverse({ targetNetwork: 'Signet', quiet: true });
     assert.equal(connOk, true);
     assert.equal(h1.persistGet('xverseConnected'), '1');
 
     // Session 2 (simulated page refresh with same localStorage):
-    // Fuel Wallet restores the EXACT same address & private key, and Xverse reconnects silently via wallet_getAccount (0 wallet_connect popups!)
+    // Trading wallet & Fuel Wallet restore EXACT same keys/addresses, and Xverse reconnects silently via wallet_getAccount
     const prov2 = makeProv({ authorizeSilent: true });
     const h2 = loadUiMinerHarness({
       BOOT: { network: 'signet', genesisId },
       localStorage: mockStorage,
       window: { self: null, top: null, XverseProviders: { BitcoinProvider: prov2 } },
     });
+    const sw2 = h2.createSessionWallet();
+    assert.equal(sw2.pk, sw1.pk, 'Trading pubkey must restore identically across page refreshes');
+    assert.equal(sw2.sk, sw1.sk);
+    assert.equal(sw2.persisted, true);
     const fw2 = h2.ensureFuelWallet();
     assert.equal(fw2.address, fw1.address, 'Fuel address must persist across page refreshes');
     assert.equal(fw2.inscriptionAddress, fw1.inscriptionAddress, 'Fuel inscription vault must persist across refreshes');
     assert.equal(fw2.privHex, fw1.privHex, 'Fuel private key must persist across refreshes');
+    assert.equal(fw2.persisted, true);
 
     const silentOk = await h2.trySilentReconnectXverse();
     assert.equal(silentOk, true, 'Expected silent Xverse reconnect after reload');
@@ -2124,21 +2136,62 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hEvt.xverseState.connected, false);
     assert.equal(hEvt.persistGet('xverseConnected'), null, 'accountDisconnected event must clear xverseConnected');
 
-    // Private keys must NEVER persist on shared inscription origins, inside frames, or when genesisId is missing on Signet
+    // Same-tab disconnectXverse() while manual connectXverse() is awaiting must also abort cleanly
+    let releaseManual;
+    const provSlowManual = {
+      addListener: () => () => {},
+      request: async (m) => {
+        if (m === 'wallet_connect') {
+          await new Promise((r) => { releaseManual = r; });
+          return { result: { addresses: [{ address: signetAddr, purpose: 'payment' }], network: { bitcoin: { name: 'Signet' } } } };
+        }
+        return { result: null };
+      },
+    };
+    const hManualRace = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId },
+      localStorage: mockStorage,
+      window: { self: null, top: null, XverseProviders: { BitcoinProvider: provSlowManual } },
+    });
+    const manualP = hManualRace.connectXverse({ targetNetwork: 'Signet', quiet: true });
+    await hManualRace.disconnectXverse();
+    releaseManual();
+    assert.equal(await manualP, false, 'In-flight manual connect must abort after same-tab disconnect');
+    assert.equal(hManualRace.xverseState.connected, false);
+    assert.equal(hManualRace.persistGet('xverseConnected'), null);
+
+    // Private keys must NEVER persist on shared explorer origins, the docs handbook origin (MathJax), inside frames, or when genesisId is missing on Signet
     const sharedBacking = new Map();
     const sharedStorage = {
       getItem: (k) => (sharedBacking.has(k) ? sharedBacking.get(k) : null),
       setItem: (k, v) => { sharedBacking.set(k, String(v)); },
       removeItem: (k) => { sharedBacking.delete(k); },
     };
-    const hShared = loadUiMinerHarness({
-      BOOT: { network: 'signet', genesisId },
-      localStorage: sharedStorage,
-      window: { self: null, top: null, location: { hostname: 'ordinals.com', protocol: 'https:' } },
-    });
-    hShared.ensureFuelWallet();
-    assert.equal(hShared.persistSet('sessionSk', '33'.repeat(32)), false, 'Shared explorer origin must not persist sessionSk');
-    assert.equal(sharedBacking.size, 0, 'Shared explorer origin must write zero sensitive keys to localStorage');
+    for (const disallowedHost of ['ordinals.com', 'eyezero.themartian.app']) {
+      const hDis = loadUiMinerHarness({
+        BOOT: { network: 'signet', genesisId },
+        localStorage: sharedStorage,
+        window: { self: null, top: null, location: { hostname: disallowedHost, protocol: 'https:' } },
+      });
+      const swDis = hDis.createSessionWallet();
+      const fwDis = hDis.ensureFuelWallet();
+      assert.equal(swDis.persisted, false, `${disallowedHost} must not persist trading key`);
+      assert.equal(fwDis.persisted, false, `${disallowedHost} must not persist Fuel key`);
+      assert.equal(sharedBacking.size, 0, `${disallowedHost} must write zero sensitive keys to localStorage`);
+    }
+
+    // Quota-denied import must mark fuelWalletState.persisted = false (not promise reload recovery!)
+    const quotaStorage = {
+      getItem: (k) => mockStorage.getItem(k),
+      setItem: () => { throw new Error('QuotaExceededError'); },
+      removeItem: () => {},
+    };
+    const hQuota = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId }, localStorage: quotaStorage });
+    hQuota.importFuelWalletKeyHex('66'.repeat(32));
+    assert.equal(hQuota.fuelWalletState.persisted, false, 'Quota-denied Fuel import must set persisted=false');
+    hQuota.renderSignetMinerUi();
+    const renderedFuelText = JSON.stringify(hQuota.domNodes['mine-fuel-card'].children);
+    assert(renderedFuelText.includes('Session-only Fuel key'), 'Quota-denied Fuel panel must warn key is session-only');
 
     const hFramed = loadUiMinerHarness({
       BOOT: { network: 'signet', genesisId },

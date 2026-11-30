@@ -5,6 +5,7 @@
 
 import { createServer } from 'node:http';
 import { brotliDecompressSync } from 'node:zlib';
+import { decodeSegwitAddress } from '../engine/src/btc-htlc.js';
 import { readResponseBounded, selectVerifiedOrdEnvelope } from './ord-esplora.mjs';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
@@ -340,6 +341,35 @@ export function createSignetGateway({
           'x-content-type-options': 'nosniff',
         });
         return res.end(JSON.stringify(hex));
+      }
+
+      if (req.method === 'GET' && p.startsWith('/api/address/')) {
+        const rest = p.slice('/api/address/'.length);
+        const m = rest.match(/^([^/]+)\/utxo$/);
+        if (!m) {
+          res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
+          return res.end('invalid address utxo path');
+        }
+        const rawAddr = m[1];
+        try {
+          decodeSegwitAddress(rawAddr, 'signet');
+        } catch {
+          res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
+          return res.end('invalid Signet segwit address');
+        }
+        const addr = rawAddr.toLowerCase();
+        const rawUtxos = await fetchEsplora(`/address/${addr}/utxo`, { maxBytes: MAX_BODY_BYTES });
+        const parsed = JSON.parse(rawUtxos);
+        if (!Array.isArray(parsed)) {
+          res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
+          return res.end('invalid upstream utxo response');
+        }
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+        return res.end(JSON.stringify(parsed));
       }
 
       if (req.method === 'GET' && p.startsWith('/api/tx/')) {

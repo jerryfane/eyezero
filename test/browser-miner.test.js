@@ -229,6 +229,8 @@ function loadUiMinerHarness(overrides = {}) {
       persistSet,
       persistRemove,
       isKeyPersisted,
+      parseManagedStorageEventKey,
+      storageKey,
       userSettings,
       saveUserSettings,
       resetUserSettings,
@@ -2741,5 +2743,419 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('keeps Signet Fuel Wallet across genesis upgrades, auto-restores funded legacy v1 key over empty v2 key, preserves switch/reload choices, isolates Session Wallet per genesis, and fits Fuel toolbar without clipping', async () => {
+    const v1Genesis = `${'11'.repeat(32)}i0`;
+    const v2Genesis = `${'22'.repeat(32)}i0`;
+    const v3Genesis = `${'33'.repeat(32)}i0`;
+    const v1FuelSk = 'aa'.repeat(32);
+    const v2FuelSk = 'bb'.repeat(32);
+    const v1SessSk = '12'.repeat(32);
+    const v2SessSk = '34'.repeat(32);
+    const v1Addr = E.deriveP2trAddress(E.hexToBytes(v1FuelSk), 'signet').address;
+    const v2Addr = E.deriveP2trAddress(E.hexToBytes(v2FuelSk), 'signet').address;
+
+    const makeStorage = (initialEntries = []) => {
+      const map = new Map(initialEntries);
+      return {
+        map,
+        get length() { return map.size; },
+        key: (i) => Array.from(map.keys())[i] ?? null,
+        getItem: (k) => (map.has(k) ? map.get(k) : null),
+        setItem: (k, v) => { map.set(k, String(v)); },
+        removeItem: (k) => { map.delete(k); },
+      };
+    };
+
+    // Case 1: Both legacy v1 (funded 42,000 sats) and legacy v2 (empty 0 sats) exist -> auto-restore funded v1 in 1 fetch/addr!
+    const st1 = makeStorage([
+      [`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk],
+      [`eyezero:v1:signet:${v2Genesis}:fuelSk`, v2FuelSk],
+      [`eyezero:v1:signet:${v1Genesis}:xverseConnected`, '1'],
+      [`eyezero:v1:signet:${v1Genesis}:sessionSk`, v1SessSk],
+      [`eyezero:v1:signet:${v2Genesis}:sessionSk`, v2SessSk],
+    ]);
+    const fetchCounts = new Map();
+    const h1 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: st1,
+      fetch: async (url) => {
+        const u = String(url);
+        fetchCounts.set(u, (fetchCounts.get(u) || 0) + 1);
+        if (u.includes(`/address/${v1Addr}/utxo`)) {
+          return new Response(JSON.stringify([{ txid: 'cc'.repeat(32), vout: 0, value: 42000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (u.includes(`/address/${v2Addr}/utxo`)) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    h1.ensureFuelWallet();
+    await h1.refreshFuelWalletUtxos();
+    assert.equal(h1.fuelWalletState.address, v1Addr, 'Must auto-restore funded v1 Signet Fuel Wallet over empty v2 key');
+    assert.equal(h1.fuelWalletState.totalSats, 42000, 'Restored Fuel Wallet must display full 42,000 sat balance atomically');
+    assert.equal(fetchCounts.get(`/api/address/${v1Addr}/utxo`), 1, 'Auto-restore must reuse validated UTXOs without a second fetch');
+    assert.equal(st1.getItem('eyezero:v1:net:signet:fuelSk'), v1FuelSk, 'Restored key must be persisted under network-scoped key');
+    assert.equal(st1.getItem(`eyezero:v1:signet:${v1Genesis}:fuelSk`), v1FuelSk, 'Legacy v1 backup key must remain untouched');
+    assert.equal(h1.persistGet('xverseConnected'), '1', 'Legacy xverseConnected flag must migrate across genesis upgrade');
+
+    // Session Wallet must stay strictly genesis-scoped (opening v1 then v2 must NEVER shadow v2's L2 Session Wallet!)
+    const hSessA = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v1Genesis }, localStorage: st1 });
+    const hSessB = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: st1 });
+    assert.equal(hSessA.createSessionWallet().sk, v1SessSk, 'Genesis v1 must keep its own Session Wallet');
+    assert.equal(hSessB.createSessionWallet().sk, v2SessSk, 'Genesis v2 must keep its own Session Wallet without shadowing');
+    assert.equal(
+      hSessB.parseManagedStorageEventKey(`eyezero:v1:signet:${v1Genesis}:sessionSk`),
+      null,
+      'Storage event listener must ignore another genesis Session Wallet key',
+    );
+    assert.deepEqual(
+      { ...hSessB.parseManagedStorageEventKey(`eyezero:v1:signet:${v2Genesis}:sessionSk`) },
+      { clearedAll: false, name: 'sessionSk' },
+    );
+    assert.deepEqual(
+      { ...hSessB.parseManagedStorageEventKey('eyezero:v1:net:signet:fuelSk') },
+      { clearedAll: false, name: 'fuelSk' },
+    );
+
+    // Explicit disconnect must clear legacy xverseConnected; if legacy removal fails, persistRemove must report false!
+    assert.equal(h1.persistRemove('xverseConnected'), true);
+    assert.equal(h1.persistGet('xverseConnected'), null, 'Removed xverseConnected must stay cleared and not re-migrate legacy key');
+    const denyLegacyRemoveStorage = {
+      get length() { return 1; },
+      key: (i) => (i === 0 ? `eyezero:v1:signet:${v1Genesis}:ordBaseUrl` : null),
+      getItem: (k) => (k === `eyezero:v1:signet:${v1Genesis}:ordBaseUrl` ? 'https://ordinals.com' : null),
+      setItem: () => {},
+      removeItem: (k) => { if (k.includes(v1Genesis)) throw new Error('Denied'); },
+    };
+    const hDeny = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: denyLegacyRemoveStorage });
+    assert.equal(hDeny.persistRemove('ordBaseUrl'), false, 'Failed legacy cleanup must report false instead of success');
+
+    // Subsequent genesis upgrade (v2 -> v3) keeps the exact same network-scoped Fuel Wallet
+    const hNext = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: v3Genesis },
+      localStorage: st1,
+    });
+    assert.equal(hNext.ensureFuelWallet().address, v1Addr, 'Network-scoped Fuel Wallet must survive future genesis upgrades');
+
+    // Case 2: Both v2 (5,000 sats) and v1 (42,000 sats) are funded -> survive reload AND Switch back-and-forth!
+    const st2 = makeStorage([
+      [`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk],
+      [`eyezero:v1:signet:${v2Genesis}:fuelSk`, v2FuelSk],
+    ]);
+    const dualFetch = async (url) => {
+      const u = String(url);
+      if (u.includes(`/address/${v1Addr}/utxo`)) {
+        return new Response(JSON.stringify([{ txid: 'dd'.repeat(32), vout: 0, value: 42000, status: { confirmed: true } }]), { status: 200 });
+      }
+      if (u.includes(`/address/${v2Addr}/utxo`)) {
+        return new Response(JSON.stringify([{ txid: 'ee'.repeat(32), vout: 0, value: 5000, status: { confirmed: true } }]), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const h2 = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: st2, fetch: dualFetch });
+    h2.ensureFuelWallet();
+    await h2.refreshFuelWalletUtxos();
+    assert.equal(h2.fuelWalletState.address, v2Addr, 'Must not silently drop a funded current Fuel Wallet');
+    assert.equal(h2.fuelWalletState.totalSats, 5000);
+    assert.equal(h2.fuelWalletState.legacyFundedBackups.length, 1, 'Must surface other funded legacy Fuel Wallet');
+    assert.equal(h2.fuelWalletState.legacyFundedBackups[0].totalSats, 42000);
+
+    // Reloading after canonical fuelSk is written must STILL discover the other funded wallet (non-blocking background probe)!
+    const h2Reload = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: st2, fetch: dualFetch });
+    h2Reload.ensureFuelWallet();
+    await h2Reload.refreshFuelWalletUtxos();
+    await h2Reload.fuelWalletState.backupProbePromise;
+    assert.equal(h2Reload.fuelWalletState.address, v2Addr);
+    assert.equal(h2Reload.fuelWalletState.legacyFundedBackups.length, 1, 'Reload must keep discovering funded legacy wallet');
+    assert.equal(h2Reload.fuelWalletState.legacyFundedBackups[0].address, v1Addr);
+
+    // Clicking Switch to v1 must immediately retain outgoing funded v2 AND keep v2 switchable after reload!
+    h2Reload.importFuelWalletKeyHex(v1FuelSk);
+    assert.equal(h2Reload.fuelWalletState.address, v1Addr);
+    assert.equal(h2Reload.fuelWalletState.utxos.length, 0, 'Switching wallets must immediately clear outgoing wallet UTXOs');
+    assert.equal(h2Reload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr), true, 'Switch must immediately retain outgoing funded wallet');
+    await h2Reload.refreshFuelWalletUtxos();
+    await h2Reload.fuelWalletState.backupProbePromise;
+    assert.equal(h2Reload.fuelWalletState.totalSats, 42000);
+    assert.equal(h2Reload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr && b.totalSats === 5000), true, 'Switch refresh must keep outgoing 5,000-sat wallet switchable');
+    const h2AfterSwitchReload = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: st2, fetch: dualFetch });
+    h2AfterSwitchReload.ensureFuelWallet();
+    await h2AfterSwitchReload.refreshFuelWalletUtxos();
+    await h2AfterSwitchReload.fuelWalletState.backupProbePromise;
+    assert.equal(h2AfterSwitchReload.fuelWalletState.address, v1Addr);
+    assert.equal(h2AfterSwitchReload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr && b.totalSats === 5000), true, 'Reload after Switch must still offer switching back to v2');
+
+    // Case 2b: Seed-fingerprinted immutable fuelKey:<hash> slots eliminate cross-tab read-modify-write races, opposite-parity Taproot collisions, quota loss, and eviction!
+    const fuelSlotKey = (sk) => `eyezero:v1:net:signet:fuelKey:${E.bytesToHex(E.sha256(E.utf8ToBytes(`eyezero-fuel-slot-v1:${sk}`))).slice(0, 32)}`;
+    const canonicalOnlySk = '77'.repeat(32);
+    // When switching to an already-backed key (v1FuelSk in legacy storage) while canonical-only key cannot be archived -> MUST throw & keep canonicalOnlySk!
+    const canonicalOnlyBacking = new Map([
+      ['eyezero:v1:net:signet:fuelSk', canonicalOnlySk],
+      [`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk],
+    ]);
+    const quotaSlotStorage = {
+      get length() { return canonicalOnlyBacking.size; },
+      key: (i) => Array.from(canonicalOnlyBacking.keys())[i] ?? null,
+      getItem: (k) => (canonicalOnlyBacking.has(k) ? canonicalOnlyBacking.get(k) : null),
+      setItem: (k, v) => {
+        if (k.includes(':fuelKey:')) throw new Error('QuotaExceededError');
+        canonicalOnlyBacking.set(k, String(v));
+      },
+      removeItem: (k) => { canonicalOnlyBacking.delete(k); },
+    };
+    const hQuotaSwitch = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: quotaSlotStorage });
+    hQuotaSwitch.ensureFuelWallet();
+    assert.throws(
+      () => hQuotaSwitch.importFuelWalletKeyHex(v1FuelSk),
+      /could not archive the stored Fuel key/i,
+      'Switch must refuse overwriting a canonical-only Fuel key when saving its durable slot fails',
+    );
+    assert.equal(canonicalOnlyBacking.get('eyezero:v1:net:signet:fuelSk'), canonicalOnlySk, 'Canonical-only Fuel key must remain intact on slot quota denial');
+
+    // Opposite-parity secp256k1 keys (d and n - d) share the SAME Taproot address but DIFFERENT inscription vaults -> BOTH must keep distinct stored slots!
+    const SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+    const negD = (SECP_N - BigInt(`0x${v1FuelSk}`)).toString(16).padStart(64, '0');
+    assert.equal(
+      E.deriveP2trAddress(E.hexToBytes(v1FuelSk), 'signet').address,
+      E.deriveP2trAddress(E.hexToBytes(negD), 'signet').address,
+      'Test precondition: d and n-d must share the same P2TR x-only address',
+    );
+    const stParity = makeStorage([]);
+    const hParity = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: stParity, fetch: async () => new Response('[]', { status: 200 }) });
+    hParity.importFuelWalletKeyHex(v1FuelSk);
+    const vaultD = hParity.fuelWalletState.inscriptionAddress;
+    hParity.importFuelWalletKeyHex(negD);
+    const vaultNegD = hParity.fuelWalletState.inscriptionAddress;
+    assert.notEqual(vaultD, vaultNegD, 'd and n-d derive distinct inscription vault addresses');
+    assert.equal(stParity.getItem(fuelSlotKey(v1FuelSk)), v1FuelSk, 'Original seed d must remain preserved in its own slot after importing n-d');
+    assert.equal(stParity.getItem(fuelSlotKey(negD)), negD, 'Negated seed n-d must be stored in a distinct slot');
+
+    // Interleaved two-tab overlap under quota denial on Tab C's new slot: Tab B succeeds, Tab C's slot write hits quota -> Tab B stays canonical and reloads intact!
+    const vCFuelSk = '99'.repeat(32);
+    const quotaOverlapBacking = new Map([[`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk]]);
+    let triggerQuotaOverlapB = false;
+    let hQuotaOverlapB;
+    const quotaOverlapStorage = {
+      get length() { return quotaOverlapBacking.size; },
+      key: (i) => Array.from(quotaOverlapBacking.keys())[i] ?? null,
+      getItem: (k) => {
+        const val = quotaOverlapBacking.has(k) ? quotaOverlapBacking.get(k) : null;
+        if (triggerQuotaOverlapB && k === 'eyezero:v1:net:signet:fuelSk') {
+          triggerQuotaOverlapB = false;
+          hQuotaOverlapB.importFuelWalletKeyHex(v2FuelSk);
+        }
+        return val;
+      },
+      setItem: (k, v) => {
+        if (k === fuelSlotKey(vCFuelSk)) throw new Error('QuotaExceededError');
+        quotaOverlapBacking.set(k, String(v));
+      },
+      removeItem: (k) => { quotaOverlapBacking.delete(k); },
+    };
+    const hQuotaOverlapC = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: quotaOverlapStorage, fetch: async () => new Response('[]', { status: 200 }) });
+    hQuotaOverlapB = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: quotaOverlapStorage, fetch: async () => new Response('[]', { status: 200 }) });
+    hQuotaOverlapC.ensureFuelWallet();
+    hQuotaOverlapB.ensureFuelWallet();
+    triggerQuotaOverlapB = true;
+    hQuotaOverlapC.importFuelWalletKeyHex(vCFuelSk);
+    assert.equal(hQuotaOverlapC.isKeyPersisted('fuelSk', vCFuelSk), false, 'Tab C import whose slot hit quota must remain session-only');
+    assert.equal(quotaOverlapBacking.get('eyezero:v1:net:signet:fuelSk'), v2FuelSk, 'Interleaved Tab B canonical key must survive Tab C quota-denied import');
+    assert.equal(quotaOverlapBacking.get(fuelSlotKey(v2FuelSk)), v2FuelSk, 'Interleaved Tab B durable slot must survive reload');
+
+    // Overlapping two-tab imports under healthy storage (interleaved between canonical read and write) preserve BOTH keys via independent seed-fingerprinted slots!
+    const overlapBacking = new Map([[`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk]]);
+    let triggerOverlapB = false;
+    let hOverlapB;
+    const overlapStorage = {
+      get length() { return overlapBacking.size; },
+      key: (i) => Array.from(overlapBacking.keys())[i] ?? null,
+      getItem: (k) => {
+        const val = overlapBacking.has(k) ? overlapBacking.get(k) : null;
+        if (triggerOverlapB && k === 'eyezero:v1:net:signet:fuelSk') {
+          triggerOverlapB = false;
+          hOverlapB.importFuelWalletKeyHex(v2FuelSk);
+        }
+        return val;
+      },
+      setItem: (k, v) => { overlapBacking.set(k, String(v)); },
+      removeItem: (k) => { overlapBacking.delete(k); },
+    };
+    const hOverlapC = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: overlapStorage, fetch: async () => new Response('[]', { status: 200 }) });
+    hOverlapB = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: overlapStorage, fetch: async () => new Response('[]', { status: 200 }) });
+    hOverlapC.ensureFuelWallet();
+    hOverlapB.ensureFuelWallet();
+    triggerOverlapB = true;
+    hOverlapC.importFuelWalletKeyHex(vCFuelSk);
+    assert.equal(overlapBacking.get(fuelSlotKey(v2FuelSk)), v2FuelSk, 'Overlapping Tab B key must remain durably stored in its own slot');
+    assert.equal(overlapBacking.get(fuelSlotKey(vCFuelSk)), vCFuelSk, 'Overlapping Tab C key must remain durably stored in its own slot');
+
+    const stMany = makeStorage([['eyezero:v1:net:signet:fuelSk', canonicalOnlySk]]);
+    const hMany = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: stMany,
+      fetch: async () => new Response('[]', { status: 200 }),
+    });
+    hMany.ensureFuelWallet();
+    for (let i = 1; i <= 35; i++) {
+      hMany.importFuelWalletKeyHex(i.toString(16).padStart(64, '0'));
+    }
+    assert.equal(
+      stMany.getItem(fuelSlotKey(canonicalOnlySk)),
+      canonicalOnlySk,
+      'Seed-fingerprinted immutable slots must retain original key #1 even after 35 imports (zero eviction)',
+    );
+
+    // Busy mining refresh must perform ZERO extra Taproot derivations even with many archived keys!
+    let busyDerivations = 0;
+    const countedE = { ...E, deriveP2trAddress: (...args) => { busyDerivations += 1; return E.deriveP2trAddress(...args); } };
+    const hBusy = loadUiMinerHarness({
+      E: countedE,
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: stMany,
+      fetch: async () => new Response('[]', { status: 200 }),
+    });
+    hBusy.ensureFuelWallet();
+    busyDerivations = 0;
+    hBusy.signetMinerState.loopRunning = true;
+    await hBusy.refreshFuelWalletUtxos();
+    assert.equal(busyDerivations, 0, 'Busy active-only mining refresh must not derive archived backup wallets');
+
+    // Case 2c: Delayed HTTP 503 from an actually in-flight pre-Switch active refresh must NOT pollute the newly selected wallet's error or UTXOs!
+    let releaseStale503;
+    let markV1FetchStarted;
+    const v1FetchStartedP = new Promise((r) => { markV1FetchStarted = r; });
+    const reqOrder = [];
+    const hRaceSwitch = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: makeStorage([['eyezero:v1:net:signet:fuelSk', v1FuelSk]]),
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes(`/address/${v1Addr}/utxo`)) {
+          reqOrder.push('v1');
+          if (reqOrder.filter((x) => x === 'v1').length === 1) {
+            markV1FetchStarted();
+            await new Promise((r) => { releaseStale503 = r; });
+            return new Response('boom', { status: 503 });
+          }
+          return new Response('[]', { status: 200 });
+        }
+        if (u.includes(`/address/${v2Addr}/utxo`)) {
+          reqOrder.push('v2');
+          return new Response(JSON.stringify([{ txid: '19'.repeat(32), vout: 0, value: 9000, status: { confirmed: true } }]), { status: 200 });
+        }
+        return new Response('[]', { status: 200 });
+      },
+    });
+    hRaceSwitch.ensureFuelWallet();
+    const staleRefreshP = hRaceSwitch.refreshFuelWalletUtxos();
+    await v1FetchStartedP; // Guarantee A's active UTXO fetch is genuinely in flight before switching!
+    assert.equal(reqOrder[0], 'v1', 'Pre-Switch active fetch for v1 must start before switching to v2');
+    hRaceSwitch.importFuelWalletKeyHex(v2FuelSk);
+    await hRaceSwitch.refreshFuelWalletUtxos();
+    assert.equal(hRaceSwitch.fuelWalletState.totalSats, 9000);
+    assert.equal(hRaceSwitch.fuelWalletState.lastError, null);
+    releaseStale503();
+    const staleRes = await staleRefreshP;
+    assert.equal(staleRes.length, 0, 'Obsolete pre-Switch refresh must resolve with [] instead of the new wallet UTXOs');
+    assert.equal(hRaceSwitch.fuelWalletState.lastError, null, 'Obsolete pre-Switch HTTP 503 must not overwrite newly selected wallet error');
+    assert.equal(hRaceSwitch.fuelWalletState.loading, false);
+
+    // Case 2d: Backup discovery must NOT block active balance refresh, and a spent backup (0 sats) must be cleared even when a third backup returns 503!
+    const v3FuelSk = 'cc'.repeat(32);
+    const v3Addr = E.deriveP2trAddress(E.hexToBytes(v3FuelSk), 'signet').address;
+    let holdBackupResolve;
+    let v1Spent = false;
+    const stPartial = makeStorage([
+      ['eyezero:v1:net:signet:fuelSk', v2FuelSk],
+      [fuelSlotKey(v2FuelSk), v2FuelSk],
+      [fuelSlotKey(v1FuelSk), v1FuelSk],
+      [fuelSlotKey(v3FuelSk), v3FuelSk],
+    ]);
+    const hPartial = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: stPartial,
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes(`/address/${v2Addr}/utxo`)) {
+          return new Response(JSON.stringify([{ txid: '28'.repeat(32), vout: 0, value: 5000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (u.includes(`/address/${v1Addr}/utxo`)) {
+          if (holdBackupResolve) await new Promise((r) => { holdBackupResolve(r); });
+          return new Response(JSON.stringify(v1Spent ? [] : [{ txid: '29'.repeat(32), vout: 0, value: 42000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (u.includes(`/address/${v3Addr}/utxo`)) {
+          return new Response('unavailable', { status: 503 });
+        }
+        return new Response('[]', { status: 200 });
+      },
+    });
+    hPartial.ensureFuelWallet();
+    let releaseBlockedBackup = null;
+    holdBackupResolve = (r) => { releaseBlockedBackup = r; };
+    const activeFast = await hPartial.refreshFuelWalletUtxos();
+    assert.equal(activeFast.length, 1, 'Active refresh must resolve immediately without waiting on hung backup lookup');
+    assert.equal(hPartial.fuelWalletState.totalSats, 5000);
+    holdBackupResolve = null;
+    if (releaseBlockedBackup) releaseBlockedBackup();
+    await hPartial.fuelWalletState.backupProbePromise;
+    assert.equal(hPartial.fuelWalletState.legacyFundedBackups.some((b) => b.address === v1Addr && b.totalSats === 42000), true);
+    assert(hPartial.fuelWalletState.legacyRecoveryError, 'Failed v3 backup probe must surface warning');
+
+    // Now v1 is spent (returns []) while v3 STILL returns 503 -> v1 must disappear from legacyFundedBackups!
+    v1Spent = true;
+    await hPartial.refreshFuelWalletUtxos();
+    await hPartial.fuelWalletState.backupProbePromise;
+    assert.equal(
+      hPartial.fuelWalletState.legacyFundedBackups.some((b) => b.address === v1Addr),
+      false,
+      'Succeeded 0-sat backup check must remove stale Switch button even while another backup returns 503',
+    );
+    assert(hPartial.fuelWalletState.legacyRecoveryError);
+
+    // Case 3: Backup 503 during initial recovery surfaces visible legacyRecoveryError and retries cleanly on next Refresh
+    const st3 = makeStorage([
+      [`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk],
+      [`eyezero:v1:signet:${v2Genesis}:fuelSk`, v2FuelSk],
+    ]);
+    let failV1 = true;
+    const h3 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: st3,
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes(`/address/${v1Addr}/utxo`)) {
+          if (failV1) return new Response('unavailable', { status: 503 });
+          return new Response(JSON.stringify([{ txid: 'ff'.repeat(32), vout: 0, value: 42000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (u.includes(`/address/${v2Addr}/utxo`)) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    h3.ensureFuelWallet();
+    await h3.refreshFuelWalletUtxos();
+    assert.equal(h3.fuelWalletState.address, v2Addr);
+    assert(h3.fuelWalletState.legacyRecoveryError, 'Incomplete legacy recovery must surface a visible warning');
+    assert.equal(st3.getItem('eyezero:v1:net:signet:fuelSk'), null, 'Must not finalize canonical key while a legacy probe failed');
+    failV1 = false;
+    await h3.refreshFuelWalletUtxos();
+    assert.equal(h3.fuelWalletState.address, v1Addr, 'Retry refresh after 503 must auto-restore funded v1 wallet');
+    assert.equal(h3.fuelWalletState.totalSats, 42000);
+    assert.equal(h3.fuelWalletState.legacyRecoveryError, null);
+
+    // Case 4: Fuel action bar renders container-query .fuel-pane-b + single-row .fuel-actions with compact preset labels
+    h2AfterSwitchReload.renderSignetMinerUi();
+    const fuelPaneBody = h2AfterSwitchReload.domNodes['mine-fuel-card'].children[1];
+    assert(String(fuelPaneBody?.attrs?.class || '').includes('fuel-pane-b'), 'Fuel pane body must establish container-query context');
+    const actionRow = fuelPaneBody.kids.find((k) => k?.attrs?.class === 'fuel-actions');
+    assert(actionRow, 'Fuel action bar must use .fuel-actions container');
+    const labels = actionRow.kids.filter((k) => k?.tag === 'button').map((b) => b.kids.join(''));
+    assert.deepEqual(labels, ['+10k', '+25k', '+50k', 'Fund', 'Withdraw All', 'Refresh']);
+    const uiHtml = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+    assert(uiHtml.includes('.fuel-pane-b {') && uiHtml.includes('container-type: inline-size;') && uiHtml.includes('@container (max-width: 420px)'), 'Fuel pane must adapt toolbar wrapping to card container width');
   });
 });

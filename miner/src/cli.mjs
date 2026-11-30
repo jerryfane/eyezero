@@ -54,7 +54,6 @@ const SUPPORTED_NETWORKS = ['regtest', 'signet', 'testnet', 'testnet4'];
 const SUPPORTED_NETWORK_SET = new Set(SUPPORTED_NETWORKS);
 export const DEFAULT_SIGNET_ESPLORA_URL = 'https://mempool.space/signet/api';
 export const DEFAULT_SIGNET_GENESIS_ID = '418f9ffb45fa0eafad8a9d780adf2fa904b23d5404f7bdeae5a4aedcbab9da8bi0';
-export const DEFAULT_SIGNET_ENTMOOT_GROUP = 'Qo1HhZj/y951D3YkYY+Dc9CMtWc+2ohxkHXHMCe01ac=';
 const MAX_SYNC_DEPTH = 500_000;
 const MAX_ORD_BODY_BYTES = 512 * 1024;
 const MAX_ESPLORA_TX_BYTES = 2 * 1024 * 1024;
@@ -68,7 +67,7 @@ const VALUE_OPTS = new Set([
   'announce', 'treasury', 'trusted-checkpoint-id', 'trusted-checkpoint-root', 'trusted-checkpoint-pages',
   'interval-ms', 'max-blocks',
 ]);
-const BOOL_OPTS = new Set(['help', 'h', 'sync-only', 'dry-run', 'wait-confirm', 'loop']);
+const BOOL_OPTS = new Set(['help', 'h', 'sync-only', 'dry-run', 'wait-confirm', 'loop', 'allow-unchecked-funding']);
 
 export function parseArgs(argv) {
   const args = {};
@@ -130,6 +129,7 @@ Options:
   --loop                               Continuously mine blocks in a loop until stopped (SIGINT/SIGTERM)
   --interval-ms <ms>                   Poll interval in --loop mode (default: 15000, min: 1000)
   --max-blocks <n>                     Optional maximum blocks to mine in --loop mode before exiting
+  --allow-unchecked-funding            Explicitly allow spending UTXOs without ord inscription/rune check (test networks only)
   --announce <block_id>                Verify an existing block is confirmed and publish #i0-blk to Entmoot
   --trusted-checkpoint-id <block_id>   Optional out-of-band pinned checkpoint block ID (requires --trusted-checkpoint-root)
   --trusted-checkpoint-root <64-hex>   Expected stateRoot of the pinned checkpoint block
@@ -138,98 +138,172 @@ Options:
   --dry-run                            Grind & verify locally without broadcasting to Bitcoin`);
 }
 
-// Streamed byte-limited + timeout-bounded HTTP fetch (never buffers unbounded bodies in memory).
-async function fetchBoundedBytes(url, { headers = {}, maxBytes = MAX_ORD_BODY_BYTES, retries429 = 0, label = 'HTTP GET' } = {}) {
+function makeAbortError(message = 'Operation aborted') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function combinedTimeoutSignal(timeoutMs, externalSignal = null) {
+  const timeoutSig = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return timeoutSig;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([timeoutSig, externalSignal]);
+  const ac = new AbortController();
+  const forward = (src) => () => ac.abort(src.reason);
+  if (externalSignal.aborted) { ac.abort(externalSignal.reason); return ac.signal; }
+  timeoutSig.addEventListener('abort', forward(timeoutSig), { once: true });
+  externalSignal.addEventListener('abort', forward(externalSignal), { once: true });
+  return ac.signal;
+}
+
+function sleepWithSignal(ms, signal = null) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    if (signal) signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+function parseRetryAfterMs(response, attempt) {
+  const raw = response.headers?.get?.('retry-after');
+  if (raw) {
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(30_000, Math.max(250, Math.round(secs * 1000)));
+    const parsedDate = Date.parse(raw);
+    if (Number.isFinite(parsedDate)) return Math.min(30_000, Math.max(250, parsedDate - Date.now()));
+  }
+  return Math.min(20_000, (attempt + 1) * 3000);
+}
+
+// Unified rate-limited, cancellation-aware HTTP request helper (drains/cancels 429 bodies and honors Retry-After).
+async function fetchWithPolicy(url, { method = 'GET', headers = {}, body = undefined, retries429 = 0, signal = null, label = 'HTTP' } = {}) {
   for (let attempt = 0; attempt <= retries429; attempt++) {
+    if (signal?.aborted) throw makeAbortError(`${label} aborted`);
     const r = await fetch(url, {
+      method,
       headers,
-      signal: AbortSignal.timeout(ORD_TIMEOUT_MS),
+      ...(body !== undefined ? { body } : {}),
+      signal: combinedTimeoutSignal(ORD_TIMEOUT_MS, signal),
     });
     if (r.status === 429 && attempt < retries429) {
-      const waitMs = Math.min(20_000, (attempt + 1) * 3000);
-      await new Promise((res) => setTimeout(res, waitMs));
+      await r.body?.cancel?.().catch(() => {});
+      const waitMs = parseRetryAfterMs(r, attempt);
+      await sleepWithSignal(waitMs, signal);
+      if (signal?.aborted) throw makeAbortError(`${label} aborted during rate-limit backoff`);
       continue;
     }
-    if (!r.ok) throw new Error(`${label} -> HTTP ${r.status}`);
-    if (!r.body) {
-      const ab = await r.arrayBuffer();
-      if (ab.byteLength > maxBytes) throw new Error(`${label} exceeded max byte limit (${maxBytes})`);
-      return Buffer.from(ab);
-    }
-    const reader = r.body.getReader();
-    const chunks = [];
-    let total = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`${label} exceeded max byte limit (${maxBytes})`);
-      }
-      chunks.push(Buffer.from(value));
-    }
-    return Buffer.concat(chunks, total);
+    return r;
   }
   throw new Error(`${label} exhausted 429 retries`);
 }
 
-async function ordFetchBytes(ordUrl, path, maxBytes = MAX_ORD_BODY_BYTES) {
+// Streamed byte-limited + timeout-bounded HTTP fetch (never buffers unbounded bodies in memory).
+async function fetchBoundedBytes(url, { headers = {}, maxBytes = MAX_ORD_BODY_BYTES, retries429 = 0, signal = null, label = 'HTTP GET' } = {}) {
+  const r = await fetchWithPolicy(url, { method: 'GET', headers, retries429, signal, label });
+  if (!r.ok) {
+    await r.body?.cancel?.().catch(() => {});
+    const err = new Error(`${label} -> HTTP ${r.status}`);
+    err.status = r.status;
+    throw err;
+  }
+  if (!r.body) {
+    const ab = await r.arrayBuffer();
+    if (ab.byteLength > maxBytes) throw new Error(`${label} exceeded max byte limit (${maxBytes})`);
+    return Buffer.from(ab);
+  }
+  const reader = r.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`${label} exceeded max byte limit (${maxBytes})`);
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function ordFetchBytes(ordUrl, path, maxBytes = MAX_ORD_BODY_BYTES, signal = null) {
   return fetchBoundedBytes(`${ordUrl.replace(/\/$/, '')}${path}`, {
     headers: { accept: 'application/json' },
     maxBytes,
+    signal,
     label: `ord GET ${path}`,
   });
 }
 
-async function ordJson(ordUrl, path, maxBytes = MAX_ORD_BODY_BYTES) {
-  const raw = await ordFetchBytes(ordUrl, path, maxBytes);
+async function ordJson(ordUrl, path, maxBytes = MAX_ORD_BODY_BYTES, signal = null) {
+  const raw = await ordFetchBytes(ordUrl, path, maxBytes, signal);
   return JSON.parse(raw.toString('utf8'));
 }
 
-async function esploraFetchBytes(esploraUrl, path, maxBytes = MAX_ESPLORA_TX_BYTES) {
+async function esploraFetchBytes(esploraUrl, path, maxBytes = MAX_ESPLORA_TX_BYTES, signal = null) {
   return fetchBoundedBytes(`${esploraUrl.replace(/\/$/, '')}${path}`, {
     maxBytes,
     retries429: 4,
+    signal,
     label: `Esplora GET ${path}`,
   });
 }
 
-async function esploraJson(esploraUrl, path, maxBytes = MAX_ESPLORA_TX_BYTES) {
-  const raw = await esploraFetchBytes(esploraUrl, path, maxBytes);
+async function esploraJson(esploraUrl, path, maxBytes = MAX_ESPLORA_TX_BYTES, signal = null) {
+  const raw = await esploraFetchBytes(esploraUrl, path, maxBytes, signal);
   return JSON.parse(raw.toString('utf8'));
 }
 
-async function esploraText(esploraUrl, path, maxBytes = 16 * 1024) {
-  const raw = await esploraFetchBytes(esploraUrl, path, maxBytes);
+async function esploraText(esploraUrl, path, maxBytes = 16 * 1024, signal = null) {
+  const raw = await esploraFetchBytes(esploraUrl, path, maxBytes, signal);
   return raw.toString('utf8').trim();
 }
 
-async function esploraBroadcastTx(esploraUrl, rawHex) {
+async function esploraBroadcastTx(esploraUrl, rawHex, signal = null) {
   const base = esploraUrl.replace(/\/$/, '');
-  for (let attempt = 0; attempt <= 4; attempt++) {
-    const r = await fetch(`${base}/tx`, {
-      method: 'POST',
-      headers: { 'content-type': 'text/plain' },
-      body: rawHex,
-      signal: AbortSignal.timeout(ORD_TIMEOUT_MS),
-    });
-    const text = (await r.text()).trim();
-    if (
-      r.ok ||
-      text.includes('Transaction already in block chain') ||
-      text.includes('txn-already-in-mempool') ||
-      text.includes('txn-already-known')
-    ) {
-      return text;
-    }
-    if (r.status === 429 && attempt < 4) {
-      await new Promise((res) => setTimeout(res, (attempt + 1) * 3500));
-      continue;
-    }
-    throw new Error(`Esplora POST /tx -> HTTP ${r.status}: ${text}`);
+  const r = await fetchWithPolicy(`${base}/tx`, {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain' },
+    body: rawHex,
+    retries429: 4,
+    signal,
+    label: 'Esplora POST /tx',
+  });
+  const text = (await r.text()).trim();
+  if (
+    r.ok ||
+    text.includes('Transaction already in block chain') ||
+    text.includes('txn-already-in-mempool') ||
+    text.includes('txn-already-known')
+  ) {
+    return text;
   }
-  throw new Error('Esplora POST /tx exhausted 429 retries');
+  const err = new Error(`Esplora POST /tx -> HTTP ${r.status}: ${text}`);
+  err.status = r.status;
+  throw err;
+}
+
+async function waitForEsploraTxVisible(esploraUrl, txid, signal = null) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (signal?.aborted) throw makeAbortError('Commit visibility check aborted');
+    try {
+      await esploraJson(esploraUrl, `/tx/${txid}/status`, 16 * 1024, signal);
+      return true;
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      if (attempt < 4) await sleepWithSignal(500, signal);
+    }
+  }
+  return false;
 }
 
 async function rpcCall(rpcUrl, rpcAuth, method, params = []) {
@@ -444,16 +518,42 @@ function decodeEnvelopeBodyBytes(envelope, revealTxid, envelopeIndex) {
   throw new Error(`Reveal tx ${revealTxid} envelope #${envelopeIndex} has unsupported content-encoding "${envelope.contentEncoding}"`);
 }
 
+function selectOrdEnvelopeAcrossVins(vins, envelopeIndex, revealTxid) {
+  const list = Array.isArray(vins) ? vins : [];
+  let txWideIdx = 0;
+  for (let vinIdx = 0; vinIdx < list.length; vinIdx++) {
+    const vin = list[vinIdx];
+    const parts = extractWitnessTapscriptParts(vin);
+    if (!parts) continue;
+    const envelopes = parseOrdEnvelopes(parts.tapscript);
+    if (txWideIdx + envelopes.length > envelopeIndex) {
+      return {
+        vin,
+        vinIdx,
+        controlBlock: parts.controlBlock,
+        tapscript: parts.tapscript,
+        envelope: envelopes[envelopeIndex - txWideIdx],
+      };
+    }
+    txWideIdx += envelopes.length;
+  }
+  throw new Error(`Reveal tx ${revealTxid} contains no Ordinals inscription envelope at tx-wide index #${envelopeIndex}`);
+}
+
 // Zero-node Esplora inscription loader: fetches tx + active blockhash from Esplora, verifies active-chain
-// confirmation, locates the exact Ord 0.29.1 tx-wide Taproot envelope, and cryptographically verifies the
-// BIP-341 Taproot control-block commitment against vin.prevout.scriptpubkey (`5120<Q>`).
-export async function fetchInscriptionFromEsplora(esploraUrl, inscriptionId) {
+// confirmation and response txid consistency, locates the exact Ord 0.29.1 tx-wide Taproot envelope,
+// checks the BIP-341 Taproot control-block commitment against vin.prevout.scriptpubkey (`5120<Q>`),
+// and resolves in-block tx index via /block/<hash>/txids when available for deterministic fork choice.
+export async function fetchInscriptionFromEsplora(esploraUrl, inscriptionId, { signal = null, blockTxidsCache = null } = {}) {
   if (!isValidInscriptionId(inscriptionId)) {
     throw new Error(`Invalid inscription ID: ${inscriptionId}`);
   }
   const revealTxid = inscriptionId.slice(0, 64).toLowerCase();
   const envelopeIndex = Number(inscriptionId.slice(65));
-  const tx = await esploraJson(esploraUrl, `/tx/${revealTxid}`);
+  const tx = await esploraJson(esploraUrl, `/tx/${revealTxid}`, MAX_ESPLORA_TX_BYTES, signal);
+  if (tx?.txid !== undefined && String(tx.txid).toLowerCase() !== revealTxid) {
+    throw new Error(`Esplora /tx/${revealTxid} returned mismatched txid ${tx.txid}`);
+  }
   if (!tx?.status?.confirmed || !Number.isInteger(tx.status.block_height) || tx.status.block_height < 1) {
     throw new Error(`Inscription ${inscriptionId} is not yet confirmed on Esplora`);
   }
@@ -462,34 +562,12 @@ export async function fetchInscriptionFromEsplora(esploraUrl, inscriptionId) {
   if (!HEX64_RE.test(blockHash)) {
     throw new Error(`Inscription ${inscriptionId} missing confirmed block hash on Esplora`);
   }
-  const activeHash = (await esploraText(esploraUrl, `/block-height/${blockHeight}`)).toLowerCase();
+  const activeHash = (await esploraText(esploraUrl, `/block-height/${blockHeight}`, 16 * 1024, signal)).toLowerCase();
   if (!HEX64_RE.test(activeHash) || activeHash !== blockHash) {
     throw new Error(`Inscription ${inscriptionId} block ${blockHash} is not on active chain at #${blockHeight} (${activeHash})`);
   }
 
-  const vins = Array.isArray(tx.vin) ? tx.vin : [];
-  let txWideIdx = 0;
-  let match = null;
-  for (let vinIdx = 0; vinIdx < vins.length; vinIdx++) {
-    const vin = vins[vinIdx];
-    const parts = extractWitnessTapscriptParts(vin);
-    if (!parts) continue;
-    const envelopes = parseOrdEnvelopes(parts.tapscript);
-    if (txWideIdx + envelopes.length > envelopeIndex) {
-      match = {
-        vin,
-        vinIdx,
-        controlBlock: parts.controlBlock,
-        tapscript: parts.tapscript,
-        envelope: envelopes[envelopeIndex - txWideIdx],
-      };
-      break;
-    }
-    txWideIdx += envelopes.length;
-  }
-  if (!match) {
-    throw new Error(`Reveal tx ${revealTxid} contains no Ordinals inscription envelope at tx-wide index #${envelopeIndex}`);
-  }
+  const match = selectOrdEnvelopeAcrossVins(tx.vin, envelopeIndex, revealTxid);
   const spkHex = String(match.vin?.prevout?.scriptpubkey ?? '').toLowerCase();
   if (!/^5120[0-9a-f]{64}$/.test(spkHex)) {
     throw new Error(`Reveal tx ${revealTxid} vin[${match.vinIdx}] prevout is not P2TR witness_v1_taproot`);
@@ -502,9 +580,29 @@ export async function fetchInscriptionFromEsplora(esploraUrl, inscriptionId) {
     vinIdx: match.vinIdx,
   });
   const rawBodyBytes = decodeEnvelopeBodyBytes(match.envelope, revealTxid, envelopeIndex);
+
+  // Resolve deterministic in-block tx ordering (monotonic with ord inscription_number within the same block).
+  let txIndex = null;
+  try {
+    let txids = blockTxidsCache?.get(activeHash) ?? null;
+    if (!txids) {
+      const fetchedTxids = await esploraJson(esploraUrl, `/block/${activeHash}/txids`, MAX_ESPLORA_TX_BYTES, signal);
+      if (Array.isArray(fetchedTxids)) {
+        txids = fetchedTxids.map((id) => String(id).toLowerCase());
+        blockTxidsCache?.set(activeHash, txids);
+      }
+    }
+    if (Array.isArray(txids)) {
+      const idx = txids.indexOf(revealTxid);
+      if (idx >= 0) txIndex = idx;
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) throw err;
+  }
+
   return {
     rawBodyBytes,
-    meta: { height: blockHeight, number: 0, blockhash: activeHash },
+    meta: { height: blockHeight, number: txIndex ?? 0, blockhash: activeHash, numberResolved: txIndex !== null },
   };
 }
 
@@ -545,30 +643,7 @@ export async function verifyRevealOnBitcoind(
     throw new Error(`Active chain blockhash at #${expectedRefH} (${activeRefHash}) mismatches btcRef (${expectedRefHash})`);
   }
 
-  const vins = Array.isArray(revealTx.vin) ? revealTx.vin : [];
-  let txWideIdx = 0;
-  let match = null;
-  for (let vinIdx = 0; vinIdx < vins.length; vinIdx++) {
-    const vin = vins[vinIdx];
-    const parts = extractWitnessTapscriptParts(vin);
-    if (!parts) continue;
-    const envelopes = parseOrdEnvelopes(parts.tapscript);
-    if (txWideIdx + envelopes.length > envelopeIndex) {
-      match = {
-        vin,
-        vinIdx,
-        controlBlock: parts.controlBlock,
-        tapscript: parts.tapscript,
-        envelope: envelopes[envelopeIndex - txWideIdx],
-      };
-      break;
-    }
-    txWideIdx += envelopes.length;
-  }
-
-  if (!match) {
-    throw new Error(`Reveal tx ${revealTxid} contains no Ordinals inscription envelope at tx-wide index #${envelopeIndex}`);
-  }
+  const match = selectOrdEnvelopeAcrossVins(revealTx.vin, envelopeIndex, revealTxid);
   const { vin: targetVin, vinIdx, controlBlock, tapscript, envelope } = match;
   if (!targetVin?.txid || !Number.isInteger(targetVin.vout)) {
     throw new Error(`Reveal tx ${revealTxid} vin[${vinIdx}] missing outpoint`);
@@ -616,7 +691,17 @@ function validateTrustedCheckpointPin(pin) {
 const AUTH_GENESIS_BRAND = Symbol('authenticatedGenesis');
 
 // Load, authenticate (against active Bitcoin P2TR envelope via bitcoind RPC or Esplora), and parse Genesis ONCE per sync.
-async function loadAuthenticatedGenesis({ ordUrl = null, esploraUrl = null, genesisId, expectedNetwork, baseParams, rpcUrl = null, rpcAuth = null }) {
+async function loadAuthenticatedGenesis({
+  ordUrl = null,
+  esploraUrl = null,
+  genesisId,
+  expectedNetwork,
+  baseParams,
+  rpcUrl = null,
+  rpcAuth = null,
+  signal = null,
+  blockTxidsCache = null,
+}) {
   if (!isValidInscriptionId(genesisId)) {
     throw new Error(`Invalid --genesis inscription ID: ${genesisId}`);
   }
@@ -628,11 +713,12 @@ async function loadAuthenticatedGenesis({ ordUrl = null, esploraUrl = null, gene
   let rpcVerified = false;
   if (ordUrl) {
     try {
-      rawGenesis = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
+      rawGenesis = await ordFetchBytes(ordUrl, `/content/${genesisId}`, MAX_ORD_BODY_BYTES, signal);
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
       throw new Error(`Cannot load pinned Genesis inscription /content/${genesisId}: ${err.message}`);
     }
-    genesisMeta = await ordJson(ordUrl, `/r/inscription/${genesisId}`);
+    genesisMeta = await ordJson(ordUrl, `/r/inscription/${genesisId}`, MAX_ORD_BODY_BYTES, signal);
     if (!Number.isInteger(genesisMeta?.height) || genesisMeta.height < 1) {
       throw new Error(`Genesis inscription ${genesisId} is unconfirmed or missing Bitcoin height`);
     }
@@ -646,7 +732,7 @@ async function loadAuthenticatedGenesis({ ordUrl = null, esploraUrl = null, gene
       });
     }
   } else {
-    const res = await fetchInscriptionFromEsplora(esploraUrl, genesisId);
+    const res = await fetchInscriptionFromEsplora(esploraUrl, genesisId, { signal, blockTxidsCache });
     rawGenesis = res.rawBodyBytes;
     genesisMeta = res.meta;
     rpcVerified = Boolean(rpcUrl);
@@ -689,9 +775,12 @@ export async function syncChainFromOrd({
   // Unpinned candidate checkpoints are NEVER trusted to certify their own ledger or cumulative work!
   trustedCheckpoint = null,
   sharedBlockCache = null,
+  blockTxidsCache = null,
   verifiedGenesis = null,
   deadlineMs = 0,
+  signal = null,
 }) {
+  if (signal?.aborted) throw makeAbortError('Chain sync aborted');
   if (!ordUrl && !esploraUrl) {
     throw new Error('syncChainFromOrd requires ordUrl or esploraUrl');
   }
@@ -717,12 +806,12 @@ export async function syncChainFromOrd({
     genesisBtcHeight = verifiedGenesis.genesisBtcHeight;
     replayParams = verifiedGenesis.params;
   } else if (ordUrl) {
-    const genesisMeta = await ordJson(ordUrl, `/r/inscription/${genesisId}`);
+    const genesisMeta = await ordJson(ordUrl, `/r/inscription/${genesisId}`, MAX_ORD_BODY_BYTES, signal);
     if (!Number.isInteger(genesisMeta?.height) || genesisMeta.height < 1) {
       throw new Error(`Genesis inscription ${genesisId} is unconfirmed or missing Bitcoin height`);
     }
     if (rpcUrl) {
-      const genesisBodyBytes = await ordFetchBytes(ordUrl, `/content/${genesisId}`);
+      const genesisBodyBytes = await ordFetchBytes(ordUrl, `/content/${genesisId}`, MAX_ORD_BODY_BYTES, signal);
       await verifyRevealOnBitcoind(rpcUrl, rpcAuth, {
         revealTxid: genesisId.slice(0, 64),
         envelopeIndex: Number(genesisId.slice(65)),
@@ -732,7 +821,7 @@ export async function syncChainFromOrd({
     }
     genesisBtcHeight = genesisMeta.height;
   } else {
-    const genRes = await fetchInscriptionFromEsplora(esploraUrl, genesisId);
+    const genRes = await fetchInscriptionFromEsplora(esploraUrl, genesisId, { signal, blockTxidsCache });
     if (rpcUrl) {
       await verifyRevealOnBitcoind(rpcUrl, rpcAuth, {
         revealTxid: genesisId.slice(0, 64),
@@ -751,6 +840,7 @@ export async function syncChainFromOrd({
   let checkpointBoot = null;
 
   while (cursor && cursor !== genesisId) {
+    if (signal?.aborted) throw makeAbortError('Chain sync aborted');
     if (deadlineMs > 0 && Date.now() > deadlineMs) {
       throw new Error('Sync deadline exceeded');
     }
@@ -769,13 +859,13 @@ export async function syncChainFromOrd({
     if (!cached) {
       if (ordUrl) {
         const [rawBodyBytes, meta] = await Promise.all([
-          ordFetchBytes(ordUrl, `/content/${cursor}`),
-          ordJson(ordUrl, `/r/inscription/${cursor}`),
+          ordFetchBytes(ordUrl, `/content/${cursor}`, MAX_ORD_BODY_BYTES, signal),
+          ordJson(ordUrl, `/r/inscription/${cursor}`, MAX_ORD_BODY_BYTES, signal),
         ]);
         const content = JSON.parse(rawBodyBytes.toString('utf8'));
         cached = { rawBodyBytes, content, meta };
       } else {
-        const { rawBodyBytes, meta } = await fetchInscriptionFromEsplora(esploraUrl, cursor);
+        const { rawBodyBytes, meta } = await fetchInscriptionFromEsplora(esploraUrl, cursor, { signal, blockTxidsCache });
         const content = JSON.parse(rawBodyBytes.toString('utf8'));
         cached = { rawBodyBytes, content, meta };
       }
@@ -792,8 +882,8 @@ export async function syncChainFromOrd({
       const refHash = rpcUrl
         ? String(await rpcCall(rpcUrl, rpcAuth, 'getblockhash', [content.btcRef.h])).toLowerCase()
         : ordUrl
-          ? String(await ordJson(ordUrl, `/r/blockhash/${content.btcRef.h}`)).toLowerCase()
-          : (await esploraText(esploraUrl, `/block-height/${content.btcRef.h}`)).toLowerCase();
+          ? String(await ordJson(ordUrl, `/r/blockhash/${content.btcRef.h}`, MAX_ORD_BODY_BYTES, signal)).toLowerCase()
+          : (await esploraText(esploraUrl, `/block-height/${content.btcRef.h}`, 16 * 1024, signal)).toLowerCase();
       if (!HEX64_RE.test(refHash)) {
         throw new Error(`Invalid blockhash at height ${content.btcRef.h}`);
       }
@@ -843,8 +933,8 @@ export async function syncChainFromOrd({
         for (const pid of companionIds) {
           if (!isValidInscriptionId(pid)) throw new Error(`Invalid companion checkpoint page ID: ${pid}`);
           const pageObj = ordUrl
-            ? await ordJson(ordUrl, `/content/${pid}`)
-            : JSON.parse((await fetchInscriptionFromEsplora(esploraUrl, pid)).rawBodyBytes.toString('utf8'));
+            ? await ordJson(ordUrl, `/content/${pid}`, MAX_ORD_BODY_BYTES, signal)
+            : JSON.parse((await fetchInscriptionFromEsplora(esploraUrl, pid, { signal, blockTxidsCache })).rawBodyBytes.toString('utf8'));
           pages.push(pageObj);
         }
         restored = importCheckpointPages(pages, bootHeader);
@@ -885,7 +975,7 @@ export async function syncChainFromOrd({
       ? 'bitcoind-rpc-verified-p2tr-envelope'
       : ordUrl
         ? 'ord-trusted-dual-pow'
-        : 'esplora-verified-p2tr-envelope',
+        : 'esplora-trusted-p2tr-commitment',
   };
 }
 
@@ -900,26 +990,59 @@ export async function syncBestTipFromOrd({
   trustedCheckpoint = null,
   verifiedGenesis = null,
   totalBudgetMs = 60_000,
+  signal = null,
+  blockTxidsCache = null,
 }) {
   const uniqueTips = [...new Set(candidateTipIds.filter((id) => isValidInscriptionId(id)))];
   const sharedBlockCache = new Map();
+  const txidsCache = blockTxidsCache ?? new Map();
   const deadlineMs = Date.now() + totalBudgetMs;
   let best = null;
+  let tiedTipIds = [];
   let lastErr = null;
   for (const tipId of uniqueTips) {
+    if (signal?.aborted) throw makeAbortError('Fork-choice sync aborted');
     if (Date.now() > deadlineMs) break;
     try {
       const res = await syncChainFromOrd({
-        ordUrl, esploraUrl, genesisId, tipId, params, rpcUrl, rpcAuth, trustedCheckpoint, sharedBlockCache, verifiedGenesis, deadlineMs,
+        ordUrl,
+        esploraUrl,
+        genesisId,
+        tipId,
+        params,
+        rpcUrl,
+        rpcAuth,
+        trustedCheckpoint,
+        sharedBlockCache,
+        blockTxidsCache: txidsCache,
+        verifiedGenesis,
+        deadlineMs,
+        signal,
       });
-      if (!best || compareChainTips(res.state, best.state) > 0) {
+      if (!best) {
         best = res;
+        tiedTipIds = [res.state.tipId];
+      } else {
+        const cmp = compareChainTips(res.state, best.state);
+        if (cmp > 0) {
+          best = res;
+          tiedTipIds = [res.state.tipId];
+        } else if (cmp === 0 && res.state.tipId !== best.state.tipId) {
+          tiedTipIds.push(res.state.tipId);
+        }
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
       lastErr = err;
     }
   }
   if (!best) throw new Error(`No valid confirmed chain found among candidate tips${lastErr ? `: ${lastErr.message}` : ''}`);
+  if (tiedTipIds.length > 1) {
+    throw new Error(
+      `Unresolved equal-work same-block fork tie between ${tiedTipIds.join(', ')}: ` +
+      'provide --ord-url or an Esplora server supporting /block/<hash>/txids to resolve ordinal order deterministically',
+    );
+  }
   return best;
 }
 
@@ -1002,7 +1125,61 @@ export function resolveMinerOptions(rawOpts) {
   return opts;
 }
 
-export async function runMinerOnce(rawOpts) {
+// Single unified confirmation + Entmoot publication helper shared by runMinerOnce and runMinerLoop.
+async function checkAndAnnounceConfirmation({
+  ordUrl = null,
+  esploraBase = null,
+  inscriptionId,
+  revealTxid,
+  announcement,
+  opts,
+  signal = null,
+}) {
+  let confirmedHeight = null;
+  let missingStatus = false;
+  if (ordUrl) {
+    try {
+      const meta = await ordJson(ordUrl, `/r/inscription/${inscriptionId}`, MAX_ORD_BODY_BYTES, signal);
+      if (Number.isInteger(meta?.height) && meta.height >= 1) confirmedHeight = meta.height;
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      if (err?.status === 404) missingStatus = true;
+      else throw err;
+    }
+  } else if (esploraBase) {
+    try {
+      const st = await esploraJson(esploraBase, `/tx/${revealTxid}/status`, 16 * 1024, signal);
+      if (st?.confirmed && Number.isInteger(st.block_height) && st.block_height >= 1) {
+        confirmedHeight = st.block_height;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      if (err?.status === 404) missingStatus = true;
+      else throw err;
+    }
+  }
+  if (confirmedHeight === null) {
+    return { confirmed: false, missingStatus, confirmedBtcHeight: null, announced: false, announceError: null };
+  }
+  let announced = false;
+  let announceError = null;
+  if (opts['entmoot-group']) {
+    try {
+      publishEntmootBlock({
+        entmootBin: opts['entmoot-bin'] ?? '/root/.entmoot/bin/entmootd',
+        entmootData: opts['entmoot-data'],
+        groupId: opts['entmoot-group'],
+        announcement,
+      });
+      announced = true;
+    } catch (err) {
+      announceError = `Failed to publish #i0-blk after confirmation: ${err?.message || err}`;
+    }
+  }
+  return { confirmed: true, missingStatus: false, confirmedBtcHeight: confirmedHeight, announced, announceError };
+}
+
+export async function runMinerOnce(rawOpts, { signal = null } = {}) {
   const opts = resolveMinerOptions(rawOpts);
   const network = opts.network ?? 'regtest';
   if (!SUPPORTED_NETWORK_SET.has(network)) {
@@ -1010,6 +1187,7 @@ export async function runMinerOnce(rawOpts) {
       `Unsupported network "${network}". Supported in v1 preview: ${SUPPORTED_NETWORKS.join(', ')}`,
     );
   }
+  if (signal?.aborted) throw makeAbortError('Miner run aborted');
   const powBits = parsePositiveIntOption(opts['pow-bits'], 'pow-bits', { min: 1, max: 255 });
   const cpInterval = parsePositiveIntOption(opts['checkpoint-interval'], 'checkpoint-interval', { min: 1 });
   let treasuryPubkey;
@@ -1049,6 +1227,7 @@ export async function runMinerOnce(rawOpts) {
   const ordUrl = opts['ord-url'] || null;
   const esploraBase = opts['esplora-url'] ? opts['esplora-url'].replace(/\/$/, '') : null;
   const genesisId = opts.genesis;
+  const blockTxidsCache = new Map();
   const verifiedGenesis = await loadAuthenticatedGenesis({
     ordUrl,
     esploraUrl: esploraBase,
@@ -1057,6 +1236,8 @@ export async function runMinerOnce(rawOpts) {
     baseParams,
     rpcUrl: opts['rpc-url'] ?? null,
     rpcAuth: opts['rpc-auth'] ?? null,
+    signal,
+    blockTxidsCache,
   });
   const { params } = verifiedGenesis;
   if (treasuryPubkey !== undefined && treasuryPubkey !== params.protocolTreasuryPubkey) {
@@ -1074,7 +1255,8 @@ export async function runMinerOnce(rawOpts) {
       `--checkpoint-interval (${cpInterval}) conflicts with Genesis inscription consensus.checkpointInterval (${params.checkpointInterval})`,
     );
   }
-  const candidateTips = [opts.tip ?? genesisId];
+  const candidateTips = [];
+  if (opts.tip) candidateTips.push(opts.tip);
   if (typeof opts['tip-hints'] === 'string') {
     for (const t of opts['tip-hints'].split(',')) {
       if (t.trim()) candidateTips.push(t.trim());
@@ -1097,6 +1279,7 @@ export async function runMinerOnce(rawOpts) {
       }
     } catch {}
   }
+  if (candidateTips.length === 0) candidateTips.push(genesisId);
 
   // 1. Cold-sync best verified canonical chain using fork-choice comparator!
   const { state, blockCount, genesisBtcHeight, trustModel } = await syncBestTipFromOrd({
@@ -1109,6 +1292,8 @@ export async function runMinerOnce(rawOpts) {
     rpcAuth: opts['rpc-auth'] ?? null,
     trustedCheckpoint,
     verifiedGenesis,
+    signal,
+    blockTxidsCache,
   });
 
   if (opts['sync-only']) {
@@ -1135,11 +1320,11 @@ export async function runMinerOnce(rawOpts) {
     let meta;
     if (ordUrl) {
       [blk, meta] = await Promise.all([
-        ordJson(ordUrl, `/content/${opts.announce}`),
-        ordJson(ordUrl, `/r/inscription/${opts.announce}`),
+        ordJson(ordUrl, `/content/${opts.announce}`, MAX_ORD_BODY_BYTES, signal),
+        ordJson(ordUrl, `/r/inscription/${opts.announce}`, MAX_ORD_BODY_BYTES, signal),
       ]);
     } else {
-      const res = await fetchInscriptionFromEsplora(esploraBase, opts.announce);
+      const res = await fetchInscriptionFromEsplora(esploraBase, opts.announce, { signal, blockTxidsCache });
       blk = JSON.parse(res.rawBodyBytes.toString('utf8'));
       meta = res.meta;
     }
@@ -1162,7 +1347,7 @@ export async function runMinerOnce(rawOpts) {
     throw new Error('Live broadcast requires --rpc-url (bitcoind) or --esplora-url');
   }
 
-  const fetchEsploraText = async (path) => esploraText(esploraBase, path);
+  const fetchEsploraText = async (path) => esploraText(esploraBase, path, 16 * 1024, signal);
 
   const fetchFreshBitcoinTip = async () => {
     if (opts['rpc-url']) {
@@ -1177,8 +1362,8 @@ export async function runMinerOnce(rawOpts) {
       if (!HEX64_RE.test(hash)) throw new Error(`Invalid Esplora block hash at #${h}`);
       return { h, hash };
     }
-    const h = Number(await ordJson(ordUrl, '/r/blockheight'));
-    const hash = String(await ordJson(ordUrl, `/r/blockhash/${h}`)).toLowerCase();
+    const h = Number(await ordJson(ordUrl, '/r/blockheight', MAX_ORD_BODY_BYTES, signal));
+    const hash = String(await ordJson(ordUrl, `/r/blockhash/${h}`, MAX_ORD_BODY_BYTES, signal)).toLowerCase();
     return { h, hash };
   };
 
@@ -1191,7 +1376,7 @@ export async function runMinerOnce(rawOpts) {
       if (!HEX64_RE.test(hash)) throw new Error(`Invalid Esplora block hash at #${height}`);
       return hash;
     }
-    return String(await ordJson(ordUrl, `/r/blockhash/${height}`)).toLowerCase();
+    return String(await ordJson(ordUrl, `/r/blockhash/${height}`, MAX_ORD_BODY_BYTES, signal)).toLowerCase();
   };
 
   const { h: btcHeight, hash: refHash } = await fetchFreshBitcoinTip();
@@ -1258,10 +1443,17 @@ export async function runMinerOnce(rawOpts) {
     : new EsploraProvider(esploraBase, ordClient ? { ord: ordClient } : {});
 
   let funding;
+  const allowUncheckedFunding = Boolean(opts['allow-unchecked-funding']) && network !== 'mainnet';
   if (ordClient || opts['rpc-url']) {
     funding = await fundingUtxos(provider, addrs.payment);
   } else {
-    const rawUtxos = await esploraJson(esploraBase, `/address/${addrs.payment.address}/utxo`);
+    if (!allowUncheckedFunding) {
+      throw new Error(
+        `Zero-node Esplora funding at ${addrs.payment.address} cannot verify UTXOs are free of inscriptions/runes without --ord-url. ` +
+        'Provide --ord-url for asset-aware coin selection, or pass --allow-unchecked-funding on test networks for a dedicated cardinal funding key.',
+      );
+    }
+    const rawUtxos = await esploraJson(esploraBase, `/address/${addrs.payment.address}/utxo`, MAX_ESPLORA_TX_BYTES, signal);
     funding = (Array.isArray(rawUtxos) ? rawUtxos : [])
       .filter((u) => Number.isSafeInteger(u?.value) && u.value >= 1000)
       .sort((a, b) => b.value - a.value)
@@ -1290,7 +1482,7 @@ export async function runMinerOnce(rawOpts) {
     ownAddresses: addrs.known,
     feeRate,
     network,
-    allowUncheckedFunding: !ordClient && network !== 'mainnet',
+    allowUncheckedFunding,
   });
 
   // 6. Exclusively persist & fsync recovery bundle in private dir BEFORE broadcasting commit!
@@ -1370,69 +1562,82 @@ export async function runMinerOnce(rawOpts) {
       }
     }
 
-    const broadcastPairTx = async (hex) => {
+    if (signal?.aborted) {
+      throw makeAbortError('Miner cancelled before commit broadcast; no transaction sent');
+    }
+
+    const broadcastPairTx = async (hex, txSignal = null) => {
       if (opts['rpc-url']) return provider.broadcast(hex);
-      return esploraBroadcastTx(esploraBase, hex);
+      return esploraBroadcastTx(esploraBase, hex, txSignal);
     };
 
-    await broadcastPairTx(mined.commitHex);
-    if (!opts['rpc-url']) await new Promise((r) => setTimeout(r, 1200));
+    await broadcastPairTx(mined.commitHex, signal);
+    if (!opts['rpc-url']) {
+      await waitForEsploraTxVisible(esploraBase, mined.commitTxid, null);
+    }
     try {
-      await broadcastPairTx(mined.revealHex);
+      await broadcastPairTx(mined.revealHex, null);
     } catch (revealErr) {
-      throw new Error(
+      const err = new Error(
         `Commit ${mined.commitTxid} broadcast succeeded, but reveal ${mined.revealTxid} failed (${revealErr.message}). ` +
         `Recovery bundle durably saved at: ${recoveryPath}`,
       );
+      err.partialSubmission = {
+        commitTxid: mined.commitTxid,
+        revealTxid: mined.revealTxid,
+        revealHex: mined.revealHex,
+        inscriptionId: mined.inscriptionId,
+        announcement,
+        recoveryPath,
+        revealBroadcasted: false,
+      };
+      throw err;
     }
     result.broadcast = true;
 
     // Wait for Bitcoin/ord confirmation when --wait-confirm is set (and announce #i0-blk if --entmoot-group is configured).
     if (opts['wait-confirm']) {
       let lastPollErr = null;
-      let publishErr = null;
+      let missingPolls = 0;
+      const MAX_MISSING_STATUS_POLLS = 5;
       for (let i = 0; i < 120; i++) {
-        let confirmedHeight = null;
+        if (signal?.aborted) break;
         try {
-          if (ordUrl) {
-            const meta = await ordJson(ordUrl, `/r/inscription/${mined.inscriptionId}`);
-            if (Number.isInteger(meta?.height) && meta.height >= 1) confirmedHeight = meta.height;
-          } else {
-            const st = await esploraJson(esploraBase, `/tx/${mined.revealTxid}/status`);
-            if (st?.confirmed && Number.isInteger(st.block_height) && st.block_height >= 1) {
-              confirmedHeight = st.block_height;
-            }
-          }
+          const chk = await checkAndAnnounceConfirmation({
+            ordUrl,
+            esploraBase,
+            inscriptionId: mined.inscriptionId,
+            revealTxid: mined.revealTxid,
+            announcement,
+            opts,
+            signal,
+          });
           lastPollErr = null;
-        } catch (err) {
-          lastPollErr = err?.message || String(err);
-          await new Promise((r) => setTimeout(r, 5000));
-          continue;
-        }
-        if (confirmedHeight !== null) {
-          result.confirmedBtcHeight = confirmedHeight;
-          if (opts['entmoot-group']) {
-            try {
-              publishEntmootBlock({
-                entmootBin: opts['entmoot-bin'] ?? '/root/.entmoot/bin/entmootd',
-                entmootData: opts['entmoot-data'],
-                groupId: opts['entmoot-group'],
-                announcement,
-              });
-              result.announced = true;
-              publishErr = null;
-            } catch (err) {
-              publishErr = err?.message || String(err);
-            }
+          if (chk.confirmed) {
+            result.confirmedBtcHeight = chk.confirmedBtcHeight;
+            result.announced = chk.announced;
+            if (chk.announceError) result.announceError = chk.announceError;
+            break;
           }
-          break;
+          if (chk.missingStatus) {
+            missingPolls += 1;
+            if (missingPolls >= MAX_MISSING_STATUS_POLLS) {
+              result.revealMissing = true;
+              break;
+            }
+          } else {
+            missingPolls = 0;
+          }
+        } catch (err) {
+          if (err?.name === 'AbortError' || signal?.aborted) break;
+          lastPollErr = err?.message || String(err);
         }
-        await new Promise((r) => setTimeout(r, 5000));
+        await sleepWithSignal(5000, signal);
       }
-      if (opts['entmoot-group'] && !result.announced) {
+      if (opts['entmoot-group'] && !result.announced && !result.announceError) {
         result.announceError =
-          publishErr
-            ? `Failed to publish #i0-blk after confirmation: ${publishErr}`
+          result.revealMissing
+            ? `Reveal tx ${mined.revealTxid} not found after broadcast; check recovery bundle at ${recoveryPath}`
             : lastPollErr
               ? `Timed out waiting for confirmation (last poll error: ${lastPollErr})`
               : 'Timed out waiting for confirmation before announcing #i0-blk';
@@ -1445,107 +1650,223 @@ export async function runMinerOnce(rawOpts) {
 
 export async function runMinerLoop(rawOpts, { onEvent = (ev) => console.log(JSON.stringify(ev)), signal = null } = {}) {
   const opts = resolveMinerOptions(rawOpts);
+  if (opts['sync-only']) {
+    throw new Error('--loop cannot be combined with --sync-only');
+  }
+  if (opts.announce) {
+    throw new Error('--loop cannot be combined with --announce');
+  }
   const intervalMs = parsePositiveIntOption(opts['interval-ms'], 'interval-ms', { min: 1000 }) ?? 15_000;
   const maxBlocks = parsePositiveIntOption(opts['max-blocks'], 'max-blocks', { min: 1 }) ?? 0;
-  const knownTips = new Set();
-  if (opts.tip) knownTips.add(opts.tip);
+
+  // Keep active frontier tips newest-first (prune superseded parent ancestors so replay budget never starves the newest tip).
+  const frontierTips = [];
+  const promoteFrontierTip = (tipId, supersededPrevId = null) => {
+    if (!isValidInscriptionId(tipId)) return;
+    if (supersededPrevId) {
+      const pIdx = frontierTips.indexOf(supersededPrevId);
+      if (pIdx >= 0) frontierTips.splice(pIdx, 1);
+    }
+    const existing = frontierTips.indexOf(tipId);
+    if (existing >= 0) frontierTips.splice(existing, 1);
+    frontierTips.unshift(tipId);
+    if (frontierTips.length > 16) frontierTips.length = 16;
+  };
   if (typeof opts['tip-hints'] === 'string') {
     for (const t of opts['tip-hints'].split(',')) {
-      if (t.trim()) knownTips.add(t.trim());
+      if (t.trim()) promoteFrontierTip(t.trim());
     }
   }
+  if (opts.tip) promoteFrontierTip(opts.tip);
+
+  const loopController = new AbortController();
+  const loopSignal = loopController.signal;
+  const abortLoop = () => {
+    if (!loopController.signal.aborted) loopController.abort();
+  };
+  if (signal) {
+    if (signal.aborted) abortLoop();
+    else signal.addEventListener('abort', abortLoop, { once: true });
+  }
+  process.on('SIGINT', abortLoop);
+  process.on('SIGTERM', abortLoop);
 
   let minedCount = 0;
-  let stopped = false;
   let pendingMined = null;
-  const onStop = () => { stopped = true; };
-  if (signal) {
-    if (signal.aborted) stopped = true;
-    else signal.addEventListener('abort', onStop, { once: true });
-  }
-  const onSig = () => { stopped = true; };
-  process.on('SIGINT', onSig);
-  process.on('SIGTERM', onSig);
-
-  const sleep = (ms) => new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    const wake = () => { clearTimeout(timer); resolve(); };
-    if (signal) signal.addEventListener('abort', wake, { once: true });
-    if (stopped) wake();
-  });
+  let unresolvedSubmission = null;
+  const ordUrl = opts['ord-url'] || null;
+  const esploraBase = opts['esplora-url'] ? opts['esplora-url'].replace(/\/$/, '') : null;
 
   try {
-    while (!stopped && (maxBlocks === 0 || minedCount < maxBlocks)) {
+    while (!loopSignal.aborted && (maxBlocks === 0 || minedCount < maxBlocks)) {
       if (pendingMined && !opts['dry-run']) {
-        try {
-          const ordUrl = opts['ord-url'] || null;
-          const esploraBase = opts['esplora-url'] ? opts['esplora-url'].replace(/\/$/, '') : null;
-          let confirmedHeight = null;
-          if (ordUrl) {
-            const meta = await ordJson(ordUrl, `/r/inscription/${pendingMined.inscriptionId}`);
-            if (Number.isInteger(meta?.height) && meta.height >= 1) confirmedHeight = meta.height;
-          } else if (esploraBase) {
-            const st = await esploraJson(esploraBase, `/tx/${pendingMined.revealTxid}/status`);
-            if (st?.confirmed && Number.isInteger(st.block_height) && st.block_height >= 1) {
-              confirmedHeight = st.block_height;
-            }
+        // Reconcile or recover any already-committed pair before ever building a new commit!
+        if (!pendingMined.revealBroadcasted) {
+          if (pendingMined.revealRetries >= 3) {
+            unresolvedSubmission = pendingMined;
+            onEvent({
+              event: 'recovery_required',
+              reason: 'Reveal broadcast failed repeatedly after commit was submitted',
+              commitTxid: pendingMined.commitTxid,
+              revealTxid: pendingMined.revealTxid,
+              recoveryPath: pendingMined.recoveryPath,
+            });
+            break;
           }
-          if (confirmedHeight !== null) {
-            if (opts['entmoot-group'] && !pendingMined.announced) {
-              try {
-                publishEntmootBlock({
-                  entmootBin: opts['entmoot-bin'] ?? '/root/.entmoot/bin/entmootd',
-                  entmootData: opts['entmoot-data'],
-                  groupId: opts['entmoot-group'],
-                  announcement: pendingMined.announcement,
-                });
-              } catch {}
+          try {
+            if (esploraBase) {
+              await waitForEsploraTxVisible(esploraBase, pendingMined.commitTxid, loopSignal);
+              await esploraBroadcastTx(esploraBase, pendingMined.revealHex, loopSignal);
+              pendingMined.revealBroadcasted = true;
+              pendingMined.missingPolls = 0;
+              onEvent({ event: 'reveal_recovered', inscriptionId: pendingMined.inscriptionId, recoveryPath: pendingMined.recoveryPath });
+            } else {
+              unresolvedSubmission = pendingMined;
+              onEvent({ event: 'recovery_required', reason: 'Manual reveal recovery required', recoveryPath: pendingMined.recoveryPath });
+              break;
             }
-            knownTips.add(pendingMined.inscriptionId);
-            onEvent({ event: 'confirmed', inscriptionId: pendingMined.inscriptionId, confirmedBtcHeight: confirmedHeight });
+          } catch (err) {
+            if (err?.name === 'AbortError' || loopSignal.aborted) break;
+            pendingMined.revealRetries += 1;
+            onEvent({
+              event: 'reveal_retry_failed',
+              attempt: pendingMined.revealRetries,
+              reason: err?.message || String(err),
+              recoveryPath: pendingMined.recoveryPath,
+              retryInMs: intervalMs,
+            });
+            await sleepWithSignal(intervalMs, loopSignal);
+            continue;
+          }
+        }
+
+        try {
+          const chk = await checkAndAnnounceConfirmation({
+            ordUrl,
+            esploraBase,
+            inscriptionId: pendingMined.inscriptionId,
+            revealTxid: pendingMined.revealTxid,
+            announcement: pendingMined.announcement,
+            opts,
+            signal: loopSignal,
+          });
+          if (chk.confirmed) {
+            promoteFrontierTip(pendingMined.inscriptionId, pendingMined.announcement?.prev ?? null);
+            onEvent({
+              event: 'confirmed',
+              inscriptionId: pendingMined.inscriptionId,
+              confirmedBtcHeight: chk.confirmedBtcHeight,
+              announced: chk.announced,
+              ...(chk.announceError ? { announceError: chk.announceError } : {}),
+            });
             pendingMined = null;
+          } else if (chk.missingStatus) {
+            pendingMined.missingPolls = (pendingMined.missingPolls || 0) + 1;
+            if (pendingMined.missingPolls >= 5) {
+              // Reveal disappeared / was dropped from mempool — try re-broadcasting once via revealHex, else stop with recoveryPath!
+              if (pendingMined.revealHex && pendingMined.revealRetries < 3) {
+                pendingMined.revealBroadcasted = false;
+                pendingMined.revealRetries += 1;
+                onEvent({
+                  event: 'reveal_dropped_retrying',
+                  inscriptionId: pendingMined.inscriptionId,
+                  recoveryPath: pendingMined.recoveryPath,
+                  retryInMs: intervalMs,
+                });
+                await sleepWithSignal(intervalMs, loopSignal);
+                continue;
+              }
+              unresolvedSubmission = pendingMined;
+              onEvent({
+                event: 'recovery_required',
+                reason: 'Reveal transaction missing from mempool/chain; stopping to prevent duplicate spend',
+                commitTxid: pendingMined.commitTxid,
+                revealTxid: pendingMined.revealTxid,
+                recoveryPath: pendingMined.recoveryPath,
+              });
+              break;
+            }
+            onEvent({ event: 'waiting_confirm', inscriptionId: pendingMined.inscriptionId, missingPolls: pendingMined.missingPolls, retryInMs: intervalMs });
+            await sleepWithSignal(intervalMs, loopSignal);
+            continue;
           } else {
+            pendingMined.missingPolls = 0;
             onEvent({ event: 'waiting_confirm', inscriptionId: pendingMined.inscriptionId, retryInMs: intervalMs });
-            await sleep(intervalMs);
+            await sleepWithSignal(intervalMs, loopSignal);
             continue;
           }
         } catch (err) {
+          if (err?.name === 'AbortError' || loopSignal.aborted) break;
           onEvent({ event: 'waiting_confirm', inscriptionId: pendingMined.inscriptionId, reason: err?.message || String(err), retryInMs: intervalMs });
-          await sleep(intervalMs);
+          await sleepWithSignal(intervalMs, loopSignal);
           continue;
         }
       }
 
+      if (loopSignal.aborted) break;
       const iterationOpts = {
         ...opts,
-        ...(knownTips.size > 0 ? { 'tip-hints': [...knownTips].join(',') } : {}),
+        tip: frontierTips[0] ?? opts.tip,
+        ...(frontierTips.length > 1 ? { 'tip-hints': frontierTips.slice(1).join(',') } : {}),
         'wait-confirm': opts['dry-run'] ? false : true,
       };
       try {
-        const res = await runMinerOnce(iterationOpts);
+        const res = await runMinerOnce(iterationOpts, { signal: loopSignal });
         minedCount += 1;
         if (res.broadcast && !res.confirmedBtcHeight) {
           pendingMined = {
-            inscriptionId: res.inscriptionId,
+            commitTxid: res.commitTxid,
             revealTxid: res.revealTxid,
+            revealHex: null,
+            inscriptionId: res.inscriptionId,
             announcement: res.announcement,
-            announced: Boolean(res.announced),
+            recoveryPath: res.recoveryPath,
+            revealBroadcasted: true,
+            revealRetries: 0,
+            missingPolls: res.revealMissing ? 5 : 0,
           };
+          if (res.recoveryPath) {
+            try { pendingMined.revealHex = JSON.parse(readFileSync(res.recoveryPath, 'utf8')).revealHex ?? null; } catch {}
+          }
         } else if (res.inscriptionId && isValidBlockInscriptionId(res.inscriptionId)) {
-          knownTips.add(res.inscriptionId);
+          promoteFrontierTip(res.inscriptionId, res.announcement?.prev ?? null);
         }
         onEvent({ event: 'mined', iteration: minedCount, ...res });
       } catch (err) {
-        onEvent({ event: 'waiting', reason: err?.message || String(err), retryInMs: intervalMs });
+        if (err?.partialSubmission) {
+          pendingMined = {
+            ...err.partialSubmission,
+            revealRetries: 0,
+            missingPolls: 0,
+          };
+          onEvent({
+            event: 'partial_submission',
+            reason: err.message,
+            commitTxid: pendingMined.commitTxid,
+            revealTxid: pendingMined.revealTxid,
+            recoveryPath: pendingMined.recoveryPath,
+            retryInMs: intervalMs,
+          });
+        } else if (err?.name === 'AbortError' || loopSignal.aborted) {
+          break;
+        } else {
+          onEvent({ event: 'waiting', reason: err?.message || String(err), retryInMs: intervalMs });
+        }
       }
-      if (!stopped && (maxBlocks === 0 || minedCount < maxBlocks)) {
-        await sleep(intervalMs);
+      if (!loopSignal.aborted && (maxBlocks === 0 || minedCount < maxBlocks)) {
+        await sleepWithSignal(intervalMs, loopSignal);
       }
     }
-    return { minedBlocks: minedCount, knownTips: [...knownTips], stopped };
+    return {
+      minedBlocks: minedCount,
+      knownTips: frontierTips.slice(),
+      stopped: loopSignal.aborted || Boolean(unresolvedSubmission),
+      ...(unresolvedSubmission ? { unresolvedSubmission } : {}),
+    };
   } finally {
-    process.off('SIGINT', onSig);
-    process.off('SIGTERM', onSig);
+    process.off('SIGINT', abortLoop);
+    process.off('SIGTERM', abortLoop);
+    if (signal) signal.removeEventListener('abort', abortLoop);
   }
 }
 
@@ -1563,7 +1884,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     args.h ||
     !args.genesis ||
     (!args['ord-url'] && !args['esplora-url']) ||
-    (!args['sync-only'] && !args.announce && !args['miner-pubkey'])
+    (!args['sync-only'] && !args.announce && !args['miner-pubkey']) ||
+    (args.loop && (args['sync-only'] || args.announce))
   ) {
     usage();
     process.exit(args.help || args.h ? 0 : 1);

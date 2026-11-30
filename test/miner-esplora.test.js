@@ -193,7 +193,113 @@ describe('Zero-node Esplora miner and --loop mode', () => {
       assert.equal(synced.blockCount, 1);
       assert.equal(synced.state.tipId, b1Id);
       assert.equal(computeStateRoot(synced.state), blk1.stateRoot);
-      assert.equal(synced.trustModel, 'esplora-verified-p2tr-envelope');
+      assert.equal(synced.trustModel, 'esplora-trusted-p2tr-commitment');
+    } finally {
+      srv.close();
+    }
+  });
+
+  it('resolves same-block equal-work fork choice deterministically via /block/<hash>/txids and rejects unresolved ties', async () => {
+    const testParams = { ...V1_SIGNET_PARAMS, powMinBits: 4 };
+    const genDoc = buildGenesisDoc('signet', testParams);
+    const genBytes = Buffer.from(JSON.stringify(genDoc), 'utf8');
+    const genTxid = 'ab'.repeat(32);
+    const genId = `${genTxid}i0`;
+    const h100Hash = '01'.repeat(32);
+    const h101Hash = '02'.repeat(32);
+
+    const minerA = getPublicKeyHex('42'.repeat(32));
+    const minerB = getPublicKeyHex('43'.repeat(32));
+    const genState = createGenesisState(genId, testParams, 100);
+    const b1ATxid = `00${'aa'.repeat(31)}`;
+    const b1BTxid = `00${'bb'.repeat(31)}`;
+    const b1AId = `${b1ATxid}i0`;
+    const b1BId = `${b1BTxid}i0`;
+
+    const { block: blkA } = buildCandidateBlock(genState, { id: b1AId, miner: minerA, btcRef: { h: 100, hash: h100Hash }, txs: [], grindWork: true }, { btcHeight: 101, inscriptionNumber: 0, getBlockHash: (h) => (h === 100 ? h100Hash : null) }, testParams);
+    const { block: blkB } = buildCandidateBlock(genState, { id: b1BId, miner: minerB, btcRef: { h: 100, hash: h100Hash }, txs: [], grindWork: true }, { btcHeight: 101, inscriptionNumber: 1, getBlockHash: (h) => (h === 100 ? h100Hash : null) }, testParams);
+    const { id: _a, ...payA } = blkA;
+    const { id: _b, ...payB } = blkB;
+    const genFix = makeTaprootRevealFixture({ bodyBytes: genBytes });
+    const fixA = makeTaprootRevealFixture({ bodyBytes: Buffer.from(JSON.stringify(payA), 'utf8') });
+    const fixB = makeTaprootRevealFixture({ bodyBytes: Buffer.from(JSON.stringify(payB), 'utf8') });
+
+    let serveTxids = true;
+    const srv = createServer((req, res) => {
+      if (req.url === '/block-height/100') { res.writeHead(200); return res.end(h100Hash); }
+      if (req.url === '/block-height/101') { res.writeHead(200); return res.end(h101Hash); }
+      if (req.url === `/block/${h101Hash}/txids` && serveTxids) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify(['00'.repeat(32), b1BTxid, b1ATxid])); // B is earlier in block than A!
+      }
+      if (req.url === `/tx/${genTxid}`) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ txid: genTxid, status: { confirmed: true, block_height: 100, block_hash: h100Hash }, vin: [{ witness: genFix.witness, prevout: { scriptpubkey: genFix.scriptpubkey } }] }));
+      }
+      if (req.url === `/tx/${b1ATxid}`) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ txid: b1ATxid, status: { confirmed: true, block_height: 101, block_hash: h101Hash }, vin: [{ witness: fixA.witness, prevout: { scriptpubkey: fixA.scriptpubkey } }] }));
+      }
+      if (req.url === `/tx/${b1BTxid}`) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ txid: b1BTxid, status: { confirmed: true, block_height: 101, block_hash: h101Hash }, vin: [{ witness: fixB.witness, prevout: { scriptpubkey: fixB.scriptpubkey } }] }));
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      // Both hint orderings MUST deterministically pick b1BId (txIndex 1 < txIndex 2)!
+      const r1 = await syncBestTipFromOrd({ ordUrl: null, esploraUrl: base, genesisId: genId, candidateTipIds: [b1AId, b1BId], params: testParams });
+      const r2 = await syncBestTipFromOrd({ ordUrl: null, esploraUrl: base, genesisId: genId, candidateTipIds: [b1BId, b1AId], params: testParams });
+      assert.equal(r1.state.tipId, b1BId);
+      assert.equal(r2.state.tipId, b1BId);
+
+      // Without /block/<hash>/txids, equal-work same-block tie MUST error instead of picking first hint!
+      serveTxids = false;
+      await assert.rejects(
+        () => syncBestTipFromOrd({ ordUrl: null, esploraUrl: base, genesisId: genId, candidateTipIds: [b1AId, b1BId], params: testParams }),
+        /Unresolved equal-work same-block fork tie/,
+      );
+    } finally {
+      srv.close();
+    }
+  });
+
+  it('runMinerLoop rejects --sync-only/--announce and cancels hung fetches immediately on AbortSignal', async () => {
+    await assert.rejects(
+      () => runMinerLoop({ network: 'signet', 'sync-only': true }),
+      /--loop cannot be combined with --sync-only/,
+    );
+    await assert.rejects(
+      () => runMinerLoop({ network: 'signet', announce: `${'aa'.repeat(32)}i0` }),
+      /--loop cannot be combined with --announce/,
+    );
+
+    const ac = new AbortController();
+    const srv = createServer((_req, _res) => {
+      // Intentionally hang response until AbortSignal fires
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      const t0 = Date.now();
+      setTimeout(() => ac.abort(), 60);
+      const summary = await runMinerLoop(
+        {
+          network: 'signet',
+          genesis: `${'aa'.repeat(32)}i0`,
+          'esplora-url': base,
+          'miner-pubkey': getPublicKeyHex('42'.repeat(32)),
+          'interval-ms': '5000',
+          'dry-run': true,
+        },
+        { signal: ac.signal, onEvent: () => {} },
+      );
+      const elapsed = Date.now() - t0;
+      assert.equal(summary.stopped, true);
+      assert(elapsed < 1500, `Expected immediate abort (<1500ms), got ${elapsed}ms`);
     } finally {
       srv.close();
     }

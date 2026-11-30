@@ -2674,10 +2674,12 @@
 
     function copyText(text, label = 'Text', { alwaysShowBox = false } = {}) {
       const value = String(text ?? '');
-      const showFallback = (reason) => {
-        signetMinerState.exportFallback = { label, text: value };
-        renderSignetMinerUi();
-        showMsg('action-msg', reason || `Clipboard blocked — select and copy ${label} from the box below.`, 'ok-b');
+      const showFallback = () => {
+        if (!alwaysShowBox) {
+          signetMinerState.exportFallback = { label, text: value };
+          renderSignetMinerUi();
+        }
+        showMsg('action-msg', `Clipboard blocked — select and copy ${label} from the export box.`, 'ok-b');
       };
       if (alwaysShowBox) {
         signetMinerState.exportFallback = { label, text: value };
@@ -2774,30 +2776,37 @@
       return derived.address;
     }
 
-    async function reconcileAmbiguousFuelSpends(fw, sig) {
-      if (!fw.ambiguousSpends.length) return;
-      const remaining = [];
-      for (const amb of fw.ambiguousSpends) {
+    async function reconcileAmbiguousFuelSpends(walletAddr, sig) {
+      const tr = getFuelWalletTracker(walletAddr);
+      if (!tr.ambiguousSpends.length) return;
+      const pending = [...tr.ambiguousSpends];
+      const reconciledTxids = new Set();
+      for (const amb of pending) {
         try {
           const r = await fetch(`/api/tx/${amb.txid}/status`, { signal: sig });
           if (r.ok) {
             const st = await r.json();
             if (st && typeof st.confirmed === 'boolean') {
               for (const key of amb.inputKeys) {
-                fw.reservedOutpoints.delete(key);
-                fw.spentOutpoints.add(key);
+                tr.reservedOutpoints.delete(key);
+                tr.spentOutpoints.add(key);
               }
-              if (amb.changeUtxo && !fw.spentOutpoints.has(`${amb.changeUtxo.txid}:${amb.changeUtxo.vout}`)) {
-                fw.pendingChangeUtxo = amb.changeUtxo;
+              if (amb.changeUtxo && !tr.spentOutpoints.has(`${amb.changeUtxo.txid}:${amb.changeUtxo.vout}`)) {
+                tr.pendingChangeUtxo = amb.changeUtxo;
+                if (fuelWalletState.address === walletAddr) {
+                  fuelWalletState.pendingChangeUtxo = tr.pendingChangeUtxo;
+                }
               }
+              reconciledTxids.add(amb.txid);
               addMineLog(`Reconciled previously ambiguous ${amb.kind} tx ${shortId(amb.txid)} on Signet relay.`, 'ok');
-              continue;
             }
           }
         } catch {}
-        remaining.push(amb);
       }
-      fw.ambiguousSpends.splice(0, fw.ambiguousSpends.length, ...remaining);
+      if (reconciledTxids.size > 0) {
+        const remaining = tr.ambiguousSpends.filter((a) => !reconciledTxids.has(a.txid));
+        tr.ambiguousSpends.splice(0, tr.ambiguousSpends.length, ...remaining);
+      }
     }
 
     async function refreshFuelWalletUtxos({ signal = null } = {}) {
@@ -2811,7 +2820,7 @@
         const sig = signal && typeof AbortSignal.any === 'function'
           ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
           : (signal || AbortSignal.timeout(FETCH_TIMEOUT_MS));
-        await reconcileAmbiguousFuelSpends(fw, sig);
+        await reconcileAmbiguousFuelSpends(walletAddr, sig);
         if (fw.address !== walletAddr) return [];
         const r = await fetch(`/api/address/${walletAddr}/utxo`, { signal: sig });
         if (fw.address !== walletAddr) return [];
@@ -3512,12 +3521,15 @@
             if (!cRes.ok) {
               if (isDefinitiveTxRejection(cRes)) {
                 for (const k of commitInputKeys) fw.reservedOutpoints.delete(k);
-                recoveryRec.status = 'commit_rejected';
-                commitDispatched = false;
-              } else {
-                recoveryRec.status = 'funding_ambiguous';
-                fw.ambiguousSpends.push({ txid: signedCommit.txid, inputKeys: commitInputKeys, changeUtxo: expectedChangeUtxo, kind: 'commit' });
+                signetMinerState.recoveryRecords = signetMinerState.recoveryRecords.filter((r) => r.attemptId !== attemptId);
+                signetMinerState.error = `Fuel commit rejected by relay (${cRes.message}); loop paused so you can adjust fee rate and restart.`;
+                signetMinerState.phase = 'error';
+                addMineLog(signetMinerState.error, 'bad');
+                signetMinerState.loopRunning = false;
+                break;
               }
+              recoveryRec.status = 'funding_ambiguous';
+              fw.ambiguousSpends.push({ txid: signedCommit.txid, inputKeys: commitInputKeys, changeUtxo: expectedChangeUtxo, kind: 'commit' });
               throw new Error(`Fuel commit broadcast failed: ${cRes.message}`);
             }
             for (const k of commitInputKeys) {
@@ -3595,7 +3607,6 @@
                 announcement: signetMinerState.announcement,
                 recoveryRec,
                 missingPolls: 0,
-                confirmedRecorded: false,
               };
               addMineLog(`Mined & broadcast Block #${candidate.h} (${revealed.hashes.toLocaleString()} H @ ${revealed.hashrate.toLocaleString()} H/s) -> ${shortId(revealed.inscriptionId)}`, 'ok');
               // If user pressed STOP while the reveal POST was already in-flight, immediately hand off to passive confirmation tracking!
@@ -4047,6 +4058,8 @@
             if (isConfirmedTipAdopted(insId, announcement?.h || 0)) {
               stopSignetMinerConfirmPoll();
               if (signetMinerState.pendingLoopReveal?.attemptId === attemptId) signetMinerState.pendingLoopReveal = null;
+              signetMinerState.confirmedBtcHeight = st.block_height;
+              signetMinerState.phase = 'confirmed';
               renderSignetMinerUi();
               showMsg('action-msg', `Signet Block #${announcement?.h} verified & confirmed at BTC #${st.block_height} (${shortId(insId)})!`, 'ok-b');
             }
@@ -4062,6 +4075,15 @@
 
     async function mineSignetBlockWithXverse() {
       if (signetMinerState.loopRunning || signetMinerState.busy || fuelWalletState.busy || xverseState.busy) return;
+      if (signetMinerState.pendingLoopReveal) {
+        const pend = signetMinerState.pendingLoopReveal;
+        showMsg(
+          'action-msg',
+          `Wait for already-broadcast Block #${pend.announcement?.h ?? '?'} (${shortId(pend.inscriptionId)}) to confirm and adopt before mining another block.`,
+          'err-b',
+        );
+        return;
+      }
       const startElig = getSignetMinerEligibility();
       if (!startElig.ok) {
         showMsg('action-msg', startElig.reason, 'err-b');
@@ -4462,11 +4484,12 @@
           onclick: () => stopContinuousSignetMining(),
         }, 'STOP MINING'));
       } else {
+        const xverseBlockedByPending = signetMinerState.mode === 'xverse' && Boolean(signetMinerState.pendingLoopReveal);
         primaryBtns.push(el('button', {
           class: 'btn-pri ok-f',
           style: 'height:34px;padding:0 18px;font-size:12px',
-          disabled: signetMinerState.busy || xverseState.busy || fuelWalletState.busy || !elig.ok,
-          title: elig.ok ? '' : (elig.reason || ''),
+          disabled: signetMinerState.busy || xverseState.busy || fuelWalletState.busy || !elig.ok || xverseBlockedByPending,
+          title: xverseBlockedByPending ? 'Wait for already-broadcast block to confirm and adopt first.' : (elig.ok ? '' : (elig.reason || '')),
           onclick: () => startContinuousSignetMining(),
         }, signetMinerState.mode === 'fuel' ? 'START MINING' : 'MINE 1 BLOCK (XVERSE)'));
       }
@@ -4708,8 +4731,8 @@
       const card = $('signet-miner-card');
       if (topBtn) {
         topBtn.hidden = !elig.enabled;
-        topBtn.disabled = signetMinerState.loopRunning || signetMinerState.busy || fuelWalletState.busy || xverseState.busy || !elig.ok;
-        topBtn.title = elig.ok ? '' : (elig.reason || '');
+        topBtn.disabled = signetMinerState.loopRunning || signetMinerState.busy || fuelWalletState.busy || xverseState.busy || Boolean(signetMinerState.pendingLoopReveal) || !elig.ok;
+        topBtn.title = signetMinerState.pendingLoopReveal ? 'Wait for already-broadcast block to confirm and adopt first.' : (elig.ok ? '' : (elig.reason || ''));
         topBtn.textContent = signetMinerState.loopRunning
           ? 'MINING ACTIVE (OPEN MINING TAB)'
           : signetMinerState.busy
@@ -4727,8 +4750,8 @@
         actions.push(el('button', {
           class: 'btn-pri ok-f',
           style: 'height:26px;font-size:11px',
-          disabled: signetMinerState.loopRunning || signetMinerState.busy || fuelWalletState.busy || xverseState.busy || !elig.ok,
-          title: elig.ok ? '' : (elig.reason || ''),
+          disabled: signetMinerState.loopRunning || signetMinerState.busy || fuelWalletState.busy || xverseState.busy || Boolean(signetMinerState.pendingLoopReveal) || !elig.ok,
+          title: signetMinerState.pendingLoopReveal ? 'Wait for already-broadcast block to confirm and adopt first.' : (elig.ok ? '' : (elig.reason || '')),
           onclick: () => mineSignetBlockWithXverse(),
         }, xverseState.connected ? 'MINE NEXT SIGNET BLOCK' : 'CONNECT XVERSE & MINE'));
       }

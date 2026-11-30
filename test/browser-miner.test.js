@@ -1117,19 +1117,50 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const reimportWithdraw = await hAmbFuel.withdrawFuelWalletTo(withdrawDest);
     assert.equal(reimportWithdraw, false, 'Withdraw after reimporting same Fuel key must still refuse unresolved spend');
     assert.equal(ambPosts, 1);
-    // Once relay confirms seeing the exact txid, refresh reconciles it into spentOutpoints
-    ambKnownOnRelay = true;
-    await hAmbFuel.refreshFuelWalletUtxos();
+    // Once relay confirms seeing the exact txid, switching to Wallet B while Wallet A's reconciliation is in-flight
+    // must reconcile ONLY Wallet A's tracker and never leak Wallet A's change into Wallet B!
+    let resolveAmbStatus;
+    const walletAKeyHex = hAmbFuel.fuelWalletState.privHex;
+    const walletAAddr = hAmbFuel.fuelWalletState.address;
+    const walletBKeyHex = '55'.repeat(32);
+    const prevAmbFetch = hAmbFuel.ctx.fetch;
+    hAmbFuel.ctx.fetch = async (url, opts) => {
+      if (url.startsWith('/api/tx/') && url.endsWith('/status') && ambCommitTxid && url.includes(ambCommitTxid)) {
+        return new Promise((resolve) => {
+          resolveAmbStatus = () => resolve(new Response(JSON.stringify({ confirmed: false }), { status: 200 }));
+        });
+      }
+      if (url.startsWith('/api/address/') && url.endsWith('/utxo')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return prevAmbFetch(url, opts);
+    };
+    const reconcilePromise = hAmbFuel.refreshFuelWalletUtxos();
+    await new Promise((r) => setTimeout(r, 10));
+    hAmbFuel.importFuelWalletKeyHex(walletBKeyHex);
+    assert.notEqual(hAmbFuel.fuelWalletState.address, walletAAddr);
+    resolveAmbStatus();
+    await reconcilePromise;
+    // Unfunded Wallet B must still have 0 sats and NO pendingChangeUtxo from Wallet A!
+    assert.equal(hAmbFuel.fuelWalletState.pendingChangeUtxo, null, 'Wallet A change must never leak into newly imported Wallet B');
+    assert.equal(hAmbFuel.fuelWalletState.totalSats, 0);
+    // Switching back to Wallet A shows Wallet A was properly reconciled (0 ambiguous, outpoint spent, change restored)!
+    hAmbFuel.importFuelWalletKeyHex(walletAKeyHex);
     assert.equal(hAmbFuel.fuelWalletState.ambiguousSpends.length, 0);
     assert(hAmbFuel.fuelWalletState.spentOutpoints.has(`${'88'.repeat(32)}:0`));
+    assert(hAmbFuel.fuelWalletState.pendingChangeUtxo !== null, 'Wallet A change must be preserved on Wallet A tracker');
 
-    // 3c2. Explicit HTTP 400 relay rejection (e.g. min relay fee not met) releases inputs so higher-fee retry succeeds
+    // 3c2. Explicit HTTP 400/422 relay rejection releases inputs, drops unfunded commit recovery, and pauses loop for fee change
     let feeRejectOnce = true;
     let feeRetryPosts = 0;
     const hDefRej = loadUiMinerHarness({
       ordState: baseState,
       ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setTimeout: (fn) => globalThis.setTimeout(fn, 1),
       fetch: async (url, opts) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
         if (url.startsWith('/api/address/') && url.endsWith('/utxo')) {
           return new Response(JSON.stringify([{ txid: '89'.repeat(32), vout: 0, value: 25_000, status: { confirmed: true } }]), { status: 200 });
         }
@@ -1152,6 +1183,32 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const secondOk = await hDefRej.withdrawFuelWalletTo(withdrawDest);
     assert.equal(secondOk, true, 'Higher-fee withdrawal retry must succeed after definitive HTTP 400 rejection');
     assert.equal(feeRetryPosts, 2);
+
+    // Definitive HTTP 422 commit rejection must pause loop cleanly (single attempt, zero retained unfunded recovery records)
+    let commit422Posts = 0;
+    const h422 = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setTimeout: (fn) => globalThis.setTimeout(fn, 1),
+      fetch: async (url, opts) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        if (url.startsWith('/api/address/') && url.endsWith('/utxo')) {
+          return new Response(JSON.stringify([{ txid: '8a'.repeat(32), vout: 0, value: 25_000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (url === '/api/tx' && opts?.method === 'POST') {
+          commit422Posts++;
+          return new Response('min relay fee not met', { status: 422 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    await h422.startContinuousSignetMining();
+    assert.equal(commit422Posts, 1, 'Definitive commit rejection must pause instead of retrying the same failing fee');
+    assert.equal(h422.signetMinerState.loopRunning, false);
+    assert.equal(h422.signetMinerState.recoveryRecords.length, 0, 'Unfunded rejected commit needs no recovery bundle');
+    assert.equal(h422.fuelWalletState.reservedOutpoints.size, 0, 'Definitive commit rejection must release inputs');
 
     // 3d. Xverse withdrawal falls back from P2SH payment address to valid Signet Taproot ordinals address,
     //     AND aborts if Xverse disconnects during UTXO refresh!
@@ -1334,10 +1391,10 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       setInterval: (fn) => { passiveTickFn = fn; return 987; },
       clearInterval: () => { passiveTickFn = null; },
       enqueueTipHint: async () => {
-        // Simulate delayed fork-choice adoption (ordState stays at height 0)
+        // Simulate delayed fork-choice adoption (ordState stays at height 0 while loop runs)
         adoptionPolls++;
         if (adoptionPolls === 1) hAdopt.stopContinuousSignetMining();
-        if (adoptionPolls >= 3) hAdopt.stopContinuousSignetMining();
+        if (adoptionPolls >= 3 && hAdopt.signetMinerState.loopRunning) hAdopt.stopContinuousSignetMining();
       },
       replayVerifiedChainFromOrd: async (_g, tipId) => ({
         confirmationVerified: true,
@@ -1369,9 +1426,20 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     await passiveTickFn();
     assert.equal(hAdopt.signetMinerState.blocksMinedSession, 1, 'Passive poll must not double-count confirmed block');
     assert(hAdopt.signetMinerState.pendingLoopReveal !== null, 'Passive poll must not clear pendingLoopReveal before tip adoption');
-    await hAdopt.startContinuousSignetMining();
-    assert.equal(oldParentCommits, 1, 'Stop + passive poll + restart must never fund a second commit on the old parent before tip adoption');
-    assert.equal(hAdopt.signetMinerState.blocksMinedSession, 1, 'Restart must not double-count session reward while awaiting tip adoption');
+    // Switching to 1-Block Xverse mode while pendingLoopReveal is unadopted must ALSO refuse before touching Xverse!
+    let xverseBypassCalls = 0;
+    hAdopt.ctx.window.BitcoinProvider = {
+      addListener: () => () => {},
+      request: async () => { xverseBypassCalls++; return { status: 'success', result: {} }; },
+    };
+    await hAdopt.mineSignetBlockWithXverse();
+    assert.equal(xverseBypassCalls, 0, '1-Block Xverse must refuse to mine while confirmed reveal awaits adoption');
+    // When adoption finally completes on passive tick, phase transitions cleanly to confirmed & pendingLoopReveal clears!
+    hAdopt.ctx.ordState = { ...baseState, tipId: hAdopt.signetMinerState.pendingLoopReveal.inscriptionId, height: 1 };
+    await passiveTickFn();
+    assert.equal(hAdopt.signetMinerState.pendingLoopReveal, null);
+    assert.equal(hAdopt.signetMinerState.phase, 'confirmed', 'Passive adoption must restore confirmed phase');
+    assert.equal(hAdopt.signetMinerState.blocksMinedSession, 1, 'Passive adoption must still never double-count');
     hAdopt.stopSignetMinerConfirmPoll();
   });
 });

@@ -1568,7 +1568,7 @@
           }
         }
         const txids = await getVerifiedBlockTxids(activeConfHash);
-        if (txids === null) return { verified: false, derivedNumber: null };
+        if (txids === null) return { verified: false, blockPos: null };
         const revealTxid = inscriptionId.slice(0, 64).toLowerCase();
         if (!txids.has(revealTxid)) {
           throw new Error(`Inscription ${inscriptionId} reveal tx is not included in active Bitcoin block #${meta.height}`);
@@ -1703,7 +1703,13 @@
       const blocks = checkpointEntry ? [checkpointEntry] : [];
       const ohlcMap = new Map();
       const launchMap = new Map();
-      let tipOrder = { blockPos: null, hostOrderResolved: true };
+      const checkpointVerifyRes = checkpointEntry ? childVerifyResults[rawChain.length] : null;
+      let tipOrder = checkpointEntry
+        ? {
+            blockPos: checkpointVerifyRes?.blockPos ?? null,
+            hostOrderResolved: Number.isSafeInteger(checkpointEntry.meta?.number) && checkpointEntry.meta.number >= 0,
+          }
+        : { blockPos: null, hostOrderResolved: true };
       for (const { blk, blkBody, meta, resolvedNumber, hostOrderResolved, blockPos } of rawChain) {
         const prev = s;
         const ctx = { btcHeight: meta.height, inscriptionNumber: resolvedNumber, getBlockHash: (h) => freshHashes.get(h) ?? null };
@@ -2823,6 +2829,17 @@
       if (ordState.tipId !== expectedParentId || ordState.height !== expectedParentHeight) {
         throw new Error(`EyeZero chain tip moved (${shortId(expectedParentId)} -> ${shortId(ordState.tipId)}); aborting stale block #${candidate.h}`);
       }
+      // Verify parent block itself is Merkle-verified on the active Bitcoin chain FIRST,
+      // then re-read live tip & anchor hash AFTER replay so any reorg during parent replay fails closed!
+      if (expectedParentId && expectedParentId !== genesisIdPinned) {
+        const parentReplay = await replayVerifiedChainFromOrd(genesisIdPinned, expectedParentId);
+        if (!parentReplay?.confirmationVerified || parentReplay.state?.tipId !== expectedParentId) {
+          throw new Error(`Parent block ${shortId(expectedParentId)} failed active-chain Merkle verification`);
+        }
+        if (parentReplay.state.tipBtcHeight > candidate.btcRef.h) {
+          throw new Error(`Parent block ${shortId(expectedParentId)} reconfirmed at #${parentReplay.state.tipBtcHeight} above candidate anchor #${candidate.btcRef.h}`);
+        }
+      }
       const [liveHeightRaw, liveAnchorHashRaw] = await Promise.all([
         fetchJson('/r/blockheight'),
         fetchJson(`/r/blockhash/${candidate.btcRef.h}`),
@@ -2837,16 +2854,6 @@
       }
       if (liveHeight + 1 > candidate.btcRef.h + PARAMS.btcRefMaxLag) {
         throw new Error(`Candidate anchor #${candidate.btcRef.h} expired at Signet tip #${liveHeight} (max lag ${PARAMS.btcRefMaxLag})`);
-      }
-      // Verify parent block itself is Merkle-verified on the active Bitcoin chain at a height compatible with candidate.btcRef.h!
-      if (expectedParentId && expectedParentId !== genesisIdPinned) {
-        const parentReplay = await replayVerifiedChainFromOrd(genesisIdPinned, expectedParentId);
-        if (!parentReplay?.confirmationVerified || parentReplay.state?.tipId !== expectedParentId) {
-          throw new Error(`Parent block ${shortId(expectedParentId)} failed active-chain Merkle verification`);
-        }
-        if (parentReplay.state.tipBtcHeight > candidate.btcRef.h) {
-          throw new Error(`Parent block ${shortId(expectedParentId)} reconfirmed at #${parentReplay.state.tipBtcHeight} above candidate anchor #${candidate.btcRef.h}`);
-        }
       }
       // Re-check eligibility and selected parent AFTER all awaits!
       const postElig = getSignetMinerEligibility();

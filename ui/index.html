@@ -462,6 +462,20 @@
     .gate-banner.ok { background: var(--ok-soft); border: 1px solid var(--ok-line); color: var(--ok); }
     .gate-banner.warn { background: var(--warn-soft); border: 1px solid var(--warn-line); color: var(--warn); }
 
+    .fuel-actions {
+      display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; min-width: 0;
+    }
+    .fuel-actions > button {
+      height: 28px; font-size: 10.5px; padding: 0 8px; white-space: nowrap; flex-shrink: 0;
+    }
+    .fuel-actions > .fuel-custom-in {
+      height: 28px; font-size: 11px; flex: 1 1 72px; min-width: 68px;
+      background: var(--well); border: 1px solid var(--line-2); border-radius: var(--r-ctrl); padding: 0 7px;
+    }
+    @media (max-width: 640px) {
+      .fuel-actions { flex-wrap: wrap; }
+    }
+
     @media (max-width: 960px) {
       .shell { grid-template-columns: 1fr; }
       .rail { display: none; }
@@ -1255,21 +1269,65 @@
       }
     }
 
+    function storageScopeNet() {
+      const net = BOOT.network || 'demo';
+      if ((net === 'signet' || net === 'mainnet') && !BOOT.genesisId) return null;
+      return net;
+    }
+
     function storageKey(name) {
       if (isInEmbeddedFrame()) return null;
       if (SENSITIVE_STORAGE_KEYS.has(name) && !isDedicatedAppOrigin()) return null;
-      const net = BOOT.network || 'demo';
-      if ((net === 'signet' || net === 'mainnet') && !BOOT.genesisId) return null;
-      const scope = `${net}:${BOOT.genesisId || 'demo'}`;
-      return `eyezero:v1:${scope}:${name}`;
+      const net = storageScopeNet();
+      if (!net) return null;
+      return `eyezero:v1:net:${net}:${name}`;
     }
 
-    function persistGet(name) {
+    function listLegacyScopedEntries(name) {
+      if (isInEmbeddedFrame()) return [];
+      if (SENSITIVE_STORAGE_KEYS.has(name) && !isDedicatedAppOrigin()) return [];
+      const net = storageScopeNet();
+      if (!net) return [];
+      try {
+        const st = globalThis.localStorage;
+        if (!st || typeof st.length !== 'number' || typeof st.key !== 'function') return [];
+        const prefix = `eyezero:v1:${net}:`;
+        const suffix = `:${name}`;
+        const curGenesis = String(BOOT.genesisId || 'demo');
+        const out = [];
+        for (let i = 0; i < st.length; i++) {
+          const k = st.key(i);
+          if (!k || !k.startsWith(prefix) || !k.endsWith(suffix)) continue;
+          const mid = k.slice(prefix.length, k.length - suffix.length);
+          if (!mid || mid === 'net' || mid.includes(':')) continue;
+          const value = st.getItem(k);
+          if (value === null) continue;
+          out.push({ key: k, genesisId: mid, value, isCurrentGenesis: mid === curGenesis });
+        }
+        out.sort((a, b) => {
+          if (a.isCurrentGenesis !== b.isCurrentGenesis) return a.isCurrentGenesis ? -1 : 1;
+          return a.genesisId.localeCompare(b.genesisId);
+        });
+        return out;
+      } catch {
+        return [];
+      }
+    }
+
+    function persistGet(name, { fallbackLegacy = true } = {}) {
       const key = storageKey(name);
       if (!key) return null;
       try {
         const st = globalThis.localStorage;
-        return st ? st.getItem(key) : null;
+        if (!st) return null;
+        const direct = st.getItem(key);
+        if (direct !== null) return direct;
+        if (!fallbackLegacy) return null;
+        const legacy = listLegacyScopedEntries(name);
+        if (!legacy.length) return null;
+        const chosen = legacy[0].value;
+        try { st.setItem(key, chosen); } catch {}
+        return chosen;
       } catch {
         return null;
       }
@@ -1295,6 +1353,12 @@
         const st = globalThis.localStorage;
         if (!st) return false;
         st.removeItem(key);
+        // Clear legacy genesis-scoped non-sensitive keys too so explicit disconnect/reset never resurrects stale flags.
+        if (!SENSITIVE_STORAGE_KEYS.has(name)) {
+          for (const entry of listLegacyScopedEntries(name)) {
+            try { st.removeItem(entry.key); } catch {}
+          }
+        }
         return true;
       } catch {
         return false;
@@ -1302,7 +1366,17 @@
     }
 
     function isKeyPersisted(name, expectedHex) {
-      return Boolean(expectedHex) && persistGet(name) === expectedHex;
+      if (!expectedHex) return false;
+      if (persistGet(name, { fallbackLegacy: false }) === expectedHex) return true;
+      if (
+        name === 'fuelSk' &&
+        typeof fuelWalletState !== 'undefined' &&
+        Array.isArray(fuelWalletState.pendingLegacyFuelCandidates) &&
+        fuelWalletState.pendingLegacyFuelCandidates.some((c) => c.privHex === expectedHex)
+      ) {
+        return true;
+      }
+      return false;
     }
 
     // User Settings & Endpoint Routing (non-sensitive preferences; safe http(s)-only validation)
@@ -3393,6 +3467,9 @@
       showImportBox: false,
       withdrawDestInput: '',
       customTopUpDraft: '',
+      identityEpoch: 0,
+      pendingLegacyFuelCandidates: null,
+      legacyFundedBackups: [],
     };
 
     function bindFuelWalletIdentity(priv, privHex, derived, ins) {
@@ -3485,15 +3562,51 @@
     function ensureFuelWallet() {
       if (BOOT.network !== 'signet' || DEMO_MODE) return null;
       if (fuelWalletState.privKey && fuelWalletState.address && fuelWalletState.inscriptionAddress) return fuelWalletState;
-      const saved = persistGet('fuelSk');
-      if (saved && HEX64_RE.test(saved)) {
+      const canonical = persistGet('fuelSk', { fallbackLegacy: false });
+      if (canonical && HEX64_RE.test(canonical)) {
         try {
-          const priv = E.hexToBytes(saved);
+          const priv = E.hexToBytes(canonical);
           const derived = E.deriveP2trAddress(priv, 'signet');
           const ins = deriveFuelInscriptionWallet(priv);
-          bindFuelWalletIdentity(priv, saved, derived, ins);
+          bindFuelWalletIdentity(priv, canonical, derived, ins);
+          fuelWalletState.pendingLegacyFuelCandidates = null;
           return fuelWalletState;
         } catch {}
+      }
+      const legacyEntries = listLegacyScopedEntries('fuelSk');
+      const candidates = [];
+      const seenHex = new Set();
+      for (const entry of legacyEntries) {
+        const clean = String(entry.value || '').trim().toLowerCase();
+        if (!HEX64_RE.test(clean) || seenHex.has(clean)) continue;
+        try {
+          const priv = E.hexToBytes(clean);
+          const derived = E.deriveP2trAddress(priv, 'signet');
+          const ins = deriveFuelInscriptionWallet(priv);
+          seenHex.add(clean);
+          candidates.push({
+            privHex: clean,
+            priv,
+            derived,
+            ins,
+            address: derived.address,
+            genesisId: entry.genesisId,
+            isCurrentGenesis: entry.isCurrentGenesis,
+          });
+        } catch {}
+      }
+      if (candidates.length === 1) {
+        const only = candidates[0];
+        bindFuelWalletIdentity(only.priv, only.privHex, only.derived, only.ins);
+        persistSet('fuelSk', only.privHex);
+        fuelWalletState.pendingLegacyFuelCandidates = null;
+        return fuelWalletState;
+      }
+      if (candidates.length > 1) {
+        const initial = candidates[0];
+        bindFuelWalletIdentity(initial.priv, initial.privHex, initial.derived, initial.ins);
+        fuelWalletState.pendingLegacyFuelCandidates = candidates;
+        return fuelWalletState;
       }
       const priv = new Uint8Array(32);
       crypto.getRandomValues(priv);
@@ -3502,7 +3615,77 @@
       const ins = deriveFuelInscriptionWallet(priv);
       bindFuelWalletIdentity(priv, privHex, derived, ins);
       persistSet('fuelSk', privHex);
+      fuelWalletState.pendingLegacyFuelCandidates = null;
       return fuelWalletState;
+    }
+
+    async function reconcileLegacyFuelWallets(sig) {
+      const fw = fuelWalletState;
+      const candidates = fw.pendingLegacyFuelCandidates;
+      if (!Array.isArray(candidates) || candidates.length < 2) return;
+      if (signetMinerState.loopRunning || signetMinerState.busy || fw.busy) return;
+      if (fw.legacyReconcilePromise) {
+        await fw.legacyReconcilePromise;
+        return;
+      }
+      const startEpoch = fw.identityEpoch;
+      const run = (async () => {
+        const results = [];
+        for (const cand of candidates) {
+          const r = await fetch(esploraUrl(`/address/${cand.address}/utxo`), { signal: sig });
+          if (!r.ok) return;
+          const raw = await r.json();
+          if (!Array.isArray(raw)) return;
+          let totalSats = 0;
+          for (const u of raw) {
+            const txid = typeof u?.txid === 'string' ? u.txid.trim().toLowerCase() : '';
+            if (!HEX64_RE.test(txid) || !Number.isInteger(u?.vout) || u.vout < 0 || !Number.isSafeInteger(u?.value) || u.value <= 0) {
+              continue;
+            }
+            totalSats += u.value;
+          }
+          results.push({ ...cand, totalSats });
+        }
+        if (fw.identityEpoch !== startEpoch || signetMinerState.loopRunning || signetMinerState.busy || fw.busy) {
+          return;
+        }
+        if (persistGet('fuelSk', { fallbackLegacy: false }) !== null) {
+          fw.pendingLegacyFuelCandidates = null;
+          return;
+        }
+        const current = results.find((c) => c.privHex === fw.privHex) || results[0];
+        const fundedOthers = results
+          .filter((c) => c.privHex !== current.privHex && c.totalSats > 0)
+          .sort((a, b) => b.totalSats - a.totalSats);
+        if (current.totalSats === 0 && fundedOthers.length > 0) {
+          const best = fundedOthers[0];
+          bindFuelWalletIdentity(best.priv, best.privHex, best.derived, best.ins);
+          persistSet('fuelSk', best.privHex);
+          fw.pendingLegacyFuelCandidates = null;
+          fw.legacyFundedBackups = fundedOthers.slice(1).map((c) => ({
+            privHex: c.privHex,
+            address: c.address,
+            totalSats: c.totalSats,
+            genesisId: c.genesisId,
+          }));
+          addMineLog(`Restored funded Signet Fuel Wallet (${shortId(best.address)}, ${best.totalSats.toLocaleString()} sats) from prior genesis.`, 'ok');
+          return;
+        }
+        persistSet('fuelSk', fw.privHex);
+        fw.pendingLegacyFuelCandidates = null;
+        fw.legacyFundedBackups = fundedOthers.map((c) => ({
+          privHex: c.privHex,
+          address: c.address,
+          totalSats: c.totalSats,
+          genesisId: c.genesisId,
+        }));
+      })().catch(() => {
+        // Leave pendingLegacyFuelCandidates intact so the next UTXO refresh retries cleanly.
+      }).finally(() => {
+        fw.legacyReconcilePromise = null;
+      });
+      fw.legacyReconcilePromise = run;
+      await run;
     }
 
     function importFuelWalletKeyHex(rawHex) {
@@ -3517,6 +3700,9 @@
       const priv = E.hexToBytes(clean);
       const derived = E.deriveP2trAddress(priv, 'signet');
       const ins = deriveFuelInscriptionWallet(priv);
+      fuelWalletState.identityEpoch += 1;
+      fuelWalletState.pendingLegacyFuelCandidates = null;
+      fuelWalletState.legacyFundedBackups = (fuelWalletState.legacyFundedBackups || []).filter((b) => b.privHex !== clean);
       bindFuelWalletIdentity(priv, clean, derived, ins);
       persistSet('fuelSk', clean);
       fuelWalletState.utxos = [];
@@ -3567,7 +3753,6 @@
     async function refreshFuelWalletUtxos({ signal = null } = {}) {
       const fw = ensureFuelWallet();
       if (!fw) return [];
-      const walletAddr = fw.address;
       fw.loading = true;
       fw.lastError = null;
       renderSignetMinerUi();
@@ -3575,6 +3760,10 @@
         const sig = signal && typeof AbortSignal.any === 'function'
           ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
           : (signal || AbortSignal.timeout(FETCH_TIMEOUT_MS));
+        if (Array.isArray(fw.pendingLegacyFuelCandidates) && fw.pendingLegacyFuelCandidates.length > 1) {
+          await reconcileLegacyFuelWallets(sig);
+        }
+        const walletAddr = fw.address;
         await reconcileAmbiguousFuelSpends(walletAddr, sig);
         if (fw.address !== walletAddr) return [];
         const r = await fetch(esploraUrl(`/address/${walletAddr}/utxo`), { signal: sig });
@@ -5598,12 +5787,12 @@
         };
         const customTopUpInput = el('input', {
           id: 'fuel-custom-sats',
-          class: 'field-in num',
+          class: 'field-in num fuel-custom-in',
           type: 'text',
           inputmode: 'numeric',
           value: fw.customTopUpDraft || '',
-          placeholder: 'Custom sats (e.g. 15000)',
-          style: 'height:28px;font-size:11px;width:155px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 8px',
+          placeholder: 'Custom sats',
+          title: 'Custom Signet top-up in sats (e.g. 15000)',
           oninput: (e) => { fw.customTopUpDraft = e.target.value; },
           onkeydown: (e) => {
             if (e.key === 'Enter') {
@@ -5614,30 +5803,48 @@
         });
         fuelBody.push(
           el('div', { class: 'dim', style: 'font-size:11.5px' }, 'Small Signet BTC balance that pays commit fees automatically so Xverse never pops up mid-session.'),
-          el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' },
+          el('div', { class: 'fuel-actions' },
             ...[10_000, 25_000, 50_000].map((amt, i) => el('button', {
               class: i === 0 ? 'btn-pri ok-f' : 'btn-ghost',
-              style: 'height:28px;font-size:11px',
+              title: `Fund +${amt.toLocaleString()} sats`,
               disabled: fw.busy || xverseState.busy,
               onclick: () => fundFuelWalletFromXverse(amt),
-            }, `+${(amt / 1000).toLocaleString()}k sats`)),
+            }, `+${(amt / 1000).toLocaleString()}k`)),
             customTopUpInput,
             el('button', {
               id: 'fuel-custom-btn',
               class: 'btn-pri cyan-f',
-              style: 'height:28px;font-size:11px',
               disabled: fw.busy || xverseState.busy,
               onclick: () => submitCustomFuelTopUp(),
             }, 'Fund'),
             el('button', {
               class: 'btn-ghost',
-              style: 'height:28px;font-size:11px',
               disabled: signetMinerState.loopRunning || signetMinerState.busy || fw.busy || fw.totalSats < 1000,
               onclick: () => withdrawFuelWalletTo(fw.withdrawDestInput),
             }, 'Withdraw All'),
-            el('button', { class: 'btn-ghost', style: 'height:28px;font-size:11px', disabled: fw.loading, onclick: () => refreshFuelWalletUtxos() }, fw.loading ? 'Refreshing...' : 'Refresh'),
+            el('button', { class: 'btn-ghost', disabled: fw.loading, onclick: () => refreshFuelWalletUtxos() }, fw.loading ? '...' : 'Refresh'),
           ),
         );
+        if (Array.isArray(fw.legacyFundedBackups) && fw.legacyFundedBackups.length > 0) {
+          for (const backup of fw.legacyFundedBackups) {
+            fuelBody.push(el('div', { class: 'warn', style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11px' },
+              el('span', null, `Also found ${backup.totalSats.toLocaleString()} sats in prior-genesis Fuel wallet (${shortId(backup.address)}).`),
+              el('button', {
+                class: 'btn-ghost',
+                style: 'height:24px;font-size:10.5px',
+                disabled: signetMinerState.loopRunning || signetMinerState.busy || fw.busy,
+                onclick: () => {
+                  try {
+                    const addr = importFuelWalletKeyHex(backup.privHex);
+                    showMsg('action-msg', `Switched to prior-genesis Signet Fuel Wallet (${shortId(addr)}).`, 'ok-b');
+                  } catch (err) {
+                    showMsg('action-msg', `Switch error: ${err?.message || err}`, 'err-b');
+                  }
+                },
+              }, `Switch (${backup.totalSats.toLocaleString()} sats)`),
+            ));
+          }
+        }
         if (!fuelSaved) {
           fuelBody.push(el('div', { class: 'warn', style: 'font-size:11px' },
             'Session-only Fuel key (not saved in browser storage, or replaced by another tab). Back up your Fuel key in Advanced BEFORE funding, or Withdraw All before closing.',
@@ -8305,7 +8512,7 @@
     }
     window.addEventListener('storage', (ev) => {
       const k = ev?.key ?? null;
-      const scopePrefix = `eyezero:v1:${BOOT.network || 'demo'}:${BOOT.genesisId || 'demo'}:`;
+      const scopePrefix = `eyezero:v1:net:${BOOT.network || 'demo'}:`;
       if (k !== null && !k.startsWith(scopePrefix)) return;
       const shortKey = k === null ? null : k.slice(scopePrefix.length);
       const isWalletKey = shortKey === null || shortKey === 'sessionSk' || shortKey === 'fuelSk';

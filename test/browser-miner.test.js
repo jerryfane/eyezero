@@ -2888,7 +2888,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(h2AfterSwitchReload.fuelWalletState.address, v1Addr);
     assert.equal(h2AfterSwitchReload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr && b.totalSats === 5000), true, 'Reload after Switch must still offer switching back to v2');
 
-    // Case 2b: Quota-denied archive write MUST refuse replacing a canonical-only key, and archive must never evict key #1 after 35 imports!
+    // Case 2b: Quota-denied archive write MUST refuse replacing a canonical-only key (single-tab AND stale second tab!), and archive must never evict key #1 after 35 imports!
     const canonicalOnlySk = '77'.repeat(32);
     const canonicalOnlyBacking = new Map([['eyezero:v1:net:signet:fuelSk', canonicalOnlySk]]);
     const quotaArchiveStorage = {
@@ -2905,10 +2905,35 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     hQuotaSwitch.ensureFuelWallet();
     assert.throws(
       () => hQuotaSwitch.importFuelWalletKeyHex(v1FuelSk),
-      /could not archive the current key/i,
+      /could not archive the stored Fuel key/i,
       'Switch must refuse overwriting a canonical-only Fuel key when archiving fails',
     );
     assert.equal(canonicalOnlyBacking.get('eyezero:v1:net:signet:fuelSk'), canonicalOnlySk, 'Canonical-only Fuel key must remain intact on archive quota denial');
+
+    // Stale second tab: Tab 1 & Tab 2 both open on legacy-backed A; archive writes fail; Tab 1 switches to B; Tab 2 still on A attempts to import C -> MUST refuse to overwrite B!
+    const twoTabBacking = new Map([[`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk]]);
+    const twoTabQuotaStorage = {
+      get length() { return twoTabBacking.size; },
+      key: (i) => Array.from(twoTabBacking.keys())[i] ?? null,
+      getItem: (k) => (twoTabBacking.has(k) ? twoTabBacking.get(k) : null),
+      setItem: (k, v) => {
+        if (k.endsWith(':fuelSkArchive')) throw new Error('QuotaExceededError');
+        twoTabBacking.set(k, String(v));
+      },
+      removeItem: (k) => { twoTabBacking.delete(k); },
+    };
+    const hTab1 = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: twoTabQuotaStorage, fetch: async () => new Response('[]', { status: 200 }) });
+    const hTab2 = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: twoTabQuotaStorage, fetch: async () => new Response('[]', { status: 200 }) });
+    hTab1.ensureFuelWallet();
+    hTab2.ensureFuelWallet();
+    hTab1.importFuelWalletKeyHex(v2FuelSk); // Allowed because v1FuelSk is durably backed up in legacy storage
+    assert.equal(twoTabBacking.get('eyezero:v1:net:signet:fuelSk'), v2FuelSk);
+    assert.throws(
+      () => hTab2.importFuelWalletKeyHex('99'.repeat(32)),
+      /could not archive the stored Fuel key/i,
+      'Stale Tab 2 must check the stored canonical key (B) and refuse overwriting it when archiving fails',
+    );
+    assert.equal(twoTabBacking.get('eyezero:v1:net:signet:fuelSk'), v2FuelSk, 'Stored canonical key B must survive stale-tab switch attempt');
 
     const stMany = makeStorage([['eyezero:v1:net:signet:fuelSk', canonicalOnlySk]]);
     const hMany = loadUiMinerHarness({
@@ -2923,23 +2948,42 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const archivedAll = JSON.parse(stMany.getItem('eyezero:v1:net:signet:fuelSkArchive'));
     assert(archivedAll.includes(canonicalOnlySk), 'Archive must retain original key #1 even after 35 imports (no silent 32-key eviction)');
 
-    // Case 2c: Delayed HTTP 503 from an obsolete pre-Switch refresh must NOT pollute the newly selected wallet's error or UTXOs!
+    // Busy mining refresh must perform ZERO extra Taproot derivations even with many archived keys!
+    let busyDerivations = 0;
+    const countedE = { ...E, deriveP2trAddress: (...args) => { busyDerivations += 1; return E.deriveP2trAddress(...args); } };
+    const hBusy = loadUiMinerHarness({
+      E: countedE,
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: stMany,
+      fetch: async () => new Response('[]', { status: 200 }),
+    });
+    hBusy.ensureFuelWallet();
+    busyDerivations = 0;
+    hBusy.signetMinerState.loopRunning = true;
+    await hBusy.refreshFuelWalletUtxos();
+    assert.equal(busyDerivations, 0, 'Busy active-only mining refresh must not derive archived backup wallets');
+
+    // Case 2c: Delayed HTTP 503 from an actually in-flight pre-Switch active refresh must NOT pollute the newly selected wallet's error or UTXOs!
     let releaseStale503;
-    let staleHit = 0;
+    let markV1FetchStarted;
+    const v1FetchStartedP = new Promise((r) => { markV1FetchStarted = r; });
+    const reqOrder = [];
     const hRaceSwitch = loadUiMinerHarness({
       BOOT: { network: 'signet', genesisId: v2Genesis },
       localStorage: makeStorage([['eyezero:v1:net:signet:fuelSk', v1FuelSk]]),
       fetch: async (url) => {
         const u = String(url);
         if (u.includes(`/address/${v1Addr}/utxo`)) {
-          staleHit += 1;
-          if (staleHit === 1) {
+          reqOrder.push('v1');
+          if (reqOrder.filter((x) => x === 'v1').length === 1) {
+            markV1FetchStarted();
             await new Promise((r) => { releaseStale503 = r; });
             return new Response('boom', { status: 503 });
           }
           return new Response('[]', { status: 200 });
         }
         if (u.includes(`/address/${v2Addr}/utxo`)) {
+          reqOrder.push('v2');
           return new Response(JSON.stringify([{ txid: '19'.repeat(32), vout: 0, value: 9000, status: { confirmed: true } }]), { status: 200 });
         }
         return new Response('[]', { status: 200 });
@@ -2947,6 +2991,8 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     });
     hRaceSwitch.ensureFuelWallet();
     const staleRefreshP = hRaceSwitch.refreshFuelWalletUtxos();
+    await v1FetchStartedP; // Guarantee A's active UTXO fetch is genuinely in flight before switching!
+    assert.equal(reqOrder[0], 'v1', 'Pre-Switch active fetch for v1 must start before switching to v2');
     hRaceSwitch.importFuelWalletKeyHex(v2FuelSk);
     await hRaceSwitch.refreshFuelWalletUtxos();
     assert.equal(hRaceSwitch.fuelWalletState.totalSats, 9000);

@@ -1155,6 +1155,84 @@
     const HEX64_RE = /^[0-9a-f]{64}$/;
     const SVG_NS = 'http://www.w3.org/2000/svg';
 
+    // Scoped Browser Persistence (dedicated app origin only for private keys; safe no-op in framed/opaque sandboxes)
+    const DEDICATED_APP_HOSTS = new Set([
+      'eyezero-signet.themartian.app',
+      'eyezero.themartian.app',
+      'localhost',
+      '127.0.0.1',
+      '[::1]',
+    ]);
+    const SENSITIVE_STORAGE_KEYS = new Set(['sessionSk', 'fuelSk']);
+
+    function isInEmbeddedFrame() {
+      try { return window.self !== window.top; } catch { return true; }
+    }
+
+    function isDedicatedAppOrigin() {
+      if (isInEmbeddedFrame()) return false;
+      try {
+        const loc = window.location;
+        if (!loc) return false;
+        const host = String(loc.hostname || '').toLowerCase();
+        const proto = String(loc.protocol || '').toLowerCase();
+        if (!DEDICATED_APP_HOSTS.has(host)) return false;
+        if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]') {
+          return proto === 'http:' || proto === 'https:';
+        }
+        return proto === 'https:';
+      } catch {
+        return false;
+      }
+    }
+
+    function storageKey(name) {
+      if (isInEmbeddedFrame()) return null;
+      if (SENSITIVE_STORAGE_KEYS.has(name) && !isDedicatedAppOrigin()) return null;
+      const net = BOOT.network || 'demo';
+      if ((net === 'signet' || net === 'mainnet') && !BOOT.genesisId) return null;
+      const scope = `${net}:${BOOT.genesisId || 'demo'}`;
+      return `eyezero:v1:${scope}:${name}`;
+    }
+
+    function persistGet(name) {
+      const key = storageKey(name);
+      if (!key) return null;
+      try {
+        const st = globalThis.localStorage;
+        return st ? st.getItem(key) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function persistSet(name, value) {
+      const key = storageKey(name);
+      if (!key) return false;
+      try {
+        const st = globalThis.localStorage;
+        if (!st) return false;
+        st.setItem(key, String(value));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function persistRemove(name) {
+      const key = storageKey(name);
+      if (!key) return false;
+      try {
+        const st = globalThis.localStorage;
+        if (!st) return false;
+        st.removeItem(key);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    // End Scoped Browser Persistence
+
     const $ = (id) => document.getElementById(id);
 
     const fmtI0 = (v) => {
@@ -2260,31 +2338,7 @@
     }
 
     // Xverse Bitcoin Wallet Integration (raw WBIP004 / JSON-RPC 2.0, zero external deps)
-    function storageKey(name) {
-      const scope = `${BOOT.network || 'demo'}:${BOOT.genesisId || 'local'}`;
-      return `eyezero:v1:${scope}:${name}`;
-    }
-    function persistGet(name) {
-      try {
-        const st = globalThis.localStorage;
-        return st ? st.getItem(storageKey(name)) : null;
-      } catch {
-        return null;
-      }
-    }
-    function persistSet(name, value) {
-      try {
-        const st = globalThis.localStorage;
-        if (st) st.setItem(storageKey(name), String(value));
-      } catch {}
-    }
-    function persistRemove(name) {
-      try {
-        const st = globalThis.localStorage;
-        if (st) st.removeItem(storageKey(name));
-      } catch {}
-    }
-
+    const XVERSE_REVOKE_CODES = new Set([4001, 4100, -32000]);
     const xverseState = {
       connected: false,
       busy: false,
@@ -2304,10 +2358,6 @@
 
     function xverseFundingKey({ swapId, network, address, amountSats }) {
       return `${swapId}:${network}:${address}:${amountSats}`;
-    }
-
-    function isInEmbeddedFrame() {
-      try { return window.self !== window.top; } catch { return true; }
     }
 
     function getXverseProvider() {
@@ -2421,6 +2471,7 @@
       };
       const onDisconnect = () => {
         if (!isCurrent()) return;
+        persistRemove('xverseConnected');
         resetXverseSession();
         renderXverseUi();
         if (ordState) renderAll();
@@ -2624,7 +2675,7 @@
         const res = await xverseRpc(prov, 'wallet_getAccount', null);
         if (xverseState.sessionEpoch !== startEpoch || persistGet('xverseConnected') !== '1') return false;
         if (!res.ok) {
-          if (res.code === -32002 || res.code === 4001 || /unauthoriz|perm|denied|connect/i.test(String(res.message || ''))) {
+          if (XVERSE_REVOKE_CODES.has(res.code)) {
             persistRemove('xverseConnected');
           }
           return false;
@@ -2657,10 +2708,16 @@
     }
 
     async function disconnectXverse() {
-      if (xverseState.busy) return;
+      persistRemove('xverseConnected');
+      if (xverseState.busy) {
+        // Abort any in-flight connect/reconnect immediately even while busy.
+        resetXverseSession();
+        renderXverseUi();
+        if (ordState) renderAll();
+        return;
+      }
       const prov = xverseState.provider;
       xverseState.busy = true;
-      persistRemove('xverseConnected');
       try {
         if (prov) await xverseRpc(prov, 'wallet_renouncePermissions', null);
       } catch {}
@@ -7385,11 +7442,11 @@
         if (!HEX64_RE.test(sk)) throw new Error('Key must be 64 lowercase hex chars');
         localWallet.sk = sk;
         localWallet.pk = E.getPublicKeyHex(sk);
-        persistSet('sessionSk', sk);
+        const saved = persistSet('sessionSk', sk);
         $('wallet-import-sk').value = '';
         activePersona = localWallet;
         refreshWalletSelects();
-        showMsg('action-msg', `Imported & saved BIP-340 key (${localWallet.pk.slice(0, 14)}...)`, 'ok-b');
+        showMsg('action-msg', `${saved ? 'Imported & saved' : 'Imported session-only'} BIP-340 key (${localWallet.pk.slice(0, 14)}...)`, 'ok-b');
         renderAll();
       } catch (e) { showMsg('action-msg', `Error: ${e.message}`, 'err-b'); }
     };
@@ -7397,10 +7454,10 @@
     $('wallet-new-btn').onclick = () => {
       localWallet.sk = randomHex32();
       localWallet.pk = E.getPublicKeyHex(localWallet.sk);
-      persistSet('sessionSk', localWallet.sk);
+      const saved = persistSet('sessionSk', localWallet.sk);
       activePersona = localWallet;
       refreshWalletSelects();
-      showMsg('action-msg', `Generated & saved new BIP-340 key (${localWallet.pk.slice(0, 14)}...)`, 'ok-b');
+      showMsg('action-msg', `${saved ? 'Generated & saved new' : 'Generated new session-only'} BIP-340 key (${localWallet.pk.slice(0, 14)}...)`, 'ok-b');
       renderAll();
     };
 
@@ -7529,12 +7586,14 @@
     };
 
     renderXverseUi();
-    trySilentReconnectXverse().catch(() => {});
-    window.addEventListener('load', () => {
-      renderXverseUi();
+    if (getXverseProvider()) {
       trySilentReconnectXverse().catch(() => {});
-      setTimeout(() => { trySilentReconnectXverse().catch(() => {}); }, 500);
-    });
+    } else {
+      window.addEventListener('load', () => {
+        renderXverseUi();
+        if (getXverseProvider()) trySilentReconnectXverse().catch(() => {});
+      }, { once: true });
+    }
     if (BOOT.network === 'signet' && !DEMO_MODE) {
       ensureFuelWallet();
       refreshFuelWalletUtxos().catch(() => {});

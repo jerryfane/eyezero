@@ -6,60 +6,62 @@
   <title>eyezero (i0) — Bitcoin-Native Terminal</title>
   <style>
     :root {
-      --bg: #000000;
-      --pane: #070709;
-      --panel: #0b0b0e;
-      --card: #101014;
-      --raised: #17171c;
+      --bg: #0b0b0d;
+      --rail: #08080a;
+      --pane: #0e0e11;
+      --panel: #121216;
+      --card: #121216;
+      --raised: #1b1b21;
+      --well: #070709;
       --hover: rgba(255,255,255,0.035);
-      --selected: rgba(255,255,255,0.065);
-      --line-1: rgba(255,255,255,0.075);
-      --line-2: rgba(255,255,255,0.13);
-      --line-3: rgba(255,255,255,0.22);
-      --line-4: rgba(255,255,255,0.34);
-      --ink-1: #ededef;
-      --ink-2: #9e9ea7;
-      --ink-3: #686872;
-      --ink-4: #44444c;
-      --ink-inv: #060608;
+      --selected: rgba(255,255,255,0.06);
+      --line-1: rgba(255,255,255,0.09);
+      --line-2: rgba(255,255,255,0.16);
+      --line-3: rgba(255,255,255,0.28);
+      --line-4: rgba(255,255,255,0.38);
+      --ink-1: #f4f4f5;
+      --ink-2: #a1a1aa;
+      --ink-3: #71717a;
+      --ink-4: #52525b;
+      --ink-inv: #09090b;
       --cyan: #5ad8e6;
-      --cyan-soft: rgba(90,216,230,0.11);
-      --cyan-line: rgba(90,216,230,0.34);
+      --cyan-soft: rgba(90,216,230,0.09);
+      --cyan-line: rgba(90,216,230,0.36);
       --mag: #ed4abf;
-      --mag-soft: rgba(237,74,191,0.11);
+      --mag-soft: rgba(237,74,191,0.10);
       --mag-line: rgba(237,74,191,0.34);
       --ok: #3ecf8e;
-      --ok-soft: rgba(62,207,142,0.12);
+      --ok-soft: rgba(62,207,142,0.10);
       --ok-line: rgba(62,207,142,0.34);
       --bad: #f2556b;
-      --bad-soft: rgba(242,85,107,0.12);
-      --bad-line: rgba(242,85,107,0.34);
+      --bad-soft: rgba(242,85,107,0.10);
+      --bad-line: rgba(242,85,107,0.42);
       --warn: #f5a524;
-      --warn-soft: rgba(245,165,36,0.12);
+      --warn-soft: rgba(245,165,36,0.10);
       --warn-line: rgba(245,165,36,0.34);
-      --grad: linear-gradient(135deg, #5ad8e6 0%, #ed4abf 100%);
       --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
       --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
-      --topbar-h: 46px;
-      --r-pane: 8px;
-      --r-card: 6px;
-      --r-ctrl: 5px;
+      --r-pane: 2px;
+      --r-card: 2px;
+      --r-ctrl: 2px;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
-      height: 100%;
+      min-height: 100%;
       background: var(--bg);
+      background-image: radial-gradient(rgba(255,255,255,0.04) 1px, transparent 0);
+      background-size: 16px 16px;
       color: var(--ink-1);
       font-family: var(--font-sans);
       font-size: 12.5px;
-      line-height: 1.42;
+      line-height: 1.45;
       -webkit-font-smoothing: antialiased;
       overflow-x: clip;
     }
     button { font-family: inherit; color: inherit; background: none; border: none; cursor: pointer; }
     button:disabled { opacity: 0.42; cursor: not-allowed; }
-    input, select { font-family: inherit; color: inherit; }
+    input, select, textarea { font-family: inherit; color: inherit; }
     a { color: var(--cyan); text-decoration: none; }
     a:hover { text-decoration: underline; }
     [hidden] { display: none !important; }
@@ -73,102 +75,179 @@
     .mag { color: var(--mag); }
     .warn { color: var(--warn); }
 
-    /* TOPBAR (flows naturally on mobile so it NEVER overlaps .mobile-nav) */
-    .topbar {
-      position: sticky; top: 0; z-index: 40;
-      min-height: var(--topbar-h);
-      display: flex; align-items: center; justify-content: space-between; gap: 8px 12px;
-      flex-wrap: wrap;
-      padding: 7px 14px;
-      background: rgba(4,4,6,0.94);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      border-bottom: 1px solid var(--line-1);
+    /* =====================================================================
+       VIEWFINDER RAIL SHELL: 208PX LEFT SIDEBAR + LOCKED 1180PX CENTER STAGE
+       ===================================================================== */
+    .shell {
+      display: grid;
+      grid-template-columns: 208px minmax(0, 1fr);
+      min-height: 100vh;
     }
-    .tb-left { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-width: 0; }
-    .brand { display: inline-flex; align-items: center; gap: 7px; font-weight: 700; font-size: 12.5px; letter-spacing: 0.02em; }
+    .rail {
+      position: sticky; top: 0; height: 100vh; overflow-y: auto;
+      background: var(--rail);
+      border-right: 1px solid var(--line-1);
+      padding: 16px 13px;
+      display: flex; flex-direction: column; justify-content: space-between; gap: 14px;
+    }
+    .rail-top { display: flex; flex-direction: column; gap: 12px; }
+    .brand {
+      display: inline-flex; align-items: center; gap: 9px;
+      font-family: var(--font-mono); font-weight: 700; font-size: 12.5px; letter-spacing: 0.05em;
+      padding: 2px 3px;
+    }
     .brand-mark {
-      width: 20px; height: 20px; border-radius: 4px; background: var(--grad); color: #050507;
-      display: grid; place-items: center; font-family: var(--font-mono); font-weight: 800; font-size: 10px;
+      width: 22px; height: 22px; border-radius: var(--r-ctrl);
+      border: 1px solid var(--cyan-line); color: var(--cyan); background: transparent;
+      display: grid; place-items: center; font-family: var(--font-mono); font-weight: 700; font-size: 10.5px;
     }
-    .top-nav { display: flex; align-items: center; gap: 2px; }
-    .nav-btn {
-      height: 28px; padding: 0 9px; border-radius: 4px; font-size: 12px; font-weight: 550; color: var(--ink-3);
-      display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-    .nav-btn:hover { background: var(--hover); color: var(--ink-1); }
-    .nav-btn.active { background: var(--raised); color: var(--ink-1); border: 1px solid var(--line-2); }
-    .nav-cnt { font-size: 10px; color: var(--ink-3); font-family: var(--font-mono); }
 
-    .tb-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+    /* LIVE STATUS POD IMMEDIATELY BELOW LOGO IN SIDEBAR */
+    .rail-pod {
+      border: 1px solid var(--line-1);
+      background: var(--well);
+      border-radius: var(--r-card);
+      padding: 9px 10px;
+      display: flex; flex-direction: column; gap: 7px;
+      font-size: 11px;
+    }
+    .rail-pod-btn {
+      width: 100%; display: flex; align-items: center; justify-content: flex-start; gap: 7px;
+      text-align: left; font-size: 11px; font-weight: 550; color: var(--ink-1);
+      padding: 1px 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .rail-pod-btn:hover { color: var(--cyan); }
+    .rail-pod-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      border-top: 1px solid var(--line-1); padding-top: 7px; min-width: 0;
+    }
+    .rail-pod-sub {
+      display: flex; align-items: center; gap: 6px;
+      font-size: 10.5px; color: var(--ink-3); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .rail-pod-val { font-weight: 650; color: var(--ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .pill {
       display: inline-flex; align-items: center; gap: 6px;
-      height: 26px; padding: 0 9px; border-radius: 4px;
-      background: var(--card); border: 1px solid var(--line-2);
-      font-size: 11px; font-weight: 550; color: var(--ink-1); white-space: nowrap;
+      font-size: 11px; font-weight: 550; color: var(--ink-1);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
     }
-    .pill:hover { border-color: var(--line-3); background: var(--raised); }
     .signer-sel {
-      height: 26px; padding: 0 7px; border-radius: 4px;
-      background: var(--card); border: 1px solid var(--line-2);
-      font-size: 11px; color: var(--ink-1); outline: none; max-width: 170px;
+      width: 100%; height: 25px; padding: 0 7px; border-radius: var(--r-ctrl);
+      background: var(--pane); border: 1px solid var(--line-1);
+      font-size: 10.5px; color: var(--ink-2); outline: none;
     }
-    .dot { width: 5.5px; height: 5.5px; border-radius: 50%; background: var(--ink-3); flex-shrink: 0; display: inline-block; }
-    .dot.ok { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
-    .dot.cyan { background: var(--cyan); box-shadow: 0 0 6px var(--cyan); }
-    .dot.mag { background: var(--mag); box-shadow: 0 0 6px var(--mag); }
+    .signer-sel:hover, .signer-sel:focus { border-color: var(--line-3); color: var(--ink-1); }
+
+    /* SQUARE 5PX HARDWARE LEDS (ZERO NEON GLOW) */
+    .dot { width: 5px; height: 5px; border-radius: 0; background: var(--ink-4); flex-shrink: 0; display: inline-block; }
+    .dot.ok { background: var(--ok); }
+    .dot.cyan { background: var(--cyan); }
+    .dot.mag { background: var(--mag); }
     .dot.warn { background: var(--warn); }
     .dot.err { background: var(--bad); }
 
-    /* MOBILE HORIZONTAL NAV */
+    /* LEFT RAIL VERTICAL NAV */
+    .top-nav { display: flex; flex-direction: column; gap: 3px; }
+    .nav-btn {
+      height: 33px; padding: 0 10px; border-radius: var(--r-ctrl);
+      font-size: 12px; font-weight: 550; color: var(--ink-3);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      border: 1px solid transparent; white-space: nowrap;
+      transition: background 0.1s ease, color 0.1s ease;
+    }
+    .nav-btn:hover { background: var(--hover); color: var(--ink-1); }
+    .nav-btn.active { background: var(--raised); color: var(--ink-1); border-color: var(--line-2); }
+    .nav-l { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+    .nav-idx { font-family: var(--font-mono); font-size: 10px; color: var(--ink-4); }
+    .nav-btn.active .nav-idx { color: var(--cyan); }
+    .nav-cnt { font-size: 10px; color: var(--ink-3); font-family: var(--font-mono); }
+
+    .rail-foot {
+      border-top: 1px solid var(--line-1); padding-top: 10px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+
+    /* MOBILE TOPBAR + HORIZONTAL NAV */
+    .mob-top {
+      display: none; align-items: center; justify-content: space-between; gap: 8px;
+      height: 44px; padding: 0 12px;
+      background: var(--rail); border-bottom: 1px solid var(--line-1);
+    }
     .mobile-nav {
-      display: none; gap: 5px; overflow-x: auto; scrollbar-width: none;
-      padding: 7px 12px; border-bottom: 1px solid var(--line-1); background: #030305;
+      display: none; gap: 4px; overflow-x: auto; scrollbar-width: none;
+      padding: 6px 12px; border-bottom: 1px solid var(--line-1); background: var(--rail);
     }
     .mobile-nav::-webkit-scrollbar { display: none; }
     .m-item {
-      padding: 4px 10px; border-radius: 4px; font-size: 11.5px; font-weight: 550; color: var(--ink-2);
-      white-space: nowrap; flex-shrink: 0; background: var(--card); border: 1px solid var(--line-1);
+      height: 26px; padding: 0 9px; border-radius: var(--r-ctrl);
+      font-size: 11.5px; font-weight: 550; color: var(--ink-3);
+      white-space: nowrap; flex-shrink: 0; border: 1px solid transparent;
     }
-    .m-item.active { background: var(--raised); color: var(--ink-1); border-color: var(--line-3); }
+    .m-item.active { background: var(--raised); color: var(--ink-1); border-color: var(--line-2); }
 
-    /* MAIN SHELL */
-    .main { max-width: 1460px; margin: 0 auto; padding: 12px 14px 44px; display: flex; flex-direction: column; gap: 10px; }
+    /* CENTERED LOCKED-WIDTH STAGE (IDENTICAL 1180PX WIDTH ACROSS ALL 7 PAGES) */
+    .stage-wrap { min-width: 0; width: 100%; display: flex; justify-content: center; }
+    .main {
+      width: 100%; max-width: 1180px;
+      padding: 24px 28px 56px;
+      display: flex; flex-direction: column; gap: 14px; min-width: 0;
+    }
+
+    /* IDENTICAL 56PX TOP PAGE HEADER BAND ACROSS ALL 7 PAGES */
+    .page-band {
+      height: 56px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--line-1);
+      display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: nowrap;
+    }
+    .page-band-l { min-width: 0; }
+    .page-h1 { font-family: var(--font-mono); font-size: 15px; font-weight: 700; letter-spacing: 0.02em; display: flex; align-items: center; gap: 8px; }
+    .page-sub { font-size: 12px; color: var(--ink-3); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     /* ACTION BANNER */
     .msg-banner {
-      padding: 8px 12px; border-radius: var(--r-card);
-      background: var(--card); border: 1px solid var(--line-3);
+      padding: 9px 12px; border-radius: var(--r-card);
+      background: var(--panel); border: 1px solid var(--line-3);
       font-size: 12px; color: var(--ink-1);
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
     }
     .msg-banner.ok-b { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok); }
     .msg-banner.err-b { border-color: var(--bad-line); background: var(--bad-soft); color: var(--bad); }
 
-    /* TERMINAL PANES */
-    .pane {
-      background: var(--panel); border: 1px solid var(--line-1); border-radius: var(--r-card);
-      min-width: 0; overflow: hidden;
+    /* VIEWFINDER MODULES (CORNER BRACKETS + FLEX COLUMN FOR EQUAL HEIGHT) */
+    .pane, .pane-lit {
+      position: relative;
+      background: var(--panel);
+      border: 1px solid var(--line-1);
+      border-radius: var(--r-card);
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
     }
-    .pane-lit {
-      background:
-        linear-gradient(var(--card), var(--card)) padding-box,
-        linear-gradient(180deg, var(--line-3), var(--line-1) 42%) border-box;
-      border: 1px solid transparent; border-radius: var(--r-card); min-width: 0;
+    .pane::before, .pane::after, .pane-lit::before, .pane-lit::after {
+      content: ""; position: absolute; width: 10px; height: 10px; pointer-events: none; z-index: 2;
+      border-color: var(--line-3); border-style: solid;
     }
-    .pane-h {
-      padding: 7px 11px; border-bottom: 1px solid var(--line-1); background: rgba(255,255,255,0.015);
-      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-      font-size: 11px; font-weight: 650; letter-spacing: 0.03em; text-transform: uppercase; color: var(--ink-2);
-    }
-    .pane-b { padding: 11px; }
+    .pane::before, .pane-lit::before { top: -1px; left: -1px; border-width: 1.5px 0 0 1.5px; }
+    .pane::after, .pane-lit::after { bottom: -1px; right: -1px; border-width: 0 1.5px 1.5px 0; }
+    .pane-lit::before, .pane-lit::after { border-color: var(--cyan); }
 
-    /* TAGS & CONTROLS */
+    .pane-h {
+      min-height: 38px;
+      padding: 7px 13px; border-bottom: 1px solid var(--line-1);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ink-2);
+    }
+    .pane-b {
+      padding: 13px; flex: 1;
+      display: flex; flex-direction: column; gap: 10px; min-width: 0;
+    }
+
+    /* TAGS & CONTROLS (SHADCN MONOCHROME DISCIPLINE) */
     .tag {
       display: inline-flex; align-items: center; gap: 5px;
-      padding: 2px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600;
-      background: var(--raised); border: 1px solid var(--line-2); color: var(--ink-2); white-space: nowrap;
+      padding: 2px 6px; border-radius: var(--r-ctrl); font-size: 10px; font-weight: 600;
+      background: var(--well); border: 1px solid var(--line-2); color: var(--ink-2); white-space: nowrap;
     }
     .tag.ok { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok); }
     .tag.bad { background: var(--bad-soft); border-color: var(--bad-line); color: var(--bad); }
@@ -177,129 +256,179 @@
     .tag.warn { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn); }
 
     .seg {
-      display: inline-flex; align-items: center; padding: 2px; gap: 1px; max-width: 100%; overflow-x: auto; scrollbar-width: none;
-      border-radius: 5px; background: #040406; border: 1px solid var(--line-2);
+      display: inline-flex; align-items: center; padding: 2px; gap: 2px; max-width: 100%; overflow-x: auto; scrollbar-width: none;
+      border-radius: var(--r-ctrl); background: var(--well); border: 1px solid var(--line-1);
     }
     .seg::-webkit-scrollbar { display: none; }
     .seg-b {
-      height: 23px; padding: 0 9px; border-radius: 4px; font-size: 11px; font-weight: 600; color: var(--ink-3);
-      white-space: nowrap;
+      height: 24px; padding: 0 9px; border-radius: 1px; font-size: 11px; font-weight: 550; color: var(--ink-3);
+      white-space: nowrap; border: 1px solid transparent;
     }
-    .seg-b:hover { color: var(--ink-2); }
-    .seg-b.active { background: var(--raised); color: var(--ink-1); border: 1px solid var(--line-3); }
+    .seg-b:hover { color: var(--ink-1); }
+    .seg-b.active { background: var(--raised); color: var(--ink-1); border-color: var(--line-2); }
+
+    /* CUSTOM QUICK-BUY INLINE INPUT */
+    .qb-custom-wrap {
+      display: inline-flex; align-items: center; gap: 4px;
+      height: 24px; padding: 0 7px; border-left: 1px solid var(--line-1); margin-left: 2px;
+    }
+    .qb-custom-in {
+      width: 52px; background: transparent; border: none; outline: none;
+      font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: var(--ink-1);
+      text-align: right;
+    }
+    .qb-custom-wrap.active { background: var(--raised); border: 1px solid var(--cyan-line); border-radius: 1px; margin-left: 2px; }
+    .qb-custom-wrap.invalid { border: 1px solid var(--bad-line); border-radius: 1px; }
 
     .btn-pri {
-      height: 30px; padding: 0 12px; border-radius: 4px; font-size: 11.5px; font-weight: 650;
-      background: var(--ink-1); color: var(--ink-inv); white-space: nowrap;
-      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      height: 30px; padding: 0 13px; border-radius: var(--r-ctrl); font-size: 12px; font-weight: 650;
+      background: #f4f4f5; color: #09090b; border: 1px solid #f4f4f5; white-space: nowrap;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      transition: background 0.1s ease, opacity 0.1s ease;
     }
-    .btn-pri:hover:not(:disabled) { opacity: 0.9; }
-    .btn-pri.full { width: 100%; height: 35px; font-size: 12px; }
-    .btn-pri.cyan-f { background: var(--cyan); color: #040406; }
-    .btn-pri.ok-f { background: var(--ok); color: #040406; }
-    .btn-pri.bad-f { background: var(--bad); color: #fff; }
+    .btn-pri:hover:not(:disabled) { background: #e4e4e7; border-color: #e4e4e7; }
+    .btn-pri.full { width: 100%; height: 36px; font-size: 12px; }
+    .btn-pri.cyan-f { background: #f4f4f5; color: #09090b; border-color: #f4f4f5; }
+    .btn-pri.ok-f { background: #f4f4f5; color: #09090b; border-color: #f4f4f5; }
+    .btn-pri.bad-f { background: transparent; color: var(--bad); border-color: var(--bad-line); }
+    .btn-pri.bad-f:hover:not(:disabled) { background: var(--bad-soft); }
 
     .btn-qb {
-      height: 23px; padding: 0 8px; border-radius: 4px; font-size: 10.5px; font-weight: 650;
+      height: 25px; padding: 0 9px; border-radius: var(--r-ctrl); font-size: 11px; font-weight: 600;
       font-family: var(--font-mono);
-      background: var(--cyan-soft); border: 1px solid var(--cyan-line); color: var(--cyan); white-space: nowrap;
+      background: var(--well); border: 1px solid var(--line-2); color: var(--ink-1); white-space: nowrap;
+      transition: background 0.1s ease, border-color 0.1s ease;
     }
-    .btn-qb:hover { background: var(--cyan); color: #040406; }
-    .btn-qb.mag-b { background: var(--mag-soft); border-color: var(--mag-line); color: var(--mag); }
-    .btn-qb.mag-b:hover { background: var(--mag); color: #040406; }
-    .btn-qb.ok-b { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok); }
-    .btn-qb.ok-b:hover { background: var(--ok); color: #040406; }
+    .btn-qb:hover { background: var(--raised); border-color: var(--line-3); }
+    .btn-qb.mag-b:hover { border-color: var(--mag-line); color: var(--mag); }
+    .btn-qb.ok-b:hover { border-color: var(--ok-line); color: var(--ok); }
 
     .btn-ghost {
-      height: 26px; padding: 0 9px; border-radius: 4px; font-size: 11px; font-weight: 600;
-      background: var(--card); border: 1px solid var(--line-2); color: var(--ink-2); white-space: nowrap;
+      height: 28px; padding: 0 10px; border-radius: var(--r-ctrl); font-size: 11.5px; font-weight: 550;
+      background: var(--pane); border: 1px solid var(--line-2); color: var(--ink-2); white-space: nowrap;
       display: inline-flex; align-items: center; justify-content: center; gap: 5px;
     }
     .btn-ghost:hover:not(:disabled) { background: var(--raised); color: var(--ink-1); border-color: var(--line-3); }
 
-    /* KPI STRIP & GRIDS */
+    /* KPI STRIP & LOCKED EQUAL-HEIGHT GRIDS (0PX JITTER!) */
     .kpi-strip {
+      position: relative;
       display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-      background: #050507; border: 1px solid var(--line-1); border-radius: var(--r-card); overflow: hidden;
+      background: var(--panel); border: 1px solid var(--line-1); border-radius: var(--r-card);
     }
-    .kpi-c { padding: 8px 12px; border-right: 1px solid var(--line-1); min-width: 0; }
+    .kpi-strip::before, .kpi-strip::after {
+      content: ""; position: absolute; width: 10px; height: 10px; pointer-events: none; z-index: 2;
+      border-color: var(--line-3); border-style: solid;
+    }
+    .kpi-strip::before { top: -1px; left: -1px; border-width: 1.5px 0 0 1.5px; }
+    .kpi-strip::after { bottom: -1px; right: -1px; border-width: 0 1.5px 1.5px 0; }
+    .kpi-c { padding: 10px 14px; border-right: 1px solid var(--line-1); min-width: 0; }
     .kpi-c:last-child { border-right: none; }
-    .kpi-k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-3); }
+    .kpi-k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); }
     .kpi-v { font-size: 15px; font-weight: 650; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .kpi-s { font-size: 10.5px; color: var(--ink-3); margin-top: 1px; }
+    .kpi-s { font-size: 10.5px; color: var(--ink-3); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-    .cols-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; align-items: start; }
-    .cols-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: start; }
-    .split-70-30 { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(280px, 0.95fr); gap: 10px; align-items: start; }
-    .split-62-38 { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(280px, 1fr); gap: 10px; align-items: start; }
-    .split-58-42 { display: grid; grid-template-columns: minmax(0, 1.38fr) minmax(280px, 1fr); gap: 10px; align-items: start; }
-    .split-swap { display: grid; grid-template-columns: minmax(320px, 1.05fr) minmax(0, 1.35fr); gap: 10px; align-items: start; }
-    .col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .cols-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+    .cols-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+    .split-70-30 { display: grid; grid-template-columns: minmax(0, 1.95fr) minmax(0, 1fr); gap: 12px; align-items: stretch; }
+    .split-62-38 { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 12px; align-items: stretch; }
+    .split-58-42 { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 12px; align-items: stretch; }
+    .split-swap { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 12px; align-items: stretch; }
+    .cols-3 > .pane, .cols-2 > .pane,
+    .split-70-30 > .pane, .split-70-30 > .pane-lit,
+    .split-62-38 > .pane, .split-62-38 > .pane-lit,
+    .split-58-42 > .pane, .split-58-42 > .pane-lit,
+    .split-swap > .pane, .split-swap > .pane-lit { height: 100%; }
+    .col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    .rail-steady { min-height: 268px; }
+
+    /* MINING 4-STEP PIPELINE */
+    .mine-pipe {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      border: 1px solid var(--line-1); border-radius: var(--r-ctrl); overflow: hidden;
+    }
+    .mine-pipe-s { padding: 9px 11px; border-right: 1px solid var(--line-1); background: var(--well); min-width: 0; }
+    .mine-pipe-s:last-child { border-right: none; }
+    .mine-pipe-s.done { border-top: 2px solid var(--ok); }
+    .mine-pipe-s.now { border-top: 2px solid var(--cyan); background: rgba(90,216,230,0.045); }
+    .mine-pipe-k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); }
+    .mine-pipe-s.done .mine-pipe-k { color: var(--ok); }
+    .mine-pipe-s.now .mine-pipe-k { color: var(--cyan); }
+    .mine-pipe-v { font-size: 12px; font-weight: 600; margin-top: 3px; color: var(--ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* DISCLOSURES */
+    details.disc { border-top: 1px solid var(--line-1); margin-top: auto; }
+    details.disc summary {
+      padding: 9px 2px 2px; cursor: pointer; list-style: none;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11.5px; font-weight: 550; color: var(--ink-2);
+    }
+    details.disc summary::-webkit-details-marker { display: none; }
+    details.disc summary:hover { color: var(--ink-1); }
+    .disc-body { padding-top: 10px; display: flex; flex-direction: column; gap: 8px; }
 
     /* TRENCHES ROWS */
     .art {
-      width: 34px; height: 34px; border-radius: 5px; flex-shrink: 0;
-      background: #060608; border: 1px solid var(--line-2);
+      width: 32px; height: 32px; border-radius: var(--r-ctrl); flex-shrink: 0;
+      background: var(--well); border: 1px solid var(--line-2);
       display: grid; place-items: center; overflow: hidden;
     }
-    .art.lg { width: 48px; height: 48px; border-radius: 6px; }
+    .art.lg { width: 44px; height: 44px; border-radius: var(--r-ctrl); }
     .t-row {
-      padding: 8px 9px; border-bottom: 1px solid var(--line-1); border-left: 2px solid transparent;
-      display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 8px; align-items: center;
-      cursor: pointer; transition: background 0.12s ease;
+      padding: 10px 12px; border-bottom: 1px solid var(--line-1);
+      display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; gap: 9px; align-items: center;
+      cursor: pointer; transition: background 0.1s ease;
     }
     .t-row:last-child { border-bottom: none; }
     .t-row:hover { background: var(--hover); }
-    .t-row.ac-c { border-left-color: var(--cyan); }
-    .t-row.ac-m { border-left-color: var(--mag); }
-    .t-row.ac-g { border-left-color: var(--ok); }
 
-    .pbar { height: 4px; border-radius: 2px; background: rgba(255,255,255,0.08); overflow: hidden; display: flex; }
+    .pbar { height: 3px; background: rgba(255,255,255,0.09); overflow: hidden; display: flex; }
     .pbar-f { height: 100%; background: var(--cyan); }
     .pbar-p { height: 100%; background: var(--mag); }
 
-    /* INPUTS & KV */
+    /* RECESSED HARDWARE INPUTS & KV */
     .field {
-      background: #060608; border: 1px solid var(--line-2); border-radius: 5px; padding: 7px 9px;
-      transition: border-color 0.12s ease;
+      background: var(--well); border: 1px solid var(--line-2); border-radius: var(--r-ctrl);
+      padding: 8px 10px; box-shadow: inset 0 1px 2px rgba(0,0,0,0.55);
+      transition: border-color 0.1s ease;
     }
-    .field:focus-within { border-color: var(--line-4); }
-    .field-t { display: flex; justify-content: space-between; font-size: 10px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--ink-3); margin-bottom: 3px; gap: 6px; }
+    .field:focus-within { border-color: var(--line-3); }
+    .field-t { display: flex; justify-content: space-between; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-3); margin-bottom: 4px; gap: 6px; }
     .field-in { width: 100%; background: transparent; border: none; outline: none; font-size: 13px; color: var(--ink-1); }
     .field-in.big { font-size: 19px; font-weight: 650; }
     .field-sel {
-      width: 100%; height: 30px; padding: 0 8px; border-radius: 4px;
-      background: #060608; border: 1px solid var(--line-2); font-size: 12px; color: var(--ink-1); outline: none;
+      width: 100%; height: 30px; padding: 0 8px; border-radius: var(--r-ctrl);
+      background: var(--well); border: 1px solid var(--line-2); font-size: 12px; color: var(--ink-1); outline: none;
     }
-    .pct-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+    .pct-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
     .pct-b {
-      height: 24px; border-radius: 4px; background: #060608; border: 1px solid var(--line-2);
+      height: 25px; border-radius: var(--r-ctrl); background: var(--well); border: 1px solid var(--line-2);
       font-size: 10.5px; color: var(--ink-2);
     }
     .pct-b:hover { border-color: var(--line-3); color: var(--ink-1); }
     .kv-list { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; }
     .kv { display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--ink-2); }
-    .kv strong { color: var(--ink-1); font-weight: 600; }
+    .kv strong { color: var(--ink-1); font-weight: 550; }
     .code-box {
-      display: block; padding: 6px 8px; border-radius: 4px;
-      background: #040406; border: 1px solid var(--line-2);
-      font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-1); word-break: break-all;
+      display: block; padding: 7px 9px; border-radius: var(--r-ctrl);
+      background: var(--well); border: 1px solid var(--line-1);
+      font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2); word-break: break-all;
     }
     pre.json-pre {
-      padding: 10px 11px; background: #040406; border-radius: 4px; border: 1px solid var(--line-1);
+      flex: 1;
+      padding: 11px 12px; background: var(--well); border-radius: var(--r-ctrl); border: 1px solid var(--line-1);
       font-family: var(--font-mono); font-size: 11px; color: var(--ink-2);
-      overflow-x: auto; max-height: 360px; white-space: pre-wrap; word-break: break-word;
+      overflow-x: auto; max-height: 390px; white-space: pre-wrap; word-break: break-word; line-height: 1.55;
     }
 
     /* TABLES */
-    .tbl-wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+    .tbl-wrap { overflow-x: auto; flex: 1; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th {
-      text-align: left; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
-      color: var(--ink-3); padding: 7px 10px; border-bottom: 1px solid var(--line-1); white-space: nowrap;
-      background: rgba(255,255,255,0.015);
+      text-align: left; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;
+      color: var(--ink-3); padding: 8px 12px; border-bottom: 1px solid var(--line-1); white-space: nowrap;
     }
-    td { padding: 8px 10px; border-bottom: 1px solid var(--line-1); white-space: nowrap; }
+    td { padding: 9px 12px; border-bottom: 1px solid var(--line-1); white-space: nowrap; }
     tr:last-child td { border-bottom: none; }
     tbody tr:hover { background: var(--hover); }
     tbody tr.clickable { cursor: pointer; }
@@ -308,21 +437,21 @@
 
     /* OHLC CHART */
     .chart-tb {
-      padding: 7px 11px; border-bottom: 1px solid var(--line-1);
+      padding: 7px 13px; border-bottom: 1px solid var(--line-1);
       display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
     }
     .ohlc-bar {
-      padding: 5px 11px; font-size: 11px; color: var(--ink-2);
-      display: flex; align-items: center; gap: 11px; flex-wrap: wrap;
-      border-bottom: 1px solid rgba(255,255,255,0.04); background: rgba(0,0,0,0.35);
+      padding: 6px 13px; font-size: 11px; color: var(--ink-3);
+      display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+      border-bottom: 1px solid var(--line-1); background: var(--well);
     }
     .ohlc-bar b { color: var(--ink-1); font-weight: 600; }
-    .chart-stage { position: relative; width: 100%; height: 285px; background: #050507; user-select: none; }
+    .chart-stage { position: relative; width: 100%; height: 280px; background: var(--well); user-select: none; }
     .chart-stage svg { display: block; width: 100%; height: 100%; }
 
     .tape-r {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      padding: 7px 11px; border-bottom: 1px solid var(--line-1); font-size: 11.5px;
+      padding: 8px 12px; border-bottom: 1px solid var(--line-1); font-size: 11.5px;
     }
     .tape-r:last-child { border-bottom: none; }
 
@@ -333,49 +462,35 @@
     .gate-banner.ok { background: var(--ok-soft); border: 1px solid var(--ok-line); color: var(--ok); }
     .gate-banner.warn { background: var(--warn-soft); border: 1px solid var(--warn-line); color: var(--warn); }
 
-    @media (max-width: 980px) {
-      .top-nav { display: none; }
-      .mobile-nav { display: flex; }
-      .topbar { padding: 7px 11px; gap: 6px; }
-      .tb-right { justify-content: flex-start; gap: 5px; }
-      .pill { height: 24px; padding: 0 8px; font-size: 10.5px; }
-      .main { padding: 10px 10px 36px; }
+    @media (max-width: 960px) {
+      .shell { grid-template-columns: 1fr; }
+      .rail { display: none; }
+      .mob-top, .mobile-nav { display: flex; }
+      .main { padding: 14px 12px 44px; }
+      .page-band { height: auto; min-height: 52px; flex-wrap: wrap; }
       .cols-3, .cols-2, .split-70-30, .split-62-38, .split-58-42, .split-swap { grid-template-columns: 1fr; }
-      .kpi-strip { grid-template-columns: repeat(2, 1fr); }
+      .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .kpi-c:nth-child(2) { border-right: none; }
       .kpi-c:nth-child(1), .kpi-c:nth-child(2) { border-bottom: 1px solid var(--line-1); }
+      .mine-pipe { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .mine-pipe-s:nth-child(2) { border-right: none; }
+      .mine-pipe-s:nth-child(1), .mine-pipe-s:nth-child(2) { border-bottom: 1px solid var(--line-1); }
       .hide-sm { display: none; }
     }
   </style>
 </head>
 <body>
-  <!-- TOPBAR -->
-  <header class="topbar">
-    <div class="tb-left">
-      <button class="brand" id="brand-home-btn" title="Back to Trenches">
-        <span class="brand-mark">i0</span>
-        <span class="mono">EYEZERO</span>
-      </button>
-      <nav class="top-nav" id="desktop-nav">
-        <button class="nav-btn active" data-page="explore">Trenches <span class="nav-cnt" id="nav-tok-count">0</span></button>
-        <button class="nav-btn" data-page="token"><span id="nav-token-label">Token</span></button>
-        <button class="nav-btn" data-page="launch">Launch</button>
-        <button class="nav-btn" data-page="swap">Swap BTC <span class="nav-cnt" id="nav-htlc-count">0</span></button>
-        <button class="nav-btn" data-page="wallet">Wallet</button>
-        <button class="nav-btn" data-page="mine">Mining <span class="dot ok" id="mine-nav-dot" hidden></span></button>
-        <button class="nav-btn" data-page="verify">Verify <span class="nav-cnt" id="nav-mempool-count">0</span></button>
-      </nav>
-    </div>
-    <div class="tb-right">
-      <button class="pill" id="sync-pill" title="Open Verify Proofs"><span class="dot warn"></span>Syncing...</button>
-      <div class="pill" id="net-pill"><span class="dot warn"></span>Entmoot connecting...</div>
-      <button class="pill" id="xverse-pill" title="Connect Xverse Bitcoin Wallet (Signet)"><span class="dot"></span>Connect Xverse</button>
-      <select class="signer-sel" id="wallet-select" aria-label="Active Signer"></select>
-      <button class="pill num" id="bal-pill" title="Open Wallet">0.00 I0</button>
+  <!-- MOBILE TOPBAR + HORIZONTAL NAV -->
+  <header class="mob-top">
+    <button class="brand" id="mob-home-btn" title="Back to Trenches">
+      <span class="brand-mark">i0</span>
+      <span class="mono">EYEZERO</span>
+    </button>
+    <div style="display:flex;align-items:center;gap:8px;min-width:0" class="mono">
+      <button class="pill" id="mob-sync-pill" style="font-size:10.5px"><span class="dot warn"></span>Syncing...</button>
+      <button class="pill" id="mob-bal-pill" style="font-size:10.5px;font-weight:650">0.00 I0</button>
     </div>
   </header>
-
-  <!-- MOBILE HORIZONTAL NAV -->
   <nav class="mobile-nav" id="mobile-nav">
     <button class="m-item active" data-page="explore">Trenches</button>
     <button class="m-item" data-page="token">Token</button>
@@ -386,531 +501,632 @@
     <button class="m-item" data-page="verify">Verify</button>
   </nav>
 
-  <main class="main">
-    <div class="msg-banner" id="action-msg" hidden></div>
+  <!-- DESKTOP VIEWFINDER RAIL SHELL -->
+  <div class="shell">
+    <aside class="rail">
+      <div class="rail-top">
+        <button class="brand" id="brand-home-btn" title="Back to Trenches">
+          <span class="brand-mark">i0</span>
+          <span class="mono">EYEZERO</span>
+        </button>
 
-    <!-- ================================================================
-         1. EXPLORE — OPTION A: AXIOM 3-LANE MATRIX + KPI STRIP
-         ================================================================ -->
-    <section id="view-explore" class="col">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="mono" style="font-size:15px;font-weight:700;letter-spacing:-0.01em">TRENCHES</span>
-          <span class="tag" id="chain-mode-chip">Syncing</span>
-          <span class="dim" style="font-size:11.5px" id="chain-mode-sub">Waiting for verified block replay...</span>
+        <!-- LIVE STATUS POD IMMEDIATELY BELOW LOGO -->
+        <div class="rail-pod mono">
+          <button class="rail-pod-btn" id="sync-pill" title="Chain &amp; Mining Status">
+            <span class="dot warn"></span>Syncing...
+          </button>
+          <div class="rail-pod-row">
+            <span class="dim" style="font-size:10px;letter-spacing:0.04em">BALANCE</span>
+            <button class="rail-pod-val" id="bal-pill" title="Open Wallet">0.00 I0</button>
+          </div>
+          <div class="rail-pod-row">
+            <button class="rail-pod-btn" id="xverse-pill" title="Connect Xverse Bitcoin Wallet (Signet)" style="color:var(--ink-2)">
+              <span class="dot"></span>Connect Xverse
+            </button>
+          </div>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-          <button class="btn-ghost" id="explore-swap-btn">SWAP BTC</button>
-          <button class="btn-pri cyan-f" id="explore-launch-btn">+ LAUNCH TOKEN</button>
-        </div>
+
+        <nav class="top-nav" id="desktop-nav">
+          <button class="nav-btn active" data-page="explore">
+            <span class="nav-l"><span class="nav-idx">01</span>Trenches</span>
+            <span class="nav-cnt" id="nav-tok-count">0</span>
+          </button>
+          <button class="nav-btn" data-page="token">
+            <span class="nav-l"><span class="nav-idx">02</span><span id="nav-token-label">Token</span></span>
+          </button>
+          <button class="nav-btn" data-page="launch">
+            <span class="nav-l"><span class="nav-idx">03</span>Launch</span>
+          </button>
+          <button class="nav-btn" data-page="swap">
+            <span class="nav-l"><span class="nav-idx">04</span>Swap BTC</span>
+            <span class="nav-cnt" id="nav-htlc-count">0</span>
+          </button>
+          <button class="nav-btn" data-page="wallet">
+            <span class="nav-l"><span class="nav-idx">05</span>Wallet</span>
+          </button>
+          <button class="nav-btn" data-page="mine">
+            <span class="nav-l"><span class="nav-idx">06</span>Mining</span>
+            <span class="dot ok" id="mine-nav-dot" hidden></span>
+          </button>
+          <button class="nav-btn" data-page="verify">
+            <span class="nav-l"><span class="nav-idx">07</span>Verify</span>
+            <span class="nav-cnt" id="nav-mempool-count">0</span>
+          </button>
+        </nav>
       </div>
 
-      <section class="kpi-strip num" id="explore-kpis"></section>
-
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-          <div class="seg" id="explore-filter">
-            <button class="seg-b active" data-efilter="all">ALL</button>
-            <button class="seg-b" data-efilter="pending">HAS PENDING</button>
-            <button class="seg-b" data-efilter="holdings">MY HOLDINGS</button>
-          </div>
-          <div class="seg num" id="explore-qb-seg" title="Quick-buy preset amount in I0">
-            <button class="seg-b active" data-qb="10">QB 10 I0</button>
-            <button class="seg-b" data-qb="25">25 I0</button>
-            <button class="seg-b" data-qb="50">50 I0</button>
-          </div>
-        </div>
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-          <input class="field-in num" id="explore-search" style="width:190px;height:27px;padding:0 9px;background:#060608;border:1px solid var(--line-2);border-radius:4px;font-size:11.5px" placeholder="Filter ticker or ID..." />
-          <div class="seg" id="explore-view-seg">
-            <button class="seg-b active" data-eview="board">BOARD</button>
-            <button class="seg-b" data-eview="table">TABLE</button>
-          </div>
-        </div>
+      <div class="rail-foot">
+        <div class="rail-pod-sub mono" id="net-pill"><span class="dot warn"></span>Entmoot connecting...</div>
+        <select class="signer-sel mono" id="wallet-select" aria-label="Active Signer"></select>
       </div>
+    </aside>
 
-      <!-- 3-Column Axiom Trenches Board -->
-      <div class="cols-3" id="explore-board">
-        <section class="pane">
-          <div class="pane-h"><span><span class="dot cyan" style="margin-right:6px"></span>NEW LAUNCHES</span><span class="num" id="lane-new-cnt">0</span></div>
-          <div id="lane-new"></div>
-        </section>
-        <section class="pane">
-          <div class="pane-h"><span><span class="dot mag" style="margin-right:6px"></span>PENDING BATCH HEAT</span><span class="mag num" id="lane-heat-cnt">0</span></div>
-          <div id="lane-heat"></div>
-        </section>
-        <section class="pane">
-          <div class="pane-h"><span><span class="dot ok" style="margin-right:6px"></span>TOP LIQUIDITY</span><span class="ok num" id="lane-top-cnt">0</span></div>
-          <div id="lane-top"></div>
-        </section>
-      </div>
+    <div class="stage-wrap">
+      <main class="main">
+        <div class="msg-banner" id="action-msg" hidden></div>
 
-      <!-- Dense Table Mode (toggleable) -->
-      <section class="pane" id="explore-table-wrap" hidden>
-        <div class="tbl-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>TOKEN</th>
-                <th>TREND</th>
-                <th class="r">SPOT (I0)</th>
-                <th class="r hide-sm">PENDING MOVE</th>
-                <th class="r">RESERVE</th>
-                <th class="r hide-sm">YOU HOLD</th>
-                <th class="r">ACTION</th>
-              </tr>
-            </thead>
-            <tbody id="explore-tbody" class="num"></tbody>
-          </table>
-        </div>
-      </section>
-    </section>
-
-    <!-- ================================================================
-         2. TOKEN + OHLC — OPTION A: AXIOM CLASSIC TERMINAL (70/30)
-         ================================================================ -->
-    <section id="view-token" class="col" hidden>
-      <!-- Token Header + On-Chain Metadata Ribbon -->
-      <section class="pane">
-        <div style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-          <div style="display:flex;align-items:center;gap:10px;min-width:0">
-            <button class="btn-ghost" id="token-back-btn">&lt;- TRENCHES</button>
-            <div class="art lg" id="token-art-box"></div>
-            <div style="min-width:0">
-              <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap" id="token-title-row"></div>
-              <div class="mut" style="font-size:11.5px;margin-top:2px" id="token-desc-row"></div>
+        <!-- ================================================================
+             01. EXPLORE — 3-COLUMN AXIOM TRENCHES MATRIX + CUSTOM QB
+             ================================================================ -->
+        <section id="view-explore" class="col">
+          <div class="page-band">
+            <div class="page-band-l">
+              <div class="page-h1"><span>[01] TRENCHES</span><span class="tag" id="chain-mode-chip">Syncing</span></div>
+              <div class="page-sub" id="chain-mode-sub">Waiting for verified block replay...</div>
             </div>
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap" id="token-links-row"></div>
-        </div>
-      </section>
-
-      <section class="kpi-strip num" id="token-kpis"></section>
-
-      <div class="split-70-30">
-        <!-- Left 70%: Interactive OHLC Candlestick / Line / Curve Chart + Bottom Tabs -->
-        <div class="col">
-          <section class="pane">
-            <div class="chart-tb">
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <div class="seg" id="chart-mode-seg">
-                  <button class="seg-b active" data-cmode="candles">CANDLES</button>
-                  <button class="seg-b" data-cmode="line">LINE</button>
-                  <button class="seg-b" data-cmode="curve">CURVE</button>
-                </div>
-                <div class="seg num" id="chart-tf-seg">
-                  <button class="seg-b active" data-ctf="1">1B</button>
-                  <button class="seg-b" data-ctf="3">3B</button>
-                  <button class="seg-b" data-ctf="6">6B</button>
-                </div>
-              </div>
-              <div style="display:flex;align-items:center;gap:6px" class="num">
-                <span class="tag mag" id="token-batch-chip">0 QUEUED · 0% MEV</span>
-              </div>
-            </div>
-            <div class="ohlc-bar num" id="ohlc-readout"></div>
-            <div class="chart-stage">
-              <svg id="ohlc-svg" viewBox="0 0 760 285" preserveAspectRatio="none"></svg>
-            </div>
-          </section>
-
-          <section class="pane">
-            <div class="pane-h">
-              <div class="seg" id="token-bottom-tabs">
-                <button class="seg-b active" data-tbtab="pending">PENDING BATCH <span id="token-pending-count">0</span></button>
-                <button class="seg-b" data-tbtab="blocks">BLOCK HISTORY</button>
-                <button class="seg-b" data-tbtab="prov">PROVENANCE</button>
-              </div>
-              <span class="dim num">UNIFORM CLEARING · 0% MEV</span>
-            </div>
-            <div id="tbtab-pending">
-              <div id="token-pending-list"></div>
-            </div>
-            <div id="tbtab-blocks" hidden>
-              <div class="tbl-wrap">
-                <table class="num">
-                  <thead><tr><th>BLK</th><th class="r">OPEN</th><th class="r">HIGH</th><th class="r">LOW</th><th class="r">CLOSE</th><th class="r">VOL (I0)</th></tr></thead>
-                  <tbody id="token-ohlc-tbody"></tbody>
-                </table>
-              </div>
-              <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;border-top:1px solid var(--line-1)" class="num">
-                <span class="dim" style="font-size:10.5px" id="ohlc-page-info">PAGE 1 / 1</span>
-                <div style="display:flex;gap:6px">
-                  <button class="btn-ghost" id="ohlc-page-prev" style="height:22px;font-size:10px">PREV</button>
-                  <button class="btn-ghost" id="ohlc-page-next" style="height:22px;font-size:10px">NEXT</button>
-                </div>
-              </div>
-            </div>
-            <div id="tbtab-prov" class="pane-b" hidden>
-              <div class="kv-list num" id="token-metrics"></div>
-            </div>
-          </section>
-        </div>
-
-        <!-- Right 30%: Sticky Execution Ticket -->
-        <section class="pane-lit">
-          <div class="pane-h"><span>EXECUTION TICKET</span><span class="cyan num" id="trade-avail-lbl">AVAIL 0.00 I0</span></div>
-          <div class="pane-b" style="display:flex;flex-direction:column;gap:9px">
-            <div style="display:flex;justify-content:space-between;align-items:center">
-              <div class="seg" id="trade-side-seg">
-                <button class="seg-b active" data-side="buy">BUY</button>
-                <button class="seg-b" data-side="sell">SELL</button>
-              </div>
-              <span class="dim num" style="font-size:10.5px" id="trade-fee-lbl">0.5% CR / 0.5% MN</span>
-            </div>
-
-            <div id="trade-buy-pane" style="display:flex;flex-direction:column;gap:8px">
-              <div class="field">
-                <div class="field-t"><span>PAY I0</span><span class="num" id="buy-avail">AVAIL: 0 I0</span></div>
-                <input class="field-in big num" id="buy-amount" type="number" step="any" min="0" value="10" />
-              </div>
-              <div class="pct-row num">
-                <button class="pct-b" data-buy-pct="10">10%</button>
-                <button class="pct-b" data-buy-pct="25">25%</button>
-                <button class="pct-b" data-buy-pct="50">50%</button>
-                <button class="pct-b" data-buy-pct="100">MAX</button>
-              </div>
-              <div class="field">
-                <div class="field-t"><span>MAX SLIPPAGE (%)</span></div>
-                <input class="field-in num" id="buy-slip" type="number" min="0" max="99" value="15" />
-              </div>
-              <div class="field num" style="background:#050507" id="buy-quote"></div>
-              <button class="btn-pri full cyan-f" id="submit-buy">SIGN &amp; PLACE BUY ORDER</button>
-            </div>
-
-            <div id="trade-sell-pane" style="display:flex;flex-direction:column;gap:8px" hidden>
-              <div class="field">
-                <div class="field-t"><span>SELL TOKENS</span><span class="num" id="sell-avail">AVAIL: 0</span></div>
-                <input class="field-in big num" id="sell-amount" type="number" step="any" min="0" value="1000" />
-              </div>
-              <div class="pct-row num">
-                <button class="pct-b" data-sell-pct="25">25%</button>
-                <button class="pct-b" data-sell-pct="50">50%</button>
-                <button class="pct-b" data-sell-pct="75">75%</button>
-                <button class="pct-b" data-sell-pct="100">MAX</button>
-              </div>
-              <div class="field">
-                <div class="field-t"><span>MAX SLIPPAGE (%)</span></div>
-                <input class="field-in num" id="sell-slip" type="number" min="0" max="99" value="15" />
-              </div>
-              <div class="field num" style="background:#050507" id="sell-quote"></div>
-              <button class="btn-pri full bad-f" id="submit-sell">SIGN &amp; PLACE SELL ORDER</button>
-            </div>
-
-            <div style="padding-top:6px;border-top:1px solid var(--line-1)" id="token-curve-progress"></div>
-          </div>
-        </section>
-      </div>
-    </section>
-
-    <!-- ================================================================
-         3. LAUNCH TOKEN — OPTION D: ULTRA-COMPACT SINGLE-CARD DEPLOYER
-         ================================================================ -->
-    <section id="view-launch" class="col" style="align-items:center;padding-top:6px" hidden>
-      <section class="pane-lit" style="width:100%;max-width:590px">
-        <div class="pane-h">
-          <span>DEPLOY BITCOIN TOKEN · FAIR CURVE</span>
-          <span class="num" id="launch-fee-lbl">FEE 10.00 I0 · 0.5% CR FOREVER</span>
-        </div>
-        <div class="pane-b" style="display:flex;flex-direction:column;gap:9px">
-          <div style="display:flex;gap:9px;align-items:center">
-            <div class="art lg" id="launch-art-preview"></div>
-            <div class="field" style="flex:1">
-              <div class="field-t"><span>TICKER (1-12)</span></div>
-              <input class="field-in num" id="launch-ticker" maxlength="12" placeholder="SAT0" value="SAT0" />
-            </div>
-            <div class="field" style="flex:1.5">
-              <div class="field-t"><span>NAME (1-32 ASCII)</span></div>
-              <input class="field-in" id="launch-name" maxlength="32" placeholder="Satoshi Zero" value="Satoshi Zero" />
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <button class="btn-ghost" id="explore-swap-btn">Swap BTC</button>
+              <button class="btn-pri cyan-f" id="explore-launch-btn">+ Launch Token</button>
             </div>
           </div>
 
-          <div class="field">
-            <div class="field-t"><span>DESCRIPTION (OPTIONAL · MAX 160 CHARS)</span><span class="dim num" id="launch-desc-cnt">0 / 160</span></div>
-            <input class="field-in" id="launch-desc" maxlength="160" placeholder="Short plain-text description stored on Bitcoin..." />
-          </div>
+          <section class="kpi-strip num" id="explore-kpis"></section>
 
-          <div class="cols-2">
-            <div class="field">
-              <div class="field-t"><span>WEBSITE (OPTIONAL DOMAIN)</span></div>
-              <input class="field-in num" id="launch-web" maxlength="128" placeholder="example.com" />
-            </div>
-            <div class="field">
-              <div class="field-t"><span>X HANDLE (OPTIONAL)</span></div>
-              <input class="field-in num" id="launch-x" maxlength="16" placeholder="@handle" />
-            </div>
-          </div>
-
-          <div class="field">
-            <div class="field-t"><span>IMAGE INSCRIPTION ID (BLANK = GENESIS)</span><span class="cyan">ON-CHAIN ART</span></div>
-            <input class="field-in num" id="launch-art" placeholder="64-hex...i0 (PNG / WebP / SVG inscription)" />
-          </div>
-
-          <div class="field">
-            <div class="field-t"><span>OPTIONAL INITIAL BUY (I0)</span><span class="dim">0 FOR PURE FAIR LAUNCH</span></div>
-            <input class="field-in big num" id="launch-init" type="number" step="any" min="0" value="0" />
-          </div>
-
-          <div class="field num" style="background:#050507" id="launch-review-box"></div>
-          <button class="btn-pri full cyan-f" id="submit-launch">SIGN &amp; BROADCAST LAUNCH</button>
-        </div>
-      </section>
-    </section>
-
-    <!-- ================================================================
-         4. SWAP BTC — OPTION D UPGRADED: MARKET (BEST PRICE) + LIMIT ORDER
-         ================================================================ -->
-    <section id="view-swap" class="col" hidden>
-      <div class="gate-banner warn num" id="swap-gate-banner"></div>
-
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-        <div class="seg" id="swap-view-tabs">
-          <button class="seg-b active" data-swtab="trade">MARKET / LIMIT SWAP</button>
-          <button class="seg-b" data-swtab="escrows">ACTIVE HTLC ESCROWS <span id="htlc-count-chip">0</span></button>
-        </div>
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-          <button class="btn-ghost" id="swap-xverse-btn" style="height:27px">CONNECT XVERSE (SIGNET)</button>
-          <select class="field-sel" id="htlc-net" style="width:auto;height:27px;font-size:11.5px">
-            <option value="signet">Signet (tb1p...)</option>
-            <option value="regtest">Regtest (bcrt1p...)</option>
-          </select>
-        </div>
-      </div>
-
-      <!-- Tab 1: Simple Market (Best Price) & Limit Order Swap Desk -->
-      <div id="swtab-trade" class="split-swap">
-        <section class="pane-lit">
-          <div class="pane-h">
-            <div class="seg" id="swap-mode-seg">
-              <button class="seg-b active" data-swmode="market">MARKET (BEST PRICE)</button>
-              <button class="seg-b" data-swmode="limit">LIMIT ORDER</button>
-            </div>
-            <span class="tag cyan num" id="swap-net-tag">SIGNET</span>
-          </div>
-          <div class="pane-b" style="display:flex;flex-direction:column;gap:9px">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-              <div class="seg" id="swap-dir-seg">
-                <button class="seg-b active" data-swdir="buy_i0">BTC -&gt; I0 (SWAP IN)</button>
-                <button class="seg-b" data-swdir="sell_i0">I0 -&gt; BTC (SWAP OUT)</button>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <div class="seg" id="explore-filter">
+                <button class="seg-b active" data-efilter="all">All</button>
+                <button class="seg-b" data-efilter="pending">Pending</button>
+                <button class="seg-b" data-efilter="holdings">Holdings</button>
               </div>
-              <span class="dim num" style="font-size:10.5px" id="swap-avail-lbl">AVAIL 0 I0</span>
+              <div class="seg num" id="explore-qb-seg" title="Quick-buy amount in I0 (preset or custom)">
+                <button class="seg-b active" data-qb="10">10 I0</button>
+                <button class="seg-b" data-qb="25">25 I0</button>
+                <button class="seg-b" data-qb="50">50 I0</button>
+                <label class="qb-custom-wrap" id="explore-qb-custom-wrap" title="Custom Quick-Buy amount in I0">
+                  <input class="qb-custom-in" id="explore-qb-custom" type="text" inputmode="decimal" value="10" aria-label="Custom Quick-Buy I0 amount" />
+                  <span class="dim" style="font-size:10px">I0</span>
+                </label>
+              </div>
             </div>
-
-            <div class="field">
-              <div class="field-t"><span id="swap-in-lbl">YOU PAY (BTC)</span><span class="num" id="swap-in-sub">BEST LIVE QUOTE</span></div>
-              <input class="field-in big num" id="swap-amount" type="number" step="any" min="0" value="0.00142" />
-            </div>
-
-            <div class="field" id="swap-limit-rate-wrap" hidden>
-              <div class="field-t"><span>LIMIT PRICE (SATS PER 1 I0)</span><span class="cyan num" id="swap-market-ref">BEST: 1,420 sats</span></div>
-              <input class="field-in big num" id="swap-limit-rate" type="number" step="1" min="1" value="1400" />
-            </div>
-
-            <div class="field" style="background:#050507">
-              <div class="field-t"><span id="swap-out-lbl">YOU RECEIVE (EST. I0)</span><span class="ok num" id="swap-rate-lbl">-</span></div>
-              <div class="num ok" style="font-size:20px;font-weight:700" id="swap-out-val">0.00 I0</div>
-            </div>
-
-            <div class="field num" style="background:#050507" id="swap-quote-summary"></div>
-
-            <!-- Mandatory Secret S recovery backup box shown cleanly only when locking I0 in HTLC -->
-            <div class="field" id="htlc-secret-backup" style="background:#040406" hidden></div>
-
-            <div style="display:flex;gap:6px;flex-wrap:wrap" id="swap-action-bar">
-              <button class="btn-ghost" id="htlc-prep-secret-btn" style="height:35px" hidden>1. BACK UP RECOVERY KEY S</button>
-              <button class="btn-pri full cyan-f" id="swap-submit-btn" style="flex:1">SWAP AT BEST PRICE</button>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <input class="field-in num" id="explore-search" style="width:200px;height:28px;padding:0 10px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);font-size:11.5px" placeholder="Filter ticker or ID..." />
+              <div class="seg" id="explore-view-seg">
+                <button class="seg-b active" data-eview="board">3-Col</button>
+                <button class="seg-b" data-eview="table">Table</button>
+              </div>
             </div>
           </div>
-        </section>
 
-        <!-- Right: Live Signed Entmoot #i0-swap Orderbook -->
-        <div class="col">
-          <section class="pane">
-            <div class="pane-h"><span>LIVE ORDERBOOK (SIGNED ENTMOOT #i0-swap)</span><span class="ok num" id="swap-book-cnt">0 QUOTES</span></div>
+          <!-- 3-Column Axiom Trenches Board -->
+          <div class="cols-3" id="explore-board">
+            <section class="pane">
+              <div class="pane-h"><span style="display:inline-flex;align-items:center;gap:7px"><span class="dot cyan"></span>New Launches</span><span class="num" id="lane-new-cnt">0</span></div>
+              <div id="lane-new" style="flex:1"></div>
+            </section>
+            <section class="pane">
+              <div class="pane-h"><span style="display:inline-flex;align-items:center;gap:7px"><span class="dot mag"></span>Pending Batch Heat</span><span class="mag num" id="lane-heat-cnt">0</span></div>
+              <div id="lane-heat" style="flex:1"></div>
+            </section>
+            <section class="pane">
+              <div class="pane-h"><span style="display:inline-flex;align-items:center;gap:7px"><span class="dot ok"></span>Top Liquidity</span><span class="ok num" id="lane-top-cnt">0</span></div>
+              <div id="lane-top" style="flex:1"></div>
+            </section>
+          </div>
+
+          <!-- Dense Table Mode (toggleable) -->
+          <section class="pane" id="explore-table-wrap" hidden>
             <div class="tbl-wrap">
-              <table class="num">
-                <thead><tr><th>SIDE</th><th class="r">RATE (SATS/I0)</th><th class="r">SIZE (I0)</th><th>MAKER</th><th class="r">ACTION</th></tr></thead>
-                <tbody id="swap-book-tbody"></tbody>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Token</th>
+                    <th>Trend</th>
+                    <th class="r">Spot (I0)</th>
+                    <th class="r hide-sm">Pending Move</th>
+                    <th class="r">Reserve</th>
+                    <th class="r hide-sm">You Hold</th>
+                    <th class="r">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="explore-tbody" class="num"></tbody>
               </table>
             </div>
           </section>
-
-          <section class="pane">
-            <div class="pane-h"><span>SIGNED SWAP FILLS (#i0-swap)</span><span class="mag num" id="swap-fills-cnt">0 FILLS</span></div>
-            <div class="pane-b" id="swap-fills-list" style="display:flex;flex-direction:column;gap:7px"></div>
-          </section>
-
-          <section class="pane">
-            <div class="pane-h"><span>IN-FLIGHT HTLC ESCROWS</span><span class="cyan num" id="swap-escrow-mini-cnt">0 ACTIVE</span></div>
-            <div class="pane-b" id="swap-escrow-preview" style="display:flex;flex-direction:column;gap:8px"></div>
-          </section>
-        </div>
-      </div>
-
-      <!-- Tab 2: Full On-Chain HTLC Escrow Ledger + Advanced Custom Lock -->
-      <div id="swtab-escrows" class="col" hidden>
-        <section class="pane">
-          <div class="pane-h"><span>ON-CHAIN TAPROOT HTLC ESCROWS</span><span class="num dim">FUNDING ADDRESSES UNLOCK ONLY WHEN ACTIVE-BLOCK VERIFIED</span></div>
-          <div class="pane-b" style="display:flex;flex-direction:column;gap:9px" id="htlc-list"></div>
         </section>
 
-        <section class="pane">
-          <div class="pane-h"><span>DIRECT COUNTERPARTY HTLC LOCK (ADVANCED)</span><span class="warn num">2-STEP BACKUP</span></div>
-          <div class="pane-b" style="display:flex;flex-direction:column;gap:8px">
-            <div class="cols-2">
-              <div class="field">
-                <div class="field-t"><span>COUNTERPARTY</span></div>
-                <select class="field-sel" id="htlc-recipient"></select>
-                <input class="field-in num" id="htlc-recipient-custom" placeholder="64-hex BIP-340 x-only pubkey..." hidden />
-              </div>
-              <div class="field">
-                <div class="field-t"><span>AMOUNT TO LOCK (I0)</span></div>
-                <input class="field-in big num" id="htlc-amount" type="number" step="any" min="0" value="25" />
+        <!-- ================================================================
+             02. TOKEN + OHLC — 70/30 EQUAL-HEIGHT TERMINAL
+             ================================================================ -->
+        <section id="view-token" class="col" hidden>
+          <div class="page-band">
+            <div class="page-band-l" style="display:flex;align-items:center;gap:10px;min-width:0">
+              <div class="art" id="token-art-box"></div>
+              <div style="min-width:0">
+                <div class="page-h1" id="token-title-row"><span>[02] TOKEN</span></div>
+                <div class="page-sub" id="token-desc-row">Select a token from Trenches</div>
               </div>
             </div>
-            <div class="field" id="htlc-adv-secret-backup" style="background:#040406" hidden></div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button class="btn-ghost" id="htlc-adv-prep-btn" style="height:31px">1. GENERATE &amp; BACK UP SECRET S</button>
-              <button class="btn-pri" id="submit-htlc" style="height:31px" disabled>2. SIGN &amp; LOCK I0 IN HTLC</button>
-            </div>
-          </div>
-        </section>
-      </div>
-    </section>
-
-    <!-- ================================================================
-         5. WALLET — OPTION D: LEFT POSITIONS TABLE + RIGHT ACTION RAIL
-         ================================================================ -->
-    <section id="view-wallet" class="col" hidden>
-      <section class="pane" id="xverse-wallet-card"></section>
-      <div class="split-62-38">
-        <!-- Left: Positions Table with inline sparklines + Signer Switcher -->
-        <section class="pane">
-          <div class="pane-h">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <span>POSITIONS · <strong class="num" style="color:var(--ink-1)" id="wallet-total-i0">0.00 I0</strong></span>
-            </div>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <select class="signer-sel" id="wallet-select-mobile" aria-label="Active Signer (Wallet)"></select>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap" id="token-links-row"></div>
+              <button class="btn-ghost" id="token-back-btn">← Trenches</button>
             </div>
           </div>
-          <div style="padding:7px 11px;border-bottom:1px solid var(--line-1);background:#050507;font-size:10.5px;word-break:break-all" class="dim num" id="wallet-pk-box">-</div>
-          <div class="tbl-wrap">
-            <table class="num">
-              <thead><tr><th>ASSET</th><th>TREND</th><th class="r">BALANCE</th><th class="r">EST. VALUE (I0)</th><th class="r">ACTION</th></tr></thead>
-              <tbody id="wallet-holdings-tbody"></tbody>
-            </table>
+
+          <section class="kpi-strip num" id="token-kpis"></section>
+
+          <div class="split-70-30">
+            <div class="col" style="height:100%">
+              <section class="pane">
+                <div class="chart-tb">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <div class="seg" id="chart-mode-seg">
+                      <button class="seg-b active" data-cmode="candles">Candles</button>
+                      <button class="seg-b" data-cmode="line">Line</button>
+                      <button class="seg-b" data-cmode="curve">Curve</button>
+                    </div>
+                    <div class="seg num" id="chart-tf-seg">
+                      <button class="seg-b active" data-ctf="1">1B</button>
+                      <button class="seg-b" data-ctf="3">3B</button>
+                      <button class="seg-b" data-ctf="6">6B</button>
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px" class="num">
+                    <span class="tag mag" id="token-batch-chip">0 QUEUED · 0% MEV</span>
+                  </div>
+                </div>
+                <div class="ohlc-bar num" id="ohlc-readout"></div>
+                <div class="chart-stage">
+                  <svg id="ohlc-svg" viewBox="0 0 760 285" preserveAspectRatio="none"></svg>
+                </div>
+              </section>
+
+              <section class="pane" style="flex:1">
+                <div class="pane-h">
+                  <div class="seg" id="token-bottom-tabs">
+                    <button class="seg-b active" data-tbtab="pending">Pending <span id="token-pending-count">0</span></button>
+                    <button class="seg-b" data-tbtab="blocks">Block History</button>
+                    <button class="seg-b" data-tbtab="prov">Provenance</button>
+                  </div>
+                  <span class="dim num hide-sm">UNIFORM CLEARING · 0% MEV</span>
+                </div>
+                <div id="tbtab-pending" style="flex:1">
+                  <div id="token-pending-list"></div>
+                </div>
+                <div id="tbtab-blocks" hidden style="flex:1;display:flex;flex-direction:column">
+                  <div class="tbl-wrap">
+                    <table class="num">
+                      <thead><tr><th>Blk</th><th class="r">Open</th><th class="r">High</th><th class="r">Low</th><th class="r">Close</th><th class="r">Vol (I0)</th></tr></thead>
+                      <tbody id="token-ohlc-tbody"></tbody>
+                    </table>
+                  </div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 12px;border-top:1px solid var(--line-1)" class="num">
+                    <span class="dim" style="font-size:10.5px" id="ohlc-page-info">PAGE 1 / 1</span>
+                    <div style="display:flex;gap:6px">
+                      <button class="btn-ghost" id="ohlc-page-prev" style="height:22px;font-size:10px">Prev</button>
+                      <button class="btn-ghost" id="ohlc-page-next" style="height:22px;font-size:10px">Next</button>
+                    </div>
+                  </div>
+                </div>
+                <div id="tbtab-prov" class="pane-b" hidden>
+                  <div class="kv-list num" id="token-metrics"></div>
+                </div>
+              </section>
+            </div>
+
+            <!-- Right: Execution Ticket -->
+            <section class="pane-lit">
+              <div class="pane-h"><span>Order Ticket</span><span class="cyan num" id="trade-avail-lbl">AVAIL 0.00 I0</span></div>
+              <div class="pane-b">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <div class="seg" id="trade-side-seg" style="flex:1;display:flex">
+                    <button class="seg-b active" data-side="buy" style="flex:1">Buy</button>
+                    <button class="seg-b" data-side="sell" style="flex:1">Sell</button>
+                  </div>
+                  <span class="dim num" style="font-size:10.5px" id="trade-fee-lbl">0.5% CR / 0.5% MN</span>
+                </div>
+
+                <div id="trade-buy-pane" style="display:flex;flex-direction:column;gap:9px;flex:1">
+                  <div class="field">
+                    <div class="field-t"><span>Pay I0</span><span class="num" id="buy-avail">AVAIL: 0 I0</span></div>
+                    <input class="field-in big num" id="buy-amount" type="number" step="any" min="0" value="10" />
+                  </div>
+                  <div class="pct-row num">
+                    <button class="pct-b" data-buy-pct="10">10%</button>
+                    <button class="pct-b" data-buy-pct="25">25%</button>
+                    <button class="pct-b" data-buy-pct="50">50%</button>
+                    <button class="pct-b" data-buy-pct="100">Max</button>
+                  </div>
+                  <div class="field num" id="buy-quote"></div>
+                  <details class="disc">
+                    <summary><span>Slippage settings</span><span class="dim num">15%</span></summary>
+                    <div class="disc-body">
+                      <div class="field">
+                        <div class="field-t"><span>Max Slippage (%)</span></div>
+                        <input class="field-in num" id="buy-slip" type="number" min="0" max="99" value="15" />
+                      </div>
+                    </div>
+                  </details>
+                  <button class="btn-pri full cyan-f" id="submit-buy">Sign &amp; Place Buy Order</button>
+                </div>
+
+                <div id="trade-sell-pane" style="display:flex;flex-direction:column;gap:9px;flex:1" hidden>
+                  <div class="field">
+                    <div class="field-t"><span>Sell Tokens</span><span class="num" id="sell-avail">AVAIL: 0</span></div>
+                    <input class="field-in big num" id="sell-amount" type="number" step="any" min="0" value="1000" />
+                  </div>
+                  <div class="pct-row num">
+                    <button class="pct-b" data-sell-pct="25">25%</button>
+                    <button class="pct-b" data-sell-pct="50">50%</button>
+                    <button class="pct-b" data-sell-pct="75">75%</button>
+                    <button class="pct-b" data-sell-pct="100">Max</button>
+                  </div>
+                  <div class="field num" id="sell-quote"></div>
+                  <details class="disc">
+                    <summary><span>Slippage settings</span><span class="dim num">15%</span></summary>
+                    <div class="disc-body">
+                      <div class="field">
+                        <div class="field-t"><span>Max Slippage (%)</span></div>
+                        <input class="field-in num" id="sell-slip" type="number" min="0" max="99" value="15" />
+                      </div>
+                    </div>
+                  </details>
+                  <button class="btn-pri full bad-f" id="submit-sell">Sign &amp; Place Sell Order</button>
+                </div>
+
+                <div style="padding-top:8px;border-top:1px solid var(--line-1)" id="token-curve-progress"></div>
+              </div>
+            </section>
           </div>
         </section>
 
-        <!-- Right: Tabbed Action Rail (TRANSFER | RBF ORDERS | KEYS | SWAPS) -->
-        <section class="pane-lit">
-          <div class="pane-h">
-            <div class="seg" id="wallet-tabs">
-              <button class="seg-b active" data-wtab="transfer">TRANSFER</button>
-              <button class="seg-b" data-wtab="orders">RBF <span id="mempool-count">0</span></button>
-              <button class="seg-b" data-wtab="keys">KEYS</button>
-              <button class="seg-b" data-wtab="swaps">SWAPS</button>
+        <!-- ================================================================
+             03. LAUNCH TOKEN — SAME 1180PX WIDTH, 2 EQUAL-HEIGHT PANELS
+             ================================================================ -->
+        <section id="view-launch" class="col" hidden>
+          <div class="page-band">
+            <div class="page-band-l">
+              <div class="page-h1">[03] LAUNCH TOKEN</div>
+              <div class="page-sub">Deploy a fair bonding curve directly on Bitcoin. No premine, no insider allocation.</div>
+            </div>
+            <span class="dim num" id="launch-fee-lbl">FEE 10.00 I0 · 0.5% CR FOREVER</span>
+          </div>
+
+          <div class="split-62-38">
+            <section class="pane-lit">
+              <div class="pane-h"><span>Token Parameters</span><span class="dim num">FAIR CURVE</span></div>
+              <div class="pane-b">
+                <div class="cols-2">
+                  <div class="field">
+                    <div class="field-t"><span>Ticker (1-12)</span></div>
+                    <input class="field-in num" id="launch-ticker" maxlength="12" placeholder="SAT0" value="SAT0" />
+                  </div>
+                  <div class="field">
+                    <div class="field-t"><span>Name (1-32 ASCII)</span></div>
+                    <input class="field-in" id="launch-name" maxlength="32" placeholder="Satoshi Zero" value="Satoshi Zero" />
+                  </div>
+                </div>
+
+                <div class="field">
+                  <div class="field-t"><span>Description (optional · max 160)</span><span class="dim num" id="launch-desc-cnt">0 / 160</span></div>
+                  <input class="field-in" id="launch-desc" maxlength="160" placeholder="Short plain-text description stored on Bitcoin..." />
+                </div>
+
+                <div class="field">
+                  <div class="field-t"><span>Optional Initial Buy (I0)</span><span class="dim">0 for pure fair launch</span></div>
+                  <input class="field-in big num" id="launch-init" type="number" step="any" min="0" value="0" />
+                </div>
+
+                <details class="disc">
+                  <summary><span>Optional links &amp; on-chain art inscription</span><span class="dim num">▾</span></summary>
+                  <div class="disc-body">
+                    <div class="cols-2">
+                      <div class="field">
+                        <div class="field-t"><span>Website (optional domain)</span></div>
+                        <input class="field-in num" id="launch-web" maxlength="128" placeholder="example.com" />
+                      </div>
+                      <div class="field">
+                        <div class="field-t"><span>X Handle (optional)</span></div>
+                        <input class="field-in num" id="launch-x" maxlength="16" placeholder="@handle" />
+                      </div>
+                    </div>
+                    <div class="field">
+                      <div class="field-t"><span>Image Inscription ID (blank = deterministic SVG)</span><span class="cyan">ON-CHAIN ART</span></div>
+                      <input class="field-in num" id="launch-art" placeholder="64-hex...i0 (PNG / WebP / SVG inscription)" />
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </section>
+
+            <section class="pane">
+              <div class="pane-h"><span>Preview &amp; Deployment Spec</span><span class="dim num">TRENCHES COL 1</span></div>
+              <div class="pane-b">
+                <div style="display:flex;align-items:center;gap:12px;padding:10px;border:1px solid var(--line-1);background:var(--well)">
+                  <div class="art lg" id="launch-art-preview"></div>
+                  <div class="dim" style="font-size:11.5px">On-chain SVG or custom inscription preview shown in Trenches.</div>
+                </div>
+                <div class="field num" id="launch-review-box" style="flex:1"></div>
+                <button class="btn-pri full cyan-f" id="submit-launch" style="margin-top:auto">Sign &amp; Broadcast Launch</button>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             04. SWAP BTC — EQUAL-HEIGHT ATOMIC HTLC SWAP DESK
+             ================================================================ -->
+        <section id="view-swap" class="col" hidden>
+          <div class="page-band">
+            <div class="page-band-l">
+              <div class="page-h1">[04] SWAP BTC ↔ I0</div>
+              <div class="page-sub">Trustless Taproot HTLC atomic swaps. Zero custodian, zero wrapped bridge.</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <div class="seg" id="swap-view-tabs">
+                <button class="seg-b active" data-swtab="trade">Swap Desk</button>
+                <button class="seg-b" data-swtab="escrows">Escrows <span id="htlc-count-chip">0</span></button>
+              </div>
+              <button class="btn-ghost" id="swap-xverse-btn">Connect Xverse</button>
+              <select class="field-sel" id="htlc-net" style="width:auto;height:28px;font-size:11px">
+                <option value="signet">Signet (tb1p...)</option>
+                <option value="regtest">Regtest (bcrt1p...)</option>
+              </select>
             </div>
           </div>
 
-          <div id="wtab-transfer" class="pane-b" style="display:flex;flex-direction:column;gap:8px">
-            <div class="field">
-              <div class="field-t"><span>RECIPIENT X-ONLY PUBKEY (64-HEX)</span></div>
-              <input class="field-in num" id="transfer-to" placeholder="64 lowercase hex chars..." />
+          <div class="gate-banner warn num" id="swap-gate-banner"></div>
+
+          <div id="swtab-trade" class="split-swap">
+            <section class="pane-lit">
+              <div class="pane-h">
+                <div class="seg" id="swap-mode-seg">
+                  <button class="seg-b active" data-swmode="market">Market</button>
+                  <button class="seg-b" data-swmode="limit">Limit</button>
+                </div>
+                <span class="tag cyan num" id="swap-net-tag">SIGNET</span>
+              </div>
+              <div class="pane-b">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                  <div class="seg" id="swap-dir-seg" style="flex:1;display:flex">
+                    <button class="seg-b active" data-swdir="buy_i0" style="flex:1">BTC → I0</button>
+                    <button class="seg-b" data-swdir="sell_i0" style="flex:1">I0 → BTC</button>
+                  </div>
+                  <span class="dim num" style="font-size:10.5px" id="swap-avail-lbl">AVAIL 0 I0</span>
+                </div>
+
+                <div class="field">
+                  <div class="field-t"><span id="swap-in-lbl">You Pay (BTC)</span><span class="num" id="swap-in-sub">BEST LIVE QUOTE</span></div>
+                  <input class="field-in big num" id="swap-amount" type="number" step="any" min="0" value="0.00142" />
+                </div>
+
+                <div class="field" id="swap-limit-rate-wrap" hidden>
+                  <div class="field-t"><span>Limit Price (sats per 1 I0)</span><span class="cyan num" id="swap-market-ref">BEST: 1,420 sats</span></div>
+                  <input class="field-in big num" id="swap-limit-rate" type="number" step="1" min="1" value="1400" />
+                </div>
+
+                <div class="field">
+                  <div class="field-t"><span id="swap-out-lbl">You Receive (est. I0)</span><span class="ok num" id="swap-rate-lbl">-</span></div>
+                  <div class="num ok" style="font-size:20px;font-weight:700" id="swap-out-val">0.00 I0</div>
+                </div>
+
+                <div class="field num" id="swap-quote-summary"></div>
+                <div class="field" id="htlc-secret-backup" hidden></div>
+
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto" id="swap-action-bar">
+                  <button class="btn-ghost" id="htlc-prep-secret-btn" style="height:36px" hidden>1. Back Up Recovery Key S</button>
+                  <button class="btn-pri full cyan-f" id="swap-submit-btn" style="flex:1">Swap at Best Price</button>
+                </div>
+              </div>
+            </section>
+
+            <div class="col" style="height:100%">
+              <section class="pane" style="flex:1">
+                <div class="pane-h"><span>Live Orderbook (#i0-swap)</span><span class="ok num" id="swap-book-cnt">0 QUOTES</span></div>
+                <div class="tbl-wrap">
+                  <table class="num">
+                    <thead><tr><th>Side</th><th class="r">Rate (sats/I0)</th><th class="r">Size (I0)</th><th class="hide-sm">Maker</th><th class="r">Action</th></tr></thead>
+                    <tbody id="swap-book-tbody"></tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="pane">
+                <div class="pane-h"><span>Signed Swap Fills</span><span class="mag num" id="swap-fills-cnt">0 FILLS</span></div>
+                <div class="pane-b" id="swap-fills-list"></div>
+              </section>
+
+              <section class="pane">
+                <div class="pane-h"><span>In-Flight HTLC Escrows</span><span class="cyan num" id="swap-escrow-mini-cnt">0 ACTIVE</span></div>
+                <div class="pane-b" id="swap-escrow-preview"></div>
+              </section>
             </div>
-            <div class="field">
-              <div class="field-t"><span>AMOUNT (I0)</span></div>
-              <input class="field-in big num" id="transfer-amount" type="number" step="any" min="0" value="10" />
-            </div>
-            <button class="btn-pri full cyan-f" id="submit-transfer">SIGN &amp; SEND TRANSFER</button>
           </div>
 
-          <div id="wtab-orders" hidden>
-            <div id="mempool-list"></div>
+          <div id="swtab-escrows" class="col" hidden>
+            <section class="pane">
+              <div class="pane-h"><span>On-Chain Taproot HTLC Escrows</span><span class="num dim">ACTIVE-BLOCK VERIFIED</span></div>
+              <div class="pane-b" id="htlc-list"></div>
+            </section>
+
+            <section class="pane">
+              <div class="pane-h"><span>Direct Counterparty HTLC Lock (Advanced)</span><span class="warn num">2-STEP BACKUP</span></div>
+              <div class="pane-b">
+                <div class="cols-2">
+                  <div class="field">
+                    <div class="field-t"><span>Counterparty</span></div>
+                    <select class="field-sel" id="htlc-recipient"></select>
+                    <input class="field-in num" id="htlc-recipient-custom" placeholder="64-hex BIP-340 x-only pubkey..." hidden />
+                  </div>
+                  <div class="field">
+                    <div class="field-t"><span>Amount to Lock (I0)</span></div>
+                    <input class="field-in big num" id="htlc-amount" type="number" step="any" min="0" value="25" />
+                  </div>
+                </div>
+                <div class="field" id="htlc-adv-secret-backup" hidden></div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="btn-ghost" id="htlc-adv-prep-btn" style="height:31px">1. Generate &amp; Back Up Secret S</button>
+                  <button class="btn-pri" id="submit-htlc" style="height:31px" disabled>2. Sign &amp; Lock I0 in HTLC</button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             05. WALLET — LOCKED 62/38 SPLIT (0PX SHIFT ACROSS ALL 4 TABS)
+             ================================================================ -->
+        <section id="view-wallet" class="col" hidden>
+          <div class="page-band">
+            <div class="page-band-l">
+              <div class="page-h1">[05] WALLET</div>
+              <div class="page-sub">BIP-340 EyeZero custody, token balances, and Xverse Bitcoin Signet connection.</div>
+            </div>
+            <select class="signer-sel mono" id="wallet-select-mobile" style="width:auto;min-width:170px" aria-label="Active Signer (Wallet)"></select>
           </div>
 
-          <div id="wtab-keys" class="pane-b" style="display:flex;flex-direction:column;gap:9px" hidden>
-            <div class="dim" style="font-size:11px">BIP-340 session key lives strictly in memory — never written to disk or sent over the network.</div>
+          <section class="pane" id="xverse-wallet-card"></section>
+
+          <div class="split-62-38">
+            <section class="pane" id="wallet-pos-card">
+              <div class="pane-h">
+                <span>Positions · <strong class="num" style="color:var(--ink-1)" id="wallet-total-i0">0.00 I0</strong></span>
+                <span class="dim num" style="font-size:10.5px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" id="wallet-pk-box">-</span>
+              </div>
+              <div class="tbl-wrap">
+                <table class="num">
+                  <thead><tr><th>Asset</th><th class="hide-sm">Trend</th><th class="r">Balance</th><th class="r">Est. Value (I0)</th><th class="r">Action</th></tr></thead>
+                  <tbody id="wallet-holdings-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="pane-lit" id="wallet-rail-card">
+              <div class="pane-h">
+                <div class="seg" id="wallet-tabs">
+                  <button class="seg-b active" data-wtab="transfer">Send</button>
+                  <button class="seg-b" data-wtab="orders">RBF <span id="mempool-count">0</span></button>
+                  <button class="seg-b" data-wtab="keys">Keys</button>
+                  <button class="seg-b" data-wtab="swaps">Swaps</button>
+                </div>
+              </div>
+
+              <div id="wtab-transfer" class="pane-b rail-steady">
+                <div class="field">
+                  <div class="field-t"><span>Recipient X-Only Pubkey (64-hex)</span></div>
+                  <input class="field-in num" id="transfer-to" placeholder="64 lowercase hex chars..." />
+                </div>
+                <div class="field">
+                  <div class="field-t"><span>Amount (I0)</span></div>
+                  <input class="field-in big num" id="transfer-amount" type="number" step="any" min="0" value="10" />
+                </div>
+                <button class="btn-pri full cyan-f" id="submit-transfer" style="margin-top:auto">Sign &amp; Send Transfer</button>
+              </div>
+
+              <div id="wtab-orders" class="pane-b rail-steady" hidden>
+                <div id="mempool-list"></div>
+              </div>
+
+              <div id="wtab-keys" class="pane-b rail-steady" hidden>
+                <div class="dim" style="font-size:11.5px">BIP-340 session key lives strictly in memory — never written to disk or sent over the network.</div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button class="btn-ghost" id="wallet-reveal-btn">Reveal Hex</button>
+                  <button class="btn-ghost" id="wallet-new-btn">New Key</button>
+                  <button class="btn-ghost" id="wallet-faucet-btn">Demo Faucet (+100 I0)</button>
+                </div>
+                <span class="code-box" id="wallet-sk-box" hidden></span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto">
+                  <input class="field-in num" id="wallet-import-sk" style="flex:1;min-width:150px;height:28px;padding:0 8px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);font-size:11px" placeholder="Import 64-hex private key..." />
+                  <button class="btn-pri" id="wallet-import-btn" style="height:28px">Import</button>
+                </div>
+              </div>
+
+              <div id="wtab-swaps" class="pane-b rail-steady" hidden>
+                <div id="wallet-swaps-summary" class="kv-list num"></div>
+                <button class="btn-pri full" id="wtab-open-swap" style="margin-top:auto">Open Swap Desk →</button>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             06. MINING — DEDICATED HANDS-FREE & XVERSE MINER (EQUAL HEIGHT!)
+             ================================================================ -->
+        <section id="view-mine" class="col" hidden>
+          <div class="page-band">
+            <div class="page-band-l">
+              <div class="page-h1">[06] MINING</div>
+              <div class="page-sub">Earn I0 per block directly in your browser. Zero Bitcoin node required.</div>
+            </div>
+            <span class="dim num">HANDS-FREE FUEL OR 1-BLOCK XVERSE</span>
+          </div>
+
+          <section class="kpi-strip num" id="mine-kpis"></section>
+          <section class="pane-lit" id="mine-control-card"></section>
+          <div class="split-58-42" id="mine-bottom-grid">
+            <section class="pane" id="mine-fuel-card"></section>
+            <section class="pane" id="mine-log-card"></section>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             07. VERIFY PROOFS — EQUAL-HEIGHT 58/42 AUDIT INSPECTOR
+             ================================================================ -->
+        <section id="view-verify" class="col" hidden>
+          <div class="page-band">
+            <div class="page-band-l">
+              <div class="page-h1"><span>[07] VERIFY PROOFS</span><span class="tag" id="verify-status-chip">Checking</span></div>
+              <div class="page-sub num" id="tip-pill">Waiting for tip...</div>
+            </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="btn-ghost" id="wallet-reveal-btn">REVEAL HEX</button>
-              <button class="btn-ghost" id="wallet-new-btn">NEW KEY</button>
-              <button class="btn-ghost" id="wallet-faucet-btn">DEMO FAUCET (+100 I0)</button>
-            </div>
-            <span class="code-box" id="wallet-sk-box" hidden></span>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <input class="field-in num" id="wallet-import-sk" style="flex:1;min-width:170px;height:28px;padding:0 8px;background:#060608;border:1px solid var(--line-2);border-radius:4px;font-size:11px" placeholder="Import 64-hex BIP-340 private key..." />
-              <button class="btn-pri" id="wallet-import-btn" style="height:28px">IMPORT</button>
+              <button class="btn-pri cyan-f" id="mev-test-btn">Run Zero-MEV Proof</button>
+              <button class="btn-pri ok-f" id="signet-mine-btn" hidden>Mine Signet Block</button>
+              <button class="btn-ghost" id="mine-btn">Simulate Local Block</button>
             </div>
           </div>
 
-          <div id="wtab-swaps" class="pane-b" style="display:flex;flex-direction:column;gap:8px" hidden>
-            <div id="wallet-swaps-summary" class="kv-list num"></div>
-            <button class="btn-pri full" id="wtab-open-swap">OPEN SWAP DESK -&gt;</button>
+          <section class="kpi-strip num" id="verify-kpis"></section>
+          <div class="msg-banner ok-b" id="mev-result" hidden></div>
+          <section class="pane" id="signet-miner-card" hidden></section>
+
+          <div class="split-58-42">
+            <section class="pane">
+              <div class="pane-h"><span>Verified Block History</span><span class="num" id="verify-blk-cnt">0 BLOCKS</span></div>
+              <div class="tbl-wrap">
+                <table class="num">
+                  <thead><tr><th>H</th><th>Block ID</th><th class="r">BTC</th><th class="r">Txs</th><th class="r">Status</th></tr></thead>
+                  <tbody id="block-list"></tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="pane" id="block-json-card">
+              <div class="pane-h">
+                <span id="block-json-title">Block Inspector</span>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <button class="btn-ghost" id="inspect-genesis-btn" style="height:22px;padding:0 7px;font-size:10px">Genesis Spec</button>
+                  <span class="ok num">JSON</span>
+                </div>
+              </div>
+              <div class="pane-b">
+                <pre class="json-pre" id="block-json">Click any block row to inspect its exact signed JSON, stateRoot, and diffs.</pre>
+              </div>
+            </section>
           </div>
         </section>
-      </div>
-    </section>
-
-    <!-- ================================================================
-         6. MINING — DEDICATED HANDS-FREE & XVERSE BROWSER MINER
-         ================================================================ -->
-    <section id="view-mine" class="col" hidden>
-      <section class="kpi-strip num" id="mine-kpis"></section>
-      <section class="pane-lit" id="mine-control-card"></section>
-      <div class="split-58-42">
-        <section class="pane" id="mine-fuel-card"></section>
-        <section class="pane" id="mine-log-card"></section>
-      </div>
-    </section>
-
-    <!-- ================================================================
-         7. VERIFY PROOFS — OPTION A: TELEMETRY + SPLIT TABLE & JSON
-         ================================================================ -->
-    <section id="view-verify" class="col" hidden>
-      <section class="kpi-strip num" id="verify-kpis"></section>
-
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="tag" id="verify-status-chip">Checking</span>
-          <span class="dim num" style="font-size:11.5px" id="tip-pill">Waiting for tip...</span>
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button class="btn-pri cyan-f" id="mev-test-btn">RUN ZERO-MEV SHUFFLE PROOF</button>
-          <button class="btn-pri ok-f" id="signet-mine-btn" hidden>MINE SIGNET BLOCK (XVERSE)</button>
-          <button class="btn-ghost" id="mine-btn">SIMULATE LOCAL BLOCK (SANDBOX)</button>
-        </div>
-      </div>
-
-      <div class="msg-banner ok-b" id="mev-result" hidden></div>
-      <section class="pane" id="signet-miner-card" hidden></section>
-
-      <div class="split-58-42">
-        <section class="pane">
-          <div class="pane-h"><span>VERIFIED BLOCK HISTORY</span><span class="num" id="verify-blk-cnt">0 BLOCKS</span></div>
-          <div class="tbl-wrap">
-            <table class="num">
-              <thead><tr><th>H</th><th>BLOCK ID</th><th class="r">BTC</th><th class="r">TXS</th><th class="r">STATUS</th></tr></thead>
-              <tbody id="block-list"></tbody>
-            </table>
-          </div>
-        </section>
-
-        <section class="pane" id="block-json-card">
-          <div class="pane-h">
-            <span id="block-json-title">BLOCK INSPECTOR</span>
-            <div style="display:flex;align-items:center;gap:6px">
-              <button class="btn-ghost" id="inspect-genesis-btn" style="height:22px;padding:0 7px;font-size:10px">GENESIS SPEC</button>
-              <span class="ok num">JSON</span>
-            </div>
-          </div>
-          <div class="pane-b">
-            <pre class="json-pre" id="block-json">Click any block row to inspect its exact signed JSON, stateRoot, and diffs.</pre>
-          </div>
-        </section>
-      </div>
-    </section>
-  </main>
+      </main>
+    </div>
+  </div>
 
   <script id="eyezero-boot" type="application/json">{"network":"demo","demoMode":true,"genesisId":null,"initialTipId":null,"trustedCheckpoint":null,"tipConfigPath":"/content/local:blocks/tip.json","entmootConfigPath":"/content/local:entmoot-config.json"}</script>
   <script type="module">
@@ -1098,6 +1314,10 @@
     function setPill(id, dotClass, text) {
       const node = $(id);
       if (node) node.replaceChildren(el('span', { class: `dot ${dotClass}` }), text);
+      if (id === 'sync-pill') {
+        const mob = $('mob-sync-pill');
+        if (mob) mob.replaceChildren(el('span', { class: `dot ${dotClass}` }), text);
+      }
     }
 
     function showMsg(elId, text, kind = '') {
@@ -1737,7 +1957,11 @@
 
     function updateSyncPill() {
       if (!ordState) return;
-      if (isSimulatedView()) setPill('sync-pill', 'warn', `DEMO · ${ordState.height} BLK (UNVERIFIED)`);
+      if (typeof signetMinerState !== 'undefined' && (signetMinerState.loopRunning || signetMinerState.busy)) {
+        setPill('sync-pill', 'ok', `MINING #${ordState.height + 1} · BLK #${ordState.height}`);
+        return;
+      }
+      if (isSimulatedView()) setPill('sync-pill', 'warn', `DEMO · ${ordState.height} BLK`);
       else if (ordConfirmationVerified) setPill('sync-pill', 'ok', `BLK #${ordState.height} · MERKLE OK`);
       else setPill('sync-pill', 'warn', `UNVERIFIED · ${ordState.height} BLK`);
     }
@@ -4681,12 +4905,39 @@
           el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, modeSeg, feeSeg),
           el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, ...primaryBtns),
         ),
+      ];
+      // 4-step live pipeline so miner progress (Fuel -> PoW -> Bitcoin Block -> Reward) is unmistakable
+      const ph = signetMinerState.phase;
+      const fuelReady = signetMinerState.mode === 'xverse' ? Boolean(xverseState.connected) : Boolean(fw && fw.totalSats >= 2000);
+      const powDone = ['broadcasting', 'waiting_confirm', 'confirmed', 'manual_push'].includes(ph);
+      const powNow = ['preparing', 'funding_commit', 'grinding'].includes(ph);
+      const btcDone = ph === 'confirmed';
+      const btcNow = ['broadcasting', 'waiting_confirm', 'manual_push'].includes(ph);
+      ctrlBody.push(
+        el('div', { class: 'mine-pipe num' },
+          el('div', { class: `mine-pipe-s ${fuelReady ? 'done' : (ph === 'needs_fuel' ? 'now' : '')}` },
+            el('div', { class: 'mine-pipe-k' }, '1 · Fuel'),
+            el('div', { class: 'mine-pipe-v' }, signetMinerState.mode === 'xverse' ? (xverseState.connected ? 'Xverse ready' : 'Connect Xverse') : (fw ? `${fw.totalSats.toLocaleString()} sats` : 'Signet only')),
+          ),
+          el('div', { class: `mine-pipe-s ${powDone ? 'done' : (powNow ? 'now' : '')}` },
+            el('div', { class: 'mine-pipe-k' }, '2 · PoW'),
+            el('div', { class: 'mine-pipe-v' }, powNow ? (ph === 'grinding' ? `${signetMinerState.hashrate.toLocaleString()} H/s` : st.text) : (powDone ? `${signetMinerState.hashes.toLocaleString()} H` : 'Ready')),
+          ),
+          el('div', { class: `mine-pipe-s ${btcDone ? 'done' : (btcNow ? 'now' : '')}` },
+            el('div', { class: 'mine-pipe-k' }, '3 · BTC Block'),
+            el('div', { class: 'mine-pipe-v' }, btcDone ? `#${signetMinerState.confirmedBtcHeight} OK` : (btcNow ? 'In mempool · waiting' : '—')),
+          ),
+          el('div', { class: `mine-pipe-s ${btcDone ? 'done' : ''}` },
+            el('div', { class: 'mine-pipe-k' }, '4 · Reward'),
+            el('div', { class: 'mine-pipe-v' }, btcDone ? `+${fmtI0(curReward)} I0 paid` : `+${fmtI0(curReward)} I0`),
+          ),
+        ),
         el('div', { class: 'dim', style: 'font-size:11.5px' },
           signetMinerState.mode === 'fuel'
-            ? 'Hands-Free Mode: fund your in-browser Signet Fuel Wallet once from Xverse, then click START MINING. Your browser automatically mines each Signet block with zero popups until you click STOP MINING. Keep this tab open while mining.'
+            ? 'Hands-Free Mode: fund your Signet Fuel Wallet once from Xverse, then click START MINING. Your browser mines blocks automatically with zero popups while this tab stays open.'
             : '1-Block Xverse Mode: mines one EyeZero block immediately using a single Xverse Signet payment approval. Commit propagation and reveal broadcast retry automatically.',
         ),
-      ];
+      );
       if (!elig.ok && elig.reason) {
         ctrlBody.push(el('div', { class: 'warn num', style: 'font-size:11px' }, elig.reason));
       }
@@ -4752,50 +5003,76 @@
         el('div', { class: 'pane-b', style: 'display:flex;flex-direction:column;gap:10px' }, ...ctrlBody),
       );
 
-      // 3. Signet Fuel Wallet Card
+      // 3. Signet Fuel Wallet Card (Primary Top-Up Up Front, Keys & Withdraw Details in Disclosure)
       const fuelBody = [];
       if (!fw) {
         fuelBody.push(el('div', { class: 'dim', style: 'font-size:11.5px' }, 'Signet Fuel Wallet is available on live Bitcoin Signet builds (demo mode runs offline).'));
       } else {
+        const withdrawInput = el('input', {
+          class: 'field-in num',
+          type: 'text',
+          value: fw.withdrawDestInput || '',
+          placeholder: 'Optional Signet tb1... withdraw address (blank = Xverse)',
+          style: 'height:26px;font-size:10.5px;flex:1;min-width:160px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 8px',
+          oninput: (e) => { fw.withdrawDestInput = e.target.value; },
+        });
         fuelBody.push(
+          el('div', { class: 'dim', style: 'font-size:11.5px' }, 'Small Signet BTC balance that pays commit fees automatically so Xverse never pops up mid-session.'),
+          el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' },
+            ...[10_000, 25_000, 50_000].map((amt, i) => el('button', {
+              class: i === 0 ? 'btn-pri ok-f' : 'btn-ghost',
+              style: 'height:28px;font-size:11px',
+              disabled: fw.busy || xverseState.busy,
+              onclick: () => fundFuelWalletFromXverse(amt),
+            }, `+${(amt / 1000).toLocaleString()}k sats`)),
+            el('button', {
+              class: 'btn-ghost',
+              style: 'height:28px;font-size:11px',
+              disabled: signetMinerState.loopRunning || signetMinerState.busy || fw.busy || fw.totalSats < 1000,
+              onclick: () => withdrawFuelWalletTo(fw.withdrawDestInput),
+            }, 'Withdraw All'),
+            el('button', { class: 'btn-ghost', style: 'height:28px;font-size:11px', disabled: fw.loading, onclick: () => refreshFuelWalletUtxos() }, fw.loading ? 'Refreshing...' : 'Refresh'),
+          ),
+        );
+        if (fw.ambiguousSpends.length > 0) {
+          fuelBody.push(el('div', { class: 'warn num', style: 'font-size:10.5px' }, `${fw.ambiguousSpends.length} prior Fuel tx(s) awaiting relay reconciliation; inputs are reserved to prevent double-spends.`));
+        }
+        if (fw.lastError) {
+          fuelBody.push(el('div', { class: 'bad num', style: 'font-size:10.5px' }, `UTXO check error: ${fw.lastError}`));
+        }
+        const advBody = [
           el('div', { class: 'kv-list num', style: 'font-size:11px' },
-            el('div', { class: 'kv' },
-              el('span', null, 'FUEL ADDRESS (SIGNET P2TR)'),
-              el('strong', { class: 'cyan' }, fw.address),
-            ),
-            el('div', { class: 'kv' },
-              el('span', null, 'INSCRIPTION VAULT (SEPARATE)'),
-              el('strong', { class: 'dim' }, fw.inscriptionAddress),
-            ),
-            el('div', { class: 'kv' },
-              el('span', null, 'SPENDABLE FUEL'),
-              el('strong', { class: fw.totalSats >= 2000 ? 'ok' : 'warn' }, `${fw.totalSats.toLocaleString()} sats (${fw.utxos.length} UTXO${fw.utxos.length === 1 ? '' : 's'})`),
-            ),
+            el('div', { class: 'kv' }, el('span', null, 'FUEL ADDRESS (P2TR)'), el('strong', { class: 'cyan' }, fw.address)),
+            el('div', { class: 'kv' }, el('span', null, 'INSCRIPTION VAULT'), el('strong', { class: 'dim' }, fw.inscriptionAddress)),
+            el('div', { class: 'kv' }, el('span', null, 'SPENDABLE FUEL'), el('strong', { class: fw.totalSats >= 2000 ? 'ok' : 'warn' }, `${fw.totalSats.toLocaleString()} sats (${fw.utxos.length} UTXO${fw.utxos.length === 1 ? '' : 's'})`)),
           ),
           el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' },
-            el('button', { class: 'btn-ghost', style: 'height:24px;font-size:10.5px', onclick: () => copyText(fw.address, 'Signet Fuel address') }, 'COPY ADDRESS'),
-            el('button', { class: 'btn-ghost', style: 'height:24px;font-size:10.5px', disabled: fw.loading, onclick: () => refreshFuelWalletUtxos() }, fw.loading ? 'REFRESHING...' : 'REFRESH BALANCE'),
+            el('button', { class: 'btn-ghost', style: 'height:24px;font-size:10.5px', onclick: () => copyText(fw.address, 'Signet Fuel address') }, 'Copy Address'),
             el('button', {
               class: 'btn-ghost',
               style: 'height:24px;font-size:10.5px',
               onclick: () => copyText(fw.privHex, 'Signet Fuel private key (keep secret)', { alwaysShowBox: true }),
-            }, 'BACKUP FUEL KEY'),
+            }, 'Backup Fuel Key'),
             el('button', {
               class: 'btn-ghost',
               style: 'height:24px;font-size:10.5px',
               disabled: signetMinerState.loopRunning || signetMinerState.busy || fw.busy,
               onclick: () => { fw.showImportBox = !fw.showImportBox; renderSignetMinerUi(); },
-            }, fw.showImportBox ? 'HIDE IMPORT' : 'IMPORT FUEL KEY'),
+            }, fw.showImportBox ? 'Hide Import' : 'Import Fuel Key'),
           ),
-        );
+          withdrawInput,
+          el('div', { class: 'dim', style: 'font-size:10.5px' },
+            'Session key lives in memory only. Backup your Fuel key to reuse later, or Withdraw All before closing the tab.',
+          ),
+        ];
         if (fw.showImportBox) {
           const keyInput = el('input', {
             class: 'field-in num',
             type: 'password',
             placeholder: 'Paste 64-hex Signet fuel private key...',
-            style: 'height:28px;font-size:11px;flex:1;min-width:180px',
+            style: 'height:28px;font-size:11px;flex:1;min-width:160px;background:var(--well);border:1px solid var(--line-2);border-radius:var(--r-ctrl);padding:0 8px',
           });
-          fuelBody.push(el('div', { style: 'display:flex;gap:6px;align-items:center;flex-wrap:wrap' },
+          advBody.splice(2, 0, el('div', { style: 'display:flex;gap:6px;align-items:center;flex-wrap:wrap' },
             keyInput,
             el('button', {
               class: 'btn-pri cyan-f',
@@ -4808,78 +5085,52 @@
                   showMsg('action-msg', `Import error: ${err?.message || err}`, 'err-b');
                 }
               },
-            }, 'LOAD KEY'),
+            }, 'Load Key'),
           ));
         }
-        const withdrawInput = el('input', {
-          class: 'field-in num',
-          type: 'text',
-          value: fw.withdrawDestInput || '',
-          placeholder: 'Optional Signet tb1... withdraw address (blank = Xverse)',
-          style: 'height:26px;font-size:10.5px;flex:1;min-width:180px',
-          oninput: (e) => { fw.withdrawDestInput = e.target.value; },
-        });
+        const advProps = { class: 'disc' };
+        if (fw.showImportBox) advProps.open = '';
         fuelBody.push(
-          el('div', { class: 'dim', style: 'font-size:10.5px;margin-top:2px' }, 'TOP UP FUEL FROM XVERSE (1-CLICK):'),
-          el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' },
-            ...[10_000, 25_000, 50_000].map((amt) => el('button', {
-              class: 'btn-pri ok-f',
-              style: 'height:26px;font-size:11px',
-              disabled: fw.busy || xverseState.busy,
-              onclick: () => fundFuelWalletFromXverse(amt),
-            }, `+${(amt / 1000).toLocaleString()}k sats`)),
-          ),
-          el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px' },
-            withdrawInput,
-            el('button', {
-              class: 'btn-ghost',
-              style: 'height:26px;font-size:11px',
-              disabled: signetMinerState.loopRunning || signetMinerState.busy || fw.busy || fw.totalSats < 1000,
-              onclick: () => withdrawFuelWalletTo(fw.withdrawDestInput),
-            }, 'WITHDRAW ALL TO XVERSE'),
-          ),
-          el('div', { class: 'dim', style: 'font-size:10.5px' },
-            'Session key lives in memory only (OrdStudio sandbox disables browser storage). Click BACKUP FUEL KEY to reuse this wallet later, or click WITHDRAW ALL TO XVERSE before closing the tab.',
+          el('details', advProps,
+            el('summary', null, el('span', null, 'Advanced (Fuel Address, Keys & Custom Withdraw)'), el('span', { class: 'dim num' }, '▾')),
+            el('div', { class: 'disc-body' }, ...advBody),
           ),
         );
-        if (fw.ambiguousSpends.length > 0) {
-          fuelBody.push(el('div', { class: 'warn num', style: 'font-size:10.5px' }, `${fw.ambiguousSpends.length} prior Fuel tx(s) awaiting relay reconciliation; inputs are reserved to prevent double-spends.`));
-        }
-        if (fw.lastError) {
-          fuelBody.push(el('div', { class: 'bad num', style: 'font-size:10.5px' }, `UTXO check error: ${fw.lastError}`));
-        }
       }
       fuelCard.replaceChildren(
         el('div', { class: 'pane-h' },
-          el('span', null, 'IN-BROWSER SIGNET FUEL WALLET'),
-          el('span', { class: `tag ${fw && fw.totalSats >= 2000 ? 'ok' : 'warn'}` }, fw && fw.totalSats >= 2000 ? 'FUNDED' : 'NEEDS FUEL'),
+          el('span', null, 'Mining Fuel Wallet'),
+          el('span', { class: `tag ${fw && fw.totalSats >= 2000 ? 'ok' : 'warn'}` }, fw ? `${fw.totalSats.toLocaleString()} sats` : 'SIGNET ONLY'),
         ),
-        el('div', { class: 'pane-b', style: 'display:flex;flex-direction:column;gap:8px' }, ...fuelBody),
+        el('div', { class: 'pane-b' }, ...fuelBody),
       );
 
-      // 4. Live Activity Log + 24/7 Headless CLI Command
+      // 4. Live Activity Log + 24/7 Headless CLI Command (Equal height via flex:1 log box)
       const logRows = signetMinerState.activityLog.length
         ? signetMinerState.activityLog.slice(0, 25).map((entry) => el('div', {
             class: `num ${entry.kind === 'ok' ? 'ok' : entry.kind === 'bad' ? 'bad' : entry.kind === 'warn' ? 'warn' : 'mut'}`,
             style: 'font-size:10.5px;padding:3px 0;border-bottom:1px solid var(--line-1)',
           }, `[${entry.ts}] ${entry.msg}`))
-        : [el('div', { class: 'dim', style: 'font-size:11px' }, 'No mining activity yet. Fund your Fuel Wallet or switch to 1-Block Xverse mode and click START MINING.')];
+        : [el('div', { class: 'dim num', style: 'font-size:11px' }, 'No mining activity yet. Fund your Fuel Wallet or switch to 1-Block Xverse mode and click START MINING.')];
 
       const cliCmd = `node miner/src/cli.mjs --network signet --loop --allow-unchecked-funding --key-file <signet.wif> --miner-pubkey ${activePersona.pk}`;
       logCard.replaceChildren(
         el('div', { class: 'pane-h' },
-          el('span', null, 'LIVE MINING LOG'),
+          el('span', null, 'Miner Feed'),
           el('span', { class: 'dim num', style: 'font-size:10px' }, `${signetMinerState.activityLog.length} EVENTS`),
         ),
-        el('div', { class: 'pane-b', style: 'display:flex;flex-direction:column;gap:8px' },
-          el('div', { style: 'max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:2px' }, ...logRows),
-          el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px' },
-            el('span', { class: 'dim', style: 'font-size:10px' }, '24/7 HEADLESS CLI MINER (RUNS EVEN WITH BROWSER CLOSED):'),
-            el('button', { class: 'btn-ghost', style: 'height:22px;font-size:10px', onclick: () => copyText(cliCmd, 'CLI miner command') }, 'COPY CLI'),
+        el('div', { class: 'pane-b' },
+          el('div', { style: 'flex:1;min-height:110px;max-height:240px;overflow-y:auto;background:var(--well);border:1px solid var(--line-1);border-radius:var(--r-ctrl);padding:8px 10px;display:flex;flex-direction:column;gap:2px' }, ...logRows),
+          el('details', { class: 'disc' },
+            el('summary', null, el('span', null, '24/7 Headless CLI Miner (runs with browser closed)'), el('span', { class: 'dim num' }, '▾')),
+            el('div', { class: 'disc-body' },
+              el('span', { class: 'code-box' }, cliCmd),
+              el('button', { class: 'btn-ghost', style: 'height:24px;font-size:10.5px;align-self:flex-start', onclick: () => copyText(cliCmd, 'CLI miner command') }, 'Copy CLI Command'),
+            ),
           ),
-          el('span', { class: 'code-box' }, cliCmd),
         ),
       );
+      if (typeof updateSyncPill === 'function') updateSyncPill();
     }
 
     function renderSignetMinerUi() {
@@ -5289,7 +5540,7 @@
       const curCls = cur.pending ? 'mag' : upCur ? 'ok' : 'bad';
       const prefix = cur.pending ? 'EST. ' : '';
       const volStr = cur.vol === null ? 'N/A' : `${cur.vol.toFixed(2)} I0`;
-      $('ohlc-readout').replaceChildren(
+      $('ohlc-readout').replaceChildren(...[
         el('span', null, el('b', { class: cur.pending ? 'mag' : '' }, `${prefix}${cur.blk}`), ' ', el('span', { class: 'dim' }, `BTC #${cur.btc}`)),
         el('span', null, 'O ', el('b', null, cur.o.toFixed(7))),
         el('span', null, 'H ', el('b', { class: 'ok' }, cur.h.toFixed(7))),
@@ -5298,7 +5549,7 @@
         el('span', { class: curCls }, `${upCur ? '+' : ''}${chg}%`),
         el('span', null, `${prefix}VOL `, el('b', null, volStr)),
         totalCount > data.length ? el('span', { class: 'dim' }, `LAST ${data.length}/${totalCount}`) : null,
-      );
+      ].filter(Boolean));
       const overlay = $('ohlc-crosshair');
       if (!overlay) return;
       const yP = (p) => pBot - ((pBot - padT) * (p - minP)) / Math.max(1e-12, maxP - minP);
@@ -6112,7 +6363,10 @@
 
       const myI0 = E.getBalance(s, activePersona.pk, 0);
       const myProjI0 = E.getBalance(projectedState, activePersona.pk, 0);
-      $('bal-pill').textContent = myProjI0 !== myI0 ? `${fmtI0(myI0)} I0 (pend ${fmtI0(myProjI0)})` : `${fmtI0(myI0)} I0`;
+      const balText = myProjI0 !== myI0 ? `${fmtI0(myI0)} I0 (pend ${fmtI0(myProjI0)})` : `${fmtI0(myI0)} I0`;
+      $('bal-pill').textContent = balText;
+      const mobBal = $('mob-bal-pill');
+      if (mobBal) mobBal.textContent = `${fmtI0(myI0)} I0`;
       renderXverseUi();
       const pendingLaunchCount = [...projectedState.tokens.keys()].filter((id) => !s.tokens.has(id)).length;
       $('nav-tok-count').textContent = String(s.tokens.size + pendingLaunchCount);
@@ -6288,13 +6542,13 @@
         const myBal = E.getBalance(projectedState, activePersona.pk, selTok.id);
 
         $('token-art-box').replaceChildren(makeTokenArtNode(selTok, 28));
-        $('token-title-row').replaceChildren(
+        $('token-title-row').replaceChildren(...[
           el('span', { style: 'font-size:15.5px;font-weight:700' }, selTok.name),
           el('span', { class: 'tag num' }, `$${selTok.ticker}`),
           selIsPendingLaunch ? el('span', { class: 'tag mag num' }, `PENDING LAUNCH · BLK #${s.height + 1}`) : null,
           el('span', { class: 'num', style: 'font-size:15px;font-weight:700' }, `${(selIsPendingLaunch ? pProj : pNow).toFixed(7)} I0`),
           el('span', { class: `tag num ${totalPct >= 0 ? 'ok' : 'bad'}` }, `${totalPct >= 0 ? '+' : ''}${totalPct.toFixed(1)}%`),
-        );
+        ].filter(Boolean));
         $('token-desc-row').textContent = selTok.desc || `Bitcoin-native bonding curve token · ID ${shortId(selTok.id)}`;
 
         const linkNodes = [];
@@ -6519,7 +6773,11 @@
     // Wire Navigation & Controls
     for (const btn of document.querySelectorAll('[data-page]')) btn.onclick = () => setPage(btn.dataset.page);
     $('brand-home-btn').onclick = () => setPage('explore');
-    $('sync-pill').onclick = () => setPage('verify');
+    if ($('mob-home-btn')) $('mob-home-btn').onclick = () => setPage('explore');
+    const openSyncTarget = () => setPage((signetMinerState.loopRunning || signetMinerState.busy) ? 'mine' : 'verify');
+    $('sync-pill').onclick = openSyncTarget;
+    if ($('mob-sync-pill')) $('mob-sync-pill').onclick = openSyncTarget;
+    if ($('mob-bal-pill')) $('mob-bal-pill').onclick = () => setPage('wallet');
     $('signet-mine-btn').onclick = () => mineSignetBlockWithXverse();
     $('xverse-pill').onclick = () => {
       if (xverseState.connected) setPage('wallet');
@@ -6550,10 +6808,38 @@
         renderAll();
       };
     }
+    const qbCustomIn = $('explore-qb-custom');
+    const qbCustomWrap = $('explore-qb-custom-wrap');
+    const syncQbActive = () => {
+      const exact = formatBaseUnitsExact(quickBuyI0);
+      let matchedPreset = false;
+      for (const b of $('explore-qb-seg').querySelectorAll('[data-qb]')) {
+        const hit = b.dataset.qb === exact;
+        b.classList.toggle('active', hit);
+        if (hit) matchedPreset = true;
+      }
+      if (qbCustomWrap) {
+        qbCustomWrap.classList.toggle('active', !matchedPreset);
+        qbCustomWrap.classList.remove('invalid');
+      }
+    };
     for (const btn of $('explore-qb-seg').querySelectorAll('[data-qb]')) {
       btn.onclick = () => {
         quickBuyI0 = BigInt(btn.dataset.qb) * UNIT;
-        for (const b of $('explore-qb-seg').querySelectorAll('[data-qb]')) b.classList.toggle('active', b === btn);
+        if (qbCustomIn) qbCustomIn.value = btn.dataset.qb;
+        syncQbActive();
+        renderAll();
+      };
+    }
+    if (qbCustomIn) {
+      qbCustomIn.oninput = () => {
+        const parsed = tryParseDecimalToBaseUnits(qbCustomIn.value, { allowZero: false });
+        if (!parsed.ok) {
+          if (qbCustomWrap) qbCustomWrap.classList.add('invalid');
+          return;
+        }
+        quickBuyI0 = parsed.value;
+        syncQbActive();
         renderAll();
       };
     }

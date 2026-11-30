@@ -372,9 +372,9 @@ export function parseGenesisDoc(doc, { expectedNetwork = null, baseParams = null
     doc.protocolTreasuryPubkey,
     'Genesis protocolTreasuryPubkey',
   );
-  const genesisTokens = parseGenesisTokens(doc.genesisTokens, 'genesisTokens');
-
   const base = baseParams ?? defaultParamsForNetwork(doc.network);
+  const genesisTokens = parseGenesisTokens(doc.genesisTokens, 'genesisTokens', base);
+
   const params = Object.freeze({
     ...base,
     initialBlockReward,

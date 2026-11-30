@@ -3,7 +3,7 @@
 // and run on plain Node.js >=22 with zero external npm packages or git checkout.
 //
 // Usage:
-//   curl -fsSL --compressed https://ordinals.com/content/<miner-id> -o eyezero-miner.mjs
+//   curl -fsSL --compressed --globoff 'https://ordinals.com/content/<miner-id>' -o eyezero-miner.mjs
 //   node eyezero-miner.mjs --network signet --miner-pubkey <64-hex> --loop
 //   node eyezero-miner.mjs --network signet --miner-pubkey <64-hex> --status
 
@@ -528,7 +528,13 @@ async function fetchText(url, { signal = null, fetchImpl = fetch, maxBytes = MAX
   const sig = signal && typeof AbortSignal.any === 'function'
     ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
     : (signal || AbortSignal.timeout(FETCH_TIMEOUT_MS));
-  const res = await fetchImpl(url, { signal: sig });
+  let res;
+  try {
+    res = await fetchImpl(url, { signal: sig });
+  } catch (netErr) {
+    netErr.isTransient = true;
+    throw netErr;
+  }
   if (!res.ok) {
     const body = (await res.text().catch(() => '')).slice(0, 200);
     const err = new Error(`HTTP ${res.status} for ${url}${body ? `: ${body}` : ''}`);
@@ -536,7 +542,13 @@ async function fetchText(url, { signal = null, fetchImpl = fetch, maxBytes = MAX
     if (res.status === 404 || res.status === 429 || res.status >= 500) err.isTransient = true;
     throw err;
   }
-  const text = await res.text();
+  let text;
+  try {
+    text = await res.text();
+  } catch (readErr) {
+    readErr.isTransient = true;
+    throw readErr;
+  }
   if (text.length > maxBytes) {
     throw new Error(`Response from ${url} exceeded ${maxBytes} bytes`);
   }
@@ -575,7 +587,7 @@ async function postRawTx(esploraUrl, rawHex, expectedTxid, { signal = null, fetc
 async function fetchVerifiedInscriptionFromEsplora(
   esploraUrl,
   inscriptionId,
-  { signal = null, fetchImpl = fetch, activeBlockHashCache = new Map() } = {},
+  { signal = null, fetchImpl = fetch, activeBlockHashCache = new Map(), blockTxidsCache = new Map() } = {},
 ) {
   const m = String(inscriptionId || '').match(INSCRIPTION_ID_PARTS_RE);
   if (!m) throw new Error(`Invalid inscription ID: ${inscriptionId}`);
@@ -583,6 +595,9 @@ async function fetchVerifiedInscriptionFromEsplora(
   const idx = Number(m[2]);
 
   const tx = await fetchJson(`${esploraUrl}/tx/${txid}`, { signal, fetchImpl, maxBytes: 4_000_000 });
+  if (String(tx?.txid || '').toLowerCase() !== txid) {
+    throw new Error(`Esplora /tx/${txid} returned mismatched txid: ${tx?.txid}`);
+  }
   const confirmed = Boolean(tx?.status?.confirmed);
   const blockHeight = Number(tx?.status?.block_height);
   const blockHash = String(tx?.status?.block_hash || '').toLowerCase();
@@ -604,6 +619,20 @@ async function fetchVerifiedInscriptionFromEsplora(
     throw new Error(`Inscription ${inscriptionId} confirmed in orphaned block ${blockHash} (active at #${blockHeight}: ${activeHash})`);
   }
 
+  // Verify transaction inclusion inside the active block's canonical txids list!
+  let blockTxids = blockTxidsCache.get(blockHash);
+  if (!blockTxids) {
+    const rawTxids = await fetchJson(`${esploraUrl}/block/${blockHash}/txids`, { signal, fetchImpl, maxBytes: 4_000_000 });
+    if (!Array.isArray(rawTxids)) {
+      throw new Error(`Invalid /block/${blockHash}/txids response from Esplora`);
+    }
+    blockTxids = new Set(rawTxids.map((t) => String(t).toLowerCase()));
+    blockTxidsCache.set(blockHash, blockTxids);
+  }
+  if (!blockTxids.has(txid)) {
+    throw new Error(`Inscription tx ${txid} is not included in active block ${blockHash} (#${blockHeight})`);
+  }
+
   const verified = selectVerifiedOrdEnvelope(tx, idx);
   if (!verified.ok) {
     throw new Error(`Inscription ${inscriptionId} failed Taproot verification: ${verified.error}`);
@@ -622,35 +651,62 @@ export async function assertFreshAnchor(
   ordUrl,
   btcRef,
   btcRefMaxLag,
-  { signal = null, fetchImpl = fetch } = {},
+  { esploraUrl = null, signal = null, fetchImpl = fetch } = {},
 ) {
-  const [liveBtcRaw, liveAnchorRaw] = await Promise.all([
+  const expectedHash = String(btcRef.hash || '').toLowerCase();
+  const checks = [
     fetchJson(`${ordUrl}/r/blockheight`, { signal, fetchImpl, maxBytes: 64 }),
     fetchJson(`${ordUrl}/r/blockhash/${btcRef.h}`, { signal, fetchImpl, maxBytes: 128 }),
-  ]);
-  const liveBtcH = Number(liveBtcRaw);
-  const liveAnchorHash = String(liveAnchorRaw || '').toLowerCase();
-  if (!Number.isInteger(liveBtcH) || liveBtcH < 1) {
-    throw new Error(`Invalid live /r/blockheight: ${liveBtcRaw}`);
+  ];
+  if (esploraUrl) {
+    checks.push(
+      fetchText(`${esploraUrl}/blocks/tip/height`, { signal, fetchImpl, maxBytes: 64 }),
+      fetchText(`${esploraUrl}/block-height/${btcRef.h}`, { signal, fetchImpl, maxBytes: 128 }),
+    );
   }
-  if (!HEX64_RE.test(liveAnchorHash)) {
-    throw new Error(`Invalid live /r/blockhash/${btcRef.h}: ${liveAnchorRaw}`);
+  const results = await Promise.all(checks);
+  const ordLiveH = Number(results[0]);
+  const ordAnchorHash = String(results[1] || '').toLowerCase();
+  if (!Number.isInteger(ordLiveH) || ordLiveH < 1) {
+    throw new Error(`Invalid live /r/blockheight: ${results[0]}`);
   }
-  if (liveAnchorHash !== String(btcRef.hash || '').toLowerCase()) {
-    const err = new Error(`Anchor btcRef #${btcRef.h} reorged (${btcRef.hash.slice(0, 12)} -> ${liveAnchorHash.slice(0, 12)})`);
+  if (!HEX64_RE.test(ordAnchorHash)) {
+    throw new Error(`Invalid live /r/blockhash/${btcRef.h}: ${results[1]}`);
+  }
+  if (ordAnchorHash !== expectedHash) {
+    const err = new Error(`Anchor btcRef #${btcRef.h} reorged on Ord (${expectedHash.slice(0, 12)} -> ${ordAnchorHash.slice(0, 12)})`);
     err.code = 'STALE_ANCHOR';
     throw err;
   }
-  // Earliest confirmation height for a transaction broadcast now is liveBtcH + 1.
-  const earliestConfirmHeight = liveBtcH + 1;
+
+  let effectiveLiveH = ordLiveH;
+  if (esploraUrl) {
+    const espLiveH = Number(String(results[2] || '').trim());
+    const espAnchorHash = String(results[3] || '').trim().toLowerCase();
+    if (!Number.isInteger(espLiveH) || espLiveH < 1) {
+      throw new Error(`Invalid live Esplora /blocks/tip/height: ${results[2]}`);
+    }
+    if (!HEX64_RE.test(espAnchorHash)) {
+      throw new Error(`Invalid live Esplora /block-height/${btcRef.h}: ${results[3]}`);
+    }
+    if (espAnchorHash !== expectedHash) {
+      const err = new Error(`Anchor btcRef #${btcRef.h} reorged on Esplora (${expectedHash.slice(0, 12)} -> ${espAnchorHash.slice(0, 12)})`);
+      err.code = 'STALE_ANCHOR';
+      throw err;
+    }
+    effectiveLiveH = Math.max(ordLiveH, espLiveH);
+  }
+
+  // Earliest confirmation height for a transaction broadcast now is effectiveLiveH + 1.
+  const earliestConfirmHeight = effectiveLiveH + 1;
   if (earliestConfirmHeight - btcRef.h > btcRefMaxLag) {
     const err = new Error(
-      `Anchor btcRef #${btcRef.h} cannot confirm within btcRefMaxLag=${btcRefMaxLag} (live BTC #${liveBtcH}, earliest confirm #${earliestConfirmHeight})`,
+      `Anchor btcRef #${btcRef.h} cannot confirm within btcRefMaxLag=${btcRefMaxLag} (live BTC #${effectiveLiveH}, earliest confirm #${earliestConfirmHeight})`,
     );
     err.code = 'STALE_ANCHOR';
     throw err;
   }
-  return { liveBtcH, liveAnchorHash };
+  return { liveBtcH: effectiveLiveH, liveAnchorHash: expectedHash };
 }
 
 export async function syncChainFromOrd({
@@ -665,6 +721,7 @@ export async function syncChainFromOrd({
 }) {
   const espUrl = esploraUrl || defaultUrlsForNetwork(network).esploraUrl;
   const activeBlockHashCache = new Map();
+  const blockTxidsCache = new Map();
   const getBlockHash = async (h) => {
     if (activeBlockHashCache.has(h)) return activeBlockHashCache.get(h);
     const hash = (await fetchText(`${espUrl}/block-height/${h}`, { signal, fetchImpl, maxBytes: 128 })).trim().toLowerCase();
@@ -676,7 +733,7 @@ export async function syncChainFromOrd({
   const [btcHeightRaw, genesisMeta, verifiedGenesis] = await Promise.all([
     fetchJson(`${ordUrl}/r/blockheight`, { signal, fetchImpl, maxBytes: 64 }),
     fetchJson(`${ordUrl}/r/inscription/${genesisId}`, { signal, fetchImpl }),
-    fetchVerifiedInscriptionFromEsplora(espUrl, genesisId, { signal, fetchImpl, activeBlockHashCache }),
+    fetchVerifiedInscriptionFromEsplora(espUrl, genesisId, { signal, fetchImpl, activeBlockHashCache, blockTxidsCache }),
   ]);
   const btcHeight = Number(btcHeightRaw);
   if (!Number.isInteger(btcHeight) || btcHeight < 1) {
@@ -713,7 +770,7 @@ export async function syncChainFromOrd({
         seen.add(cursor);
         const [meta, verified] = await Promise.all([
           fetchJson(`${ordUrl}/r/inscription/${cursor}`, { signal, fetchImpl }),
-          fetchVerifiedInscriptionFromEsplora(espUrl, cursor, { signal, fetchImpl, activeBlockHashCache }),
+          fetchVerifiedInscriptionFromEsplora(espUrl, cursor, { signal, fetchImpl, activeBlockHashCache, blockTxidsCache }),
         ]);
         if (!meta || meta.id !== cursor || !Number.isInteger(meta.height) || meta.height !== verified.height) {
           throw new Error(`Ord metadata mismatch for ${cursor}`);
@@ -746,8 +803,16 @@ export async function syncChainFromOrd({
         bestState = st;
       }
     } catch (err) {
-      if (tipId === requiredTipId && (err?.isTransient || err?.status === 404 || err?.status === 429 || (err?.status >= 500))) {
-        requiredTipLagErr = err;
+      if (tipId === requiredTipId) {
+        const isInconclusive = Boolean(
+          err?.isTransient ||
+          err?.name === 'TimeoutError' ||
+          err?.name === 'AbortError' ||
+          err?.status === 404 ||
+          err?.status === 429 ||
+          (typeof err?.status === 'number' && err.status >= 500),
+        );
+        if (isInconclusive) requiredTipLagErr = err;
       }
       // Skip invalid candidate tip and keep best verified chain.
     }
@@ -909,10 +974,10 @@ export async function mineOneBlockStandalone(
   writeFileExclusive0600(recoveryPath, JSON.stringify(recoveryBundle, null, 2) + '\n');
   log(`[eyezero] Saved recovery bundle -> ${recoveryPath}`);
 
-  // 6. Re-check active BTC anchor hash AND earliest confirmation window BEFORE broadcasting commit
-  await assertFreshAnchor(cfg.ordUrl, candidateBlock.btcRef, params.btcRefMaxLag, { signal, fetchImpl });
+  // 6. Re-check active BTC anchor hash AND earliest confirmation window on BOTH Esplora & Ord BEFORE broadcasting commit
+  await assertFreshAnchor(cfg.ordUrl, candidateBlock.btcRef, params.btcRefMaxLag, { esploraUrl: cfg.esploraUrl, signal, fetchImpl });
 
-  // 7. Broadcast commit, then re-verify anchor before each reveal attempt (with transient propagation retry)
+  // 7. Broadcast commit, then re-verify anchor on Esplora & Ord before each reveal attempt (with transient propagation retry)
   const cRes = await postRawTx(cfg.esploraUrl, signedCommit.txHex, signedCommit.txid, { signal, fetchImpl });
   if (!cRes.ok) {
     throw new Error(`Commit broadcast failed (${cRes.status}): ${cRes.message}`);
@@ -922,7 +987,7 @@ export async function mineOneBlockStandalone(
   let rRes = { ok: false, status: 0, message: 'not attempted' };
   for (let attempt = 1; attempt <= 5; attempt++) {
     if (signal?.aborted) throw new Error('Mining aborted');
-    await assertFreshAnchor(cfg.ordUrl, candidateBlock.btcRef, params.btcRefMaxLag, { signal, fetchImpl });
+    await assertFreshAnchor(cfg.ordUrl, candidateBlock.btcRef, params.btcRefMaxLag, { esploraUrl: cfg.esploraUrl, signal, fetchImpl });
     rRes = await postRawTx(cfg.esploraUrl, reveal.revealHex, reveal.revealTxid, { signal, fetchImpl });
     if (rRes.ok) break;
     const msg = String(rRes.message || '').toLowerCase();
@@ -1008,7 +1073,7 @@ function printUsage() {
   console.log(`eyezero-miner.mjs — standalone zero-dependency EyeZero (I0) CLI miner (Node.js >=22)
 
 Usage:
-  curl -fsSL --compressed "https://ordinals.com/content/<miner-id>" -o eyezero-miner.mjs
+  curl -fsSL --compressed --globoff 'https://ordinals.com/content/<miner-id>' -o eyezero-miner.mjs
   node eyezero-miner.mjs --miner-pubkey <64-hex> [--loop | --once] [options]
   node eyezero-miner.mjs --status [options]
 

@@ -2277,10 +2277,12 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
 
     // Saving custom ordinals.com + mempool.space + feeRate=5 + real WebRTC-direct multiaddr routes fetches and persists across reload!
     const validCerthash = Buffer.concat([Buffer.from([18, 32]), Buffer.alloc(32, 0xab)]).toString('base64url');
-    const validEntmootAddr = `/ip4/203.0.113.10/udp/9090/webrtc-direct/certhash/u${validCerthash}/p2p/12D3KooWExamplePeerId123`;
-    // Reject non-entmoot-lite formats (/dns4, wss://)
-    assert.equal(h.normalizeSettingEntmootAddr('/dns4/relay.example.com/tcp/443/wss/p2p/12D3KooWExample'), null);
+    const validEntmootAddr = `/ip4/203.0.113.10/udp/9090/webrtc-direct/certhash/u${validCerthash}/p2p/12D3KooWExamp2ePeer1d123`;
+    // Reject non-entmoot-lite formats (/dns4, wss://), invalid IPv4 octets, and invalid Base58 peer IDs ('0', 'O', 'I', 'l')
+    assert.equal(h.normalizeSettingEntmootAddr('/dns4/relay.example.com/tcp/443/wss/p2p/12D3KooWExamp2ePeer1d123'), null);
     assert.equal(h.normalizeSettingEntmootAddr('wss://relay.example.com'), null);
+    assert.equal(h.normalizeSettingEntmootAddr(`/ip4/999.999.999.999/udp/9090/webrtc-direct/certhash/u${validCerthash}/p2p/12D3KooWExamp2ePeer1d123`), null);
+    assert.equal(h.normalizeSettingEntmootAddr(`/ip4/203.0.113.10/udp/9090/webrtc-direct/certhash/u${validCerthash}/p2p/0`), null);
     assert.throws(() => h.saveUserSettings({ customEntmootAddr: 'wss://relay.example.com' }), /WebRTC-direct/);
 
     const saved = h.saveUserSettings({
@@ -2310,10 +2312,19 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     h2.ensureFuelWallet();
     h2.renderSignetMinerUi();
     const logCardJson = JSON.stringify(h2.domNodes['mine-log-card'].children);
-    assert(logCardJson.includes(`--compressed 'https://ordinals.com/content/${minerId}'`), 'CLI one-liner must include --compressed and quoted URL');
+    assert(logCardJson.includes(`--compressed --globoff 'https://ordinals.com/content/${minerId}'`), 'CLI one-liner must include --compressed --globoff and quoted URL');
     assert(logCardJson.includes(`--esplora-url 'https://mempool.space/signet/api'`), 'CLI one-liner must include quoted custom Esplora URL');
     assert(logCardJson.includes(`--fee-rate '5'`), 'CLI one-liner must include quoted custom fee rate');
     assert(logCardJson.includes('Download eyezero-miner.mjs'), 'Mining page must expose Download eyezero-miner.mjs button');
+
+    // On stock Ord host (non-dedicated origin), browser esploraUrl/ordUrl stay same-origin so stock Ord CSP never breaks browser requests!
+    const hOrd = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId, minerId, minerPath: `/content/${minerId}` },
+      localStorage: mockLs,
+      window: { self: null, top: null, location: { hostname: 'ordinals.com', protocol: 'https:', origin: 'https://ordinals.com' } },
+    });
+    assert.equal(hOrd.esploraUrl('/tx'), '/api/tx', 'Stock Ord host must keep browser Esplora fetches same-origin');
+    assert.equal(hOrd.ordUrl(`/content/${minerId}`), `/content/${minerId}`, 'Stock Ord host must keep browser Ord fetches same-origin');
 
     // URL path with parentheses must produce valid shell syntax (bash -n)
     const { execFileSync } = await import('node:child_process');
@@ -2492,24 +2503,66 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
         /not confirmed|unconfirmed/i,
       );
 
-      // assertFreshAnchor rejects BOTH same-height reorg AND expired confirmation window (liveBtcH + 1 - refH > maxLag)!
+      // Rejects Esplora mismatched txid or txid absent from active block txids!
       await assert.rejects(
-        () => standalone.assertFreshAnchor(parsed.ordUrl, { h: 333200, hash: activeTipHash }, 6, {
+        () => standalone.syncChainFromOrd({
+          ordUrl: parsed.ordUrl,
+          esploraUrl: parsed.esploraUrl,
+          genesisId,
+          network: 'signet',
           fetchImpl: async (url) => {
             const u = String(url);
             if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
-            if (u.endsWith('/r/blockhash/333200')) return new Response(JSON.stringify('99'.repeat(32)), { status: 200 });
+            if (u.endsWith(`/r/inscription/${genesisId}`)) return new Response(JSON.stringify({ id: genesisId, number: 1, height: 333100 }), { status: 200 });
+            if (u.endsWith(`/tx/${genesisTxid}`)) return new Response(JSON.stringify({ ...genesisEsploraTx, txid: 'ff'.repeat(32) }), { status: 200 });
             return new Response('not found', { status: 404 });
           },
         }),
-        /reorged/,
+        /mismatched txid/,
+      );
+      await assert.rejects(
+        () => standalone.syncChainFromOrd({
+          ordUrl: parsed.ordUrl,
+          esploraUrl: parsed.esploraUrl,
+          genesisId,
+          network: 'signet',
+          fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
+            if (u.endsWith(`/r/inscription/${genesisId}`)) return new Response(JSON.stringify({ id: genesisId, number: 1, height: 333100 }), { status: 200 });
+            if (u.endsWith(`/tx/${genesisTxid}`)) return new Response(JSON.stringify(genesisEsploraTx), { status: 200 });
+            if (u.endsWith('/block-height/333100')) return new Response(genesisBlockHash, { status: 200 });
+            if (u.endsWith(`/block/${genesisBlockHash}/txids`)) return new Response(JSON.stringify(['ee'.repeat(32)]), { status: 200 });
+            return new Response('not found', { status: 404 });
+          },
+        }),
+        /not included in active block/,
+      );
+
+      // assertFreshAnchor rejects same-height Ord reorg, active Esplora reorg (even while Ord is stale!), AND expired confirmation window!
+      await assert.rejects(
+        () => standalone.assertFreshAnchor(parsed.ordUrl, { h: 333200, hash: activeTipHash }, 6, {
+          esploraUrl: parsed.esploraUrl,
+          fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
+            if (u.endsWith('/r/blockhash/333200')) return new Response(JSON.stringify(activeTipHash), { status: 200 });
+            if (u.endsWith('/blocks/tip/height')) return new Response('333200', { status: 200 });
+            if (u.endsWith('/block-height/333200')) return new Response('99'.repeat(32), { status: 200 });
+            return new Response('not found', { status: 404 });
+          },
+        }),
+        /reorged on Esplora/,
       );
       await assert.rejects(
         () => standalone.assertFreshAnchor(parsed.ordUrl, { h: 333194, hash: activeTipHash }, 6, {
+          esploraUrl: parsed.esploraUrl,
           fetchImpl: async (url) => {
             const u = String(url);
             if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
             if (u.endsWith('/r/blockhash/333194')) return new Response(JSON.stringify(activeTipHash), { status: 200 });
+            if (u.endsWith('/blocks/tip/height')) return new Response('333200', { status: 200 });
+            if (u.endsWith('/block-height/333194')) return new Response(activeTipHash, { status: 200 });
             return new Response('not found', { status: 404 });
           },
         }),
@@ -2539,12 +2592,20 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       };
 
       const broadcasted = [];
+      let simulateOrdTimeout = false;
       const mockFetch = async (url, init = {}) => {
         const u = String(url);
         if (u.endsWith('/r/blockheight')) return new Response(JSON.stringify(333200), { status: 200 });
+        if (u.endsWith('/blocks/tip/height')) return new Response('333200', { status: 200 });
         if (u.endsWith('/r/blockhash/333200') || u.endsWith('/block-height/333200')) return new Response(u.includes('/r/') ? JSON.stringify(activeTipHash) : activeTipHash, { status: 200 });
         if (u.endsWith('/block-height/333100')) return new Response(genesisBlockHash, { status: 200 });
+        if (u.endsWith(`/block/${genesisBlockHash}/txids`)) return new Response(JSON.stringify([genesisTxid]), { status: 200 });
         if (u.endsWith(`/r/inscription/${genesisId}`)) return new Response(JSON.stringify({ id: genesisId, number: 1, height: 333100 }), { status: 200 });
+        if (u.includes('/r/inscription/') && simulateOrdTimeout) {
+          const tErr = new Error('The operation was aborted due to timeout');
+          tErr.name = 'TimeoutError';
+          throw tErr;
+        }
         if (u.endsWith(`/tx/${genesisTxid}`)) return new Response(JSON.stringify(genesisEsploraTx), { status: 200 });
         if (u.endsWith(`/address/${fuel.address}/utxo`)) {
           return new Response(JSON.stringify([{ txid: 'aa'.repeat(32), vout: 0, value: 50_000, status: { confirmed: true } }]), { status: 200 });
@@ -2561,16 +2622,24 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
         return new Response('not found', { status: 404 });
       };
 
-      // 3. End-to-end runStandaloneLoop with 2 iterations when Ord lags (404 on confirmed BLK #1):
+      // 3. End-to-end runStandaloneLoop with 3 iterations when Ord lags (404 on iter 2, TimeoutError on iter 3):
       //    Must mine height 1 ONCE (2 POSTs total) and hold on ORD_INDEX_LAG without paying for a duplicate sibling!
       const loopLogs = [];
+      let iterSeen = 0;
+      const wrappedFetch = async (url, init) => {
+        if (String(url).includes('/r/inscription/') && !String(url).endsWith(genesisId)) {
+          iterSeen++;
+          simulateOrdTimeout = iterSeen >= 2;
+        }
+        return mockFetch(url, init);
+      };
       await standalone.runStandaloneLoop(
         { ...parsed, loop: true, once: false, pollIntervalMs: 10, dataDir: tmpDir },
         fuel,
-        { fetchImpl: mockFetch, log: (m) => loopLogs.push(m), maxIterations: 2 },
+        { fetchImpl: wrappedFetch, log: (m) => loopLogs.push(m), maxIterations: 3 },
       );
-      assert.equal(broadcasted.length, 2, 'Loop must NOT pay for a sibling height-1 block while Ord returns 404');
-      assert(loopLogs.some((m) => m.includes('not yet indexed on Ord')), 'Loop must wait on ORD_INDEX_LAG when Ord 404s confirmed reveal');
+      assert.equal(broadcasted.length, 2, 'Loop must NOT pay for a sibling height-1 block on Ord 404 OR TimeoutError');
+      assert.equal(loopLogs.filter((m) => m.includes('not yet indexed on Ord')).length, 2, 'Loop must hold ORD_INDEX_LAG on both 404 and TimeoutError');
       const revealParsed = parseSingleInputSegwitTx(broadcasted[1].hex);
       assert.equal(
         E.bytesToHex(revealParsed.outScriptPubKey),

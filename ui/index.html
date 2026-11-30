@@ -2323,6 +2323,42 @@
       return drainHintQueue().then(() => tipHintDecisions.get(tipId) || 'inconclusive');
     }
 
+    // Single serialized lock & single fork comparator shared by BOTH P2P tip adoption and Settings Resync
+    // so stale replays can NEVER interleave with or reverse a concurrently adopted verified tip.
+    let chainAdoptLockTail = Promise.resolve();
+    function withChainAdoptLock(fn) {
+      const next = chainAdoptLockTail.then(fn, fn);
+      chainAdoptLockTail = next.then(() => {}, () => {});
+      return next;
+    }
+
+    function compareVerifiedReplays(cand, cur) {
+      if (!cur) return 'cand';
+      if (!DEMO_MODE && Boolean(cand.confirmationVerified) !== Boolean(cur.confirmationVerified)) {
+        return cand.confirmationVerified ? 'cand' : 'cur';
+      }
+      if (cand.state.tipId === cur.state.tipId) return 'equal';
+      if (
+        cand.state.cumulativeWork === cur.state.cumulativeWork &&
+        cand.state.tipBtcHeight === cur.state.tipBtcHeight
+      ) {
+        const candPos = cand.tipOrder?.blockPos ?? null;
+        const curPos = cur.tipOrder?.blockPos ?? null;
+        if (candPos && curPos) {
+          if (candPos.txIndex !== curPos.txIndex) return candPos.txIndex < curPos.txIndex ? 'cand' : 'cur';
+          if (candPos.insIdx !== curPos.insIdx) return candPos.insIdx < curPos.insIdx ? 'cand' : 'cur';
+          return 'unresolved';
+        }
+        if (cand.tipOrder?.hostOrderResolved && cur.tipOrder?.hostOrderResolved) {
+          const c = E.compareChainTips(cand.state, cur.state);
+          return c > 0 ? 'cand' : (c < 0 ? 'cur' : 'unresolved');
+        }
+        return 'unresolved';
+      }
+      const c = E.compareChainTips(cand.state, cur.state);
+      return c > 0 ? 'cand' : (c < 0 ? 'cur' : 'unresolved');
+    }
+
     function drainHintQueue() {
       if (hintDrainPromise) return hintDrainPromise;
       hintDrainPromise = (async () => {
@@ -2331,92 +2367,70 @@
           const tipId = queuedHintIds.values().next().value;
           queuedHintIds.delete(tipId);
           setTipHintDecision(tipId, 'inconclusive');
-          try {
-            const candidate = await replayVerifiedChainFromOrd(genesisIdPinned, tipId);
-            let incumbentValid = false;
-            let incumbentTipOrder = { blockPos: null, hostOrderResolved: true };
-            if (ordTipId) {
-              try {
-                const prevConf = ordConfirmationVerified;
-                const rechecked = await replayVerifiedChainFromOrd(genesisIdPinned, ordTipId);
-                ordState = rechecked.state;
-                ordBootState = rechecked.bootState;
-                ordVerifiedBlocks = rechecked.blocks;
-                ordOhlcByToken = rechecked.ohlcMap;
-                ordLaunchHeightByToken = rechecked.launchMap;
-                ordConfirmationVerified = rechecked.confirmationVerified;
-                ordGenesisConfirmationVerified = rechecked.genesisConfirmationVerified;
-                incumbentTipOrder = rechecked.tipOrder ?? { blockPos: null, hostOrderResolved: true };
-                incumbentValid = true;
-                if (ordConfirmationVerified !== prevConf) { updateSyncPill(); renderAll(); }
-              } catch (incErr) {
-                if (incErr?.isTransient) continue;
-                incumbentValid = false;
+          await withChainAdoptLock(async () => {
+            try {
+              const candidate = await replayVerifiedChainFromOrd(genesisIdPinned, tipId);
+              let incumbentReplay = null;
+              if (ordTipId) {
+                try {
+                  const prevConf = ordConfirmationVerified;
+                  const rechecked = await replayVerifiedChainFromOrd(genesisIdPinned, ordTipId);
+                  ordState = rechecked.state;
+                  ordBootState = rechecked.bootState;
+                  ordVerifiedBlocks = rechecked.blocks;
+                  ordOhlcByToken = rechecked.ohlcMap;
+                  ordLaunchHeightByToken = rechecked.launchMap;
+                  ordConfirmationVerified = rechecked.confirmationVerified;
+                  ordGenesisConfirmationVerified = rechecked.genesisConfirmationVerified;
+                  incumbentReplay = rechecked;
+                  if (ordConfirmationVerified !== prevConf) { updateSyncPill(); renderAll(); }
+                } catch (incErr) {
+                  if (incErr?.isTransient) return;
+                  incumbentReplay = null;
+                }
+              }
+              const verdict = compareVerifiedReplays(candidate, incumbentReplay);
+              if (verdict === 'unresolved') {
+                showMsg('action-msg', `Unresolved equal-work fork tie between ${shortId(ordState.tipId)} and ${shortId(candidate.state.tipId)}.`, 'err-b');
+                return;
+              }
+              if (verdict === 'cand') {
+                ordState = candidate.state;
+                ordBootState = candidate.bootState;
+                ordVerifiedBlocks = candidate.blocks;
+                ordOhlcByToken = candidate.ohlcMap;
+                ordLaunchHeightByToken = candidate.launchMap;
+                ordGenesisBtcHeight = candidate.genesisBtcHeight;
+                ordConfirmationVerified = candidate.confirmationVerified;
+                ordGenesisConfirmationVerified = candidate.genesisConfirmationVerified;
+                if (candidate.params) PARAMS = candidate.params;
+                if (candidate.genesisDoc) verifiedGenesisDoc = candidate.genesisDoc;
+                ordTipId = candidate.state.tipId;
+                simActive = false;
+                ordBtcHeight = Math.max(ordBtcHeight, ordState.tipBtcHeight);
+                pruneConfirmedMempool(ordState);
+                invalidateProjection();
+                updateSyncPill();
+                renderAll();
+                setTipHintDecision(tipId, 'adopted');
+              } else if (verdict === 'equal') {
+                setTipHintDecision(tipId, 'adopted');
+              } else if (verdict === 'cur') {
+                setTipHintDecision(tipId, 'lost');
+              }
+              retryHints.delete(tipId);
+            } catch (err) {
+              if (err?.status === 404 && retryHints.size < MAX_PENDING_HINTS) {
+                const prev = retryHints.get(tipId) ?? { retries: 0 };
+                if (prev.retries < 3) retryHints.set(tipId, { retries: prev.retries + 1, nextAt: Date.now() + 30_000 });
+                else retryHints.delete(tipId);
               }
             }
-            if (incumbentValid && ordConfirmationVerified && !candidate.confirmationVerified) continue;
-            let tipCmp;
-            if (!incumbentValid || !ordState) {
-              tipCmp = 1;
-            } else if (
-              candidate.state.tipId !== ordState.tipId &&
-              candidate.state.cumulativeWork === ordState.cumulativeWork &&
-              candidate.state.tipBtcHeight === ordState.tipBtcHeight
-            ) {
-              const candPos = candidate.tipOrder?.blockPos ?? null;
-              const incPos = incumbentTipOrder?.blockPos ?? null;
-              if (candPos && incPos) {
-                if (candPos.txIndex !== incPos.txIndex) tipCmp = candPos.txIndex < incPos.txIndex ? 1 : -1;
-                else if (candPos.insIdx !== incPos.insIdx) tipCmp = candPos.insIdx < incPos.insIdx ? 1 : -1;
-                else tipCmp = 0;
-              } else if (incumbentTipOrder.hostOrderResolved && candidate.tipOrder?.hostOrderResolved) {
-                tipCmp = E.compareChainTips(candidate.state, ordState);
-              } else {
-                showMsg('action-msg', `Unresolved equal-work same-block fork tie between ${shortId(ordState.tipId)} and ${shortId(candidate.state.tipId)} (missing ordinal order).`, 'err-b');
-                continue;
-              }
-            } else {
-              tipCmp = E.compareChainTips(candidate.state, ordState);
-            }
-            if (incumbentValid && ordState && candidate.state.tipId !== ordState.tipId && tipCmp === 0) {
-              showMsg('action-msg', `Unresolved equal-work fork tie between ${shortId(ordState.tipId)} and ${shortId(candidate.state.tipId)} (identical height & ordinal position).`, 'err-b');
-              continue;
-            }
-            if (tipCmp > 0) {
-              ordState = candidate.state;
-              ordBootState = candidate.bootState;
-              ordVerifiedBlocks = candidate.blocks;
-              ordOhlcByToken = candidate.ohlcMap;
-              ordLaunchHeightByToken = candidate.launchMap;
-              ordGenesisBtcHeight = candidate.genesisBtcHeight;
-              ordConfirmationVerified = candidate.confirmationVerified;
-              ordGenesisConfirmationVerified = candidate.genesisConfirmationVerified;
-              if (candidate.params) PARAMS = candidate.params;
-              if (candidate.genesisDoc) verifiedGenesisDoc = candidate.genesisDoc;
-              ordTipId = tipId;
-              simActive = false;
-              ordBtcHeight = Math.max(ordBtcHeight, ordState.tipBtcHeight);
-              pruneConfirmedMempool(ordState);
-              invalidateProjection();
-              updateSyncPill();
-              renderAll();
-              setTipHintDecision(tipId, 'adopted');
-            } else if (ordState && candidate.state.tipId === ordState.tipId) {
-              setTipHintDecision(tipId, 'adopted');
-            } else if (tipCmp < 0) {
-              setTipHintDecision(tipId, 'lost');
-            }
-            retryHints.delete(tipId);
-          } catch (err) {
-            if (err?.status === 404 && retryHints.size < MAX_PENDING_HINTS) {
-              const prev = retryHints.get(tipId) ?? { retries: 0 };
-              if (prev.retries < 3) retryHints.set(tipId, { retries: prev.retries + 1, nextAt: Date.now() + 30_000 });
-              else retryHints.delete(tipId);
-            }
-          }
+          });
         }
         } finally {
           hintDrainPromise = null;
+          if (queuedHintIds.size > 0) drainHintQueue();
         }
       })();
       return hintDrainPromise;
@@ -2559,143 +2573,121 @@
     }
 
     async function syncFromOrd() {
-      try {
-        let tipInfo, btcH;
-        if (DEMO_MODE && BOOT.tipConfigPath) {
-          [tipInfo, btcH] = await Promise.all([fetchJson(BOOT.tipConfigPath), fetchJson('/r/blockheight')]);
-        } else {
-          btcH = await fetchJson('/r/blockheight');
-          if (!BOOT.genesisId || !E.isValidInscriptionId(BOOT.genesisId)) {
-            ordBtcHeight = Number(btcH);
-            isSimulatedSeed = false;
-            setPill('sync-pill', 'warn', `Signet (${BOOT.network}) · awaiting Genesis pin`);
-            return { ok: true, awaitingGenesis: true };
-          }
-          tipInfo = { genesisId: BOOT.genesisId, tipId: BOOT.initialTipId || BOOT.genesisId, trustedCheckpoint: BOOT.trustedCheckpoint ?? null, simulated: false };
-        }
-        const liveBtcH = Number(btcH);
-        if (!Number.isInteger(liveBtcH) || liveBtcH < 1) {
-          throw new Error(`Invalid /r/blockheight: ${btcH}`);
-        }
-        ordBtcHeight = liveBtcH;
-        simBtcHeight = ordBtcHeight;
-        genesisIdPinned = tipInfo.genesisId;
-        isSimulatedSeed = Boolean(tipInfo.simulated);
-        pinnedTrustedCheckpoint = tipInfo.trustedCheckpoint ?? null;
-
-        // Snapshot incumbent state BEFORE awaiting replay so concurrent P2P adoption cannot mix tip IDs or get overwritten!
-        const startOrdState = ordState;
-        const startOrdTipId = ordTipId;
-        const hasSameGenesisIncumbent = Boolean(startOrdState && startOrdState.genesisId === tipInfo.genesisId && startOrdTipId);
-        let incumbentDisproved = false;
-        let bestRes = null;
-        let unverifiedHigherErr = null;
-        let lastErr = null;
-
-        const isBetterReplay = (cand, cur) => {
-          if (!cur) return true;
-          if (!DEMO_MODE && Boolean(cand.confirmationVerified) !== Boolean(cur.confirmationVerified)) {
-            return Boolean(cand.confirmationVerified);
-          }
-          return E.compareChainTips(cand.state, cur.state) > 0;
-        };
-
-        if (hasSameGenesisIncumbent) {
-          try {
-            bestRes = await replayVerifiedChainFromOrd(tipInfo.genesisId, startOrdTipId);
-          } catch (incErr) {
-            if (incErr?.isTransient) {
-              setPill('sync-pill', 'warn', `Sync transient error: ${incErr.message}`);
-              return { ok: false, transient: true, error: incErr.message || String(incErr) };
+      return withChainAdoptLock(async () => {
+        try {
+          let tipInfo, btcH;
+          if (DEMO_MODE && BOOT.tipConfigPath) {
+            [tipInfo, btcH] = await Promise.all([fetchJson(BOOT.tipConfigPath), fetchJson('/r/blockheight')]);
+          } else {
+            btcH = await fetchJson('/r/blockheight');
+            if (!BOOT.genesisId || !E.isValidInscriptionId(BOOT.genesisId)) {
+              ordBtcHeight = Number(btcH);
+              isSimulatedSeed = false;
+              setPill('sync-pill', 'warn', `Signet (${BOOT.network}) · awaiting Genesis pin`);
+              return { ok: true, awaitingGenesis: true };
             }
-            // Definitive reorg/orphan/consensus rejection on snapshotted startOrdTipId: never retain that orphaned tip!
-            incumbentDisproved = true;
-            lastErr = incErr;
+            tipInfo = { genesisId: BOOT.genesisId, tipId: BOOT.initialTipId || BOOT.genesisId, trustedCheckpoint: BOOT.trustedCheckpoint ?? null, simulated: false };
           }
-        }
+          const liveBtcH = Number(btcH);
+          if (!Number.isInteger(liveBtcH) || liveBtcH < 1) {
+            throw new Error(`Invalid /r/blockheight: ${btcH}`);
+          }
+          ordBtcHeight = liveBtcH;
+          simBtcHeight = ordBtcHeight;
+          genesisIdPinned = tipInfo.genesisId;
+          isSimulatedSeed = Boolean(tipInfo.simulated);
+          pinnedTrustedCheckpoint = tipInfo.trustedCheckpoint ?? null;
 
-        const fallbackTips = [];
-        const currentBestId = bestRes?.state?.tipId || null;
-        if (tipInfo.tipId && tipInfo.tipId !== currentBestId) fallbackTips.push(tipInfo.tipId);
-        if (tipInfo.genesisId && tipInfo.genesisId !== currentBestId && !fallbackTips.includes(tipInfo.genesisId)) {
-          fallbackTips.push(tipInfo.genesisId);
-        }
-        for (const cid of fallbackTips) {
-          try {
-            const r = await replayVerifiedChainFromOrd(tipInfo.genesisId, cid);
-            if (!DEMO_MODE && !r.confirmationVerified && bestRes?.confirmationVerified && E.compareChainTips(r.state, bestRes.state) > 0) {
-              unverifiedHigherErr = `Candidate ${shortId(r.state.tipId)} lacked Bitcoin active-block proof; retained verified ${shortId(bestRes.state.tipId)}`;
-            }
-            if (isBetterReplay(r, bestRes)) {
-              if (!DEMO_MODE && r.confirmationVerified && bestRes && !bestRes.confirmationVerified && E.compareChainTips(bestRes.state, r.state) > 0) {
-                unverifiedHigherErr = `Candidate ${shortId(bestRes.state.tipId)} lacked Bitcoin active-block proof; retained verified ${shortId(r.state.tipId)}`;
+          // Serialized inside chainAdoptLock: re-verify incumbent first, then compare boot/genesis via shared compareVerifiedReplays!
+          const startOrdTipId = ordTipId;
+          const hasSameGenesisIncumbent = Boolean(ordState && ordState.genesisId === tipInfo.genesisId && startOrdTipId);
+          let incumbentDisproved = false;
+          let bestRes = null;
+          let unverifiedHigherErr = null;
+          let lastErr = null;
+
+          if (hasSameGenesisIncumbent) {
+            try {
+              bestRes = await replayVerifiedChainFromOrd(tipInfo.genesisId, startOrdTipId);
+            } catch (incErr) {
+              if (incErr?.isTransient) {
+                setPill('sync-pill', 'warn', `Sync transient error: ${incErr.message}`);
+                return { ok: false, transient: true, error: incErr.message || String(incErr) };
               }
-              bestRes = r;
+              incumbentDisproved = true;
+              lastErr = incErr;
             }
-          } catch (e) {
-            lastErr = e;
           }
-        }
-        if (!bestRes) {
-          // Only clear flags if the live ordState is STILL the disproved snapshotted tip (never clobber a concurrent verified P2P replacement!)
-          if (incumbentDisproved && ordTipId === startOrdTipId) {
-            ordConfirmationVerified = false;
-            ordGenesisConfirmationVerified = false;
+
+          const fallbackTips = [];
+          const currentBestId = bestRes?.state?.tipId || null;
+          if (tipInfo.tipId && tipInfo.tipId !== currentBestId) fallbackTips.push(tipInfo.tipId);
+          if (tipInfo.genesisId && tipInfo.genesisId !== currentBestId && !fallbackTips.includes(tipInfo.genesisId)) {
+            fallbackTips.push(tipInfo.genesisId);
+          }
+          for (const cid of fallbackTips) {
+            try {
+              const r = await replayVerifiedChainFromOrd(tipInfo.genesisId, cid);
+              const verdict = compareVerifiedReplays(r, bestRes);
+              if (!DEMO_MODE && !r.confirmationVerified && bestRes?.confirmationVerified && E.compareChainTips(r.state, bestRes.state) > 0) {
+                unverifiedHigherErr = `Candidate ${shortId(r.state.tipId)} lacked Bitcoin active-block proof; retained verified ${shortId(bestRes.state.tipId)}`;
+              }
+              if (verdict === 'cand') {
+                if (!DEMO_MODE && r.confirmationVerified && bestRes && !bestRes.confirmationVerified && E.compareChainTips(bestRes.state, r.state) > 0) {
+                  unverifiedHigherErr = `Candidate ${shortId(bestRes.state.tipId)} lacked Bitcoin active-block proof; retained verified ${shortId(r.state.tipId)}`;
+                }
+                bestRes = r;
+              }
+            } catch (e) {
+              lastErr = e;
+            }
+          }
+          if (!bestRes) {
+            if (incumbentDisproved && ordTipId === startOrdTipId) {
+              ordConfirmationVerified = false;
+              ordGenesisConfirmationVerified = false;
+              updateSyncPill();
+              renderAll();
+            }
+            throw lastErr || new Error('No verified chain tip could be replayed');
+          }
+          const res = bestRes;
+          const resolvedTipId = res.state.tipId;
+          // Never overwrite an already-verified (and non-disproved) incumbent with an unverified candidate!
+          if (!incumbentDisproved && !DEMO_MODE && ordState && ordConfirmationVerified && !res.confirmationVerified) {
             updateSyncPill();
             renderAll();
+            return { ok: false, unverified: true, tipId: ordTipId, height: ordState.height, error: 'Bitcoin active-block proof unavailable (retained verified tip)' };
           }
-          throw lastErr || new Error('No verified chain tip could be replayed');
-        }
-        const res = bestRes;
-        const resolvedTipId = res.state.tipId;
-        // Coordinate with concurrent P2P adoption: disproof applies ONLY to startOrdTipId, NEVER to a newly adopted verified P2P tip!
-        const concurrentP2pAdopted = Boolean(
-          ordState &&
-          ordState !== startOrdState &&
-          ordTipId &&
-          ordTipId !== startOrdTipId &&
-          ordState.genesisId === tipInfo.genesisId &&
-          ordConfirmationVerified,
-        );
-        if (concurrentP2pAdopted && !isBetterReplay(res, { state: ordState, confirmationVerified: ordConfirmationVerified })) {
+          ordState = res.state;
+          ordBootState = res.bootState;
+          ordVerifiedBlocks = res.blocks;
+          ordOhlcByToken = res.ohlcMap;
+          ordLaunchHeightByToken = res.launchMap;
+          ordGenesisBtcHeight = res.genesisBtcHeight;
+          ordConfirmationVerified = res.confirmationVerified;
+          ordGenesisConfirmationVerified = res.genesisConfirmationVerified;
+          if (res.params) PARAMS = res.params;
+          if (res.genesisDoc) verifiedGenesisDoc = res.genesisDoc;
+          ordTipId = resolvedTipId;
+          inspectedHeight = res.state.height;
+          seedDemoSwapQuotes(ordState);
+          flushPreSyncEntmootBuffers();
+          invalidateProjection();
           updateSyncPill();
           renderAll();
-          return { ok: true, preserved: true, tipId: ordTipId, height: ordState.height };
+          if (!DEMO_MODE && !res.confirmationVerified) {
+            return { ok: false, unverified: true, tipId: resolvedTipId, height: res.state.height, error: 'Bitcoin active-block proof unavailable (unverified)' };
+          }
+          if (unverifiedHigherErr) {
+            return { ok: false, unverified: true, tipId: resolvedTipId, height: res.state.height, error: unverifiedHigherErr };
+          }
+          return { ok: true, tipId: resolvedTipId, height: res.state.height };
+        } catch (err) {
+          setPill('sync-pill', 'err', `Sync error: ${err?.message || err}`);
+          return { ok: false, error: err?.message || String(err) };
         }
-        // Never overwrite an already-verified (and non-disproved) incumbent with an unverified candidate!
-        if (!incumbentDisproved && !DEMO_MODE && startOrdState && ordState === startOrdState && ordConfirmationVerified && !res.confirmationVerified) {
-          updateSyncPill();
-          renderAll();
-          return { ok: false, unverified: true, tipId: ordTipId, height: ordState.height, error: 'Bitcoin active-block proof unavailable (retained verified tip)' };
-        }
-        ordState = res.state;
-        ordBootState = res.bootState;
-        ordVerifiedBlocks = res.blocks;
-        ordOhlcByToken = res.ohlcMap;
-        ordLaunchHeightByToken = res.launchMap;
-        ordGenesisBtcHeight = res.genesisBtcHeight;
-        ordConfirmationVerified = res.confirmationVerified;
-        ordGenesisConfirmationVerified = res.genesisConfirmationVerified;
-        if (res.params) PARAMS = res.params;
-        if (res.genesisDoc) verifiedGenesisDoc = res.genesisDoc;
-        ordTipId = resolvedTipId;
-        inspectedHeight = res.state.height;
-        seedDemoSwapQuotes(ordState);
-        flushPreSyncEntmootBuffers();
-        invalidateProjection();
-        updateSyncPill();
-        renderAll();
-        if (!DEMO_MODE && !res.confirmationVerified) {
-          return { ok: false, unverified: true, tipId: resolvedTipId, height: res.state.height, error: 'Bitcoin active-block proof unavailable (unverified)' };
-        }
-        if (unverifiedHigherErr) {
-          return { ok: false, unverified: true, tipId: resolvedTipId, height: res.state.height, error: unverifiedHigherErr };
-        }
-        return { ok: true, tipId: resolvedTipId, height: res.state.height };
-      } catch (err) {
-        setPill('sync-pill', 'err', `Sync error: ${err?.message || err}`);
-        return { ok: false, error: err?.message || String(err) };
-      }
+      });
     }
 
     // Xverse Bitcoin Wallet Integration (raw WBIP004 / JSON-RPC 2.0, zero external deps)

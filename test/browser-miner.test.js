@@ -214,6 +214,7 @@ function loadUiMinerHarness(overrides = {}) {
       selectFuelUtxosForTarget,
       waitForCommitVisibleOnRelay,
       postRevealWithPropagationRetry,
+      canRetryBrowserReveal,
       retryBrowserRevealBroadcast,
       copyText,
       fundFuelWalletFromXverse,
@@ -1535,9 +1536,12 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hMissing.signetMinerState.pendingLoopReveal, null);
     hMissing.stopSignetMinerConfirmPoll();
 
-    // 3j. Passive poll 5x404 exposes Retry Broadcast (without unlocking on 404 alone); verified anchor expiry retires gate while keeping recovery!
+    // 3j. Passive poll 5x404 exposes Retry Broadcast (without unlocking on 404 alone); inconclusive validation keeps gate intact;
+    //     verified anchor expiry retires gate & hides Retry Broadcast while keeping recovery; late retry never overwrites verified confirmation!
     let xPassiveTick = null;
     const expiredHeight = cand.btcRef.h + easyParams.btcRefMaxLag + 5;
+    let xHeightResp = null; // null height -> inconclusive!
+    let xHashResp = 'not-a-valid-hash'; // malformed hash -> inconclusive!
     const hXMissing = loadUiMinerHarness({
       ordState: baseState,
       ordConfirmationVerified: true,
@@ -1545,8 +1549,8 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       setInterval: (fn) => { xPassiveTick = fn; return 777; },
       clearInterval: () => { xPassiveTick = null; },
       fetch: async (url) => {
-        if (url === '/r/blockheight') return new Response(JSON.stringify(expiredHeight), { status: 200 });
-        if (url === `/r/blockhash/${cand.btcRef.h}`) return new Response(JSON.stringify(cand.btcRef.hash), { status: 200 });
+        if (url === '/r/blockheight') return new Response(JSON.stringify(xHeightResp), { status: 200 });
+        if (url === `/r/blockhash/${cand.btcRef.h}`) return new Response(JSON.stringify(xHashResp), { status: 200 });
         if (url.startsWith('/api/tx/') && url.endsWith('/status')) return new Response('not found', { status: 404 });
         return new Response('not found', { status: 404 });
       },
@@ -1567,18 +1571,91 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       announcement: hXMissing.signetMinerState.announcement,
       recoveryRec: xRec,
       missingPolls: 0,
+      missingNoticeShown: false,
     };
     hXMissing.startSignetMinerConfirmPoll(1, '37'.repeat(32), hXMissing.signetMinerState.announcement, xRec);
     for (let i = 0; i < 5; i++) await xPassiveTick();
     assert.equal(hXMissing.signetMinerState.broadcastOk, false, 'Passive 5x404 must offer Retry Broadcast');
+    assert.equal(hXMissing.canRetryBrowserReveal(1), true);
     assert.equal(hXMissing.signetMinerState.phase, 'manual_push');
     assert(hXMissing.signetMinerState.pendingLoopReveal !== null, '404 alone must NOT unlock mining gate');
-    // Validated retry verifies anchor expiry -> retires gate cleanly while keeping full recovery bundle intact!
+    // Inconclusive null height / malformed hash must refuse POST yet keep gate & passive poll INTACT!
+    await hXMissing.retryBrowserRevealBroadcast(1);
+    assert(hXMissing.signetMinerState.pendingLoopReveal !== null, 'Null height must NOT retire mining gate');
+    assert(typeof xPassiveTick === 'function', 'Null height must NOT stop passive poll');
+    xHeightResp = cand.btcRef.h;
+    xHashResp = 'not-hex';
+    await hXMissing.retryBrowserRevealBroadcast(1);
+    assert(hXMissing.signetMinerState.pendingLoopReveal !== null, 'Malformed hash must NOT retire mining gate');
+    assert(typeof xPassiveTick === 'function', 'Malformed hash must NOT stop passive poll');
+    // Well-formed verified anchor expiry retires gate & hides Retry Broadcast while keeping full recovery bundle!
+    xHeightResp = expiredHeight;
+    xHashResp = cand.btcRef.hash;
     const retryExpired = await hXMissing.retryBrowserRevealBroadcast(1);
     assert.equal(retryExpired, false);
     assert.equal(hXMissing.signetMinerState.pendingLoopReveal, null, 'Verified anchor expiry must retire mining gate');
+    assert.equal(hXMissing.canRetryBrowserReveal(1), false, 'Retired attempt must hide Retry Broadcast');
     assert.equal(hXMissing.signetMinerState.recoveryRecords.length, 1, 'Recovery bundle must remain preserved after anchor expiry');
     assert.equal(xRec.status, 'stale_before_broadcast');
     assert.equal(xPassiveTick, null, 'Passive poll must stop when gate retires on verified expiry');
+
+    // 3k. Late retry expiry or late retry POST receipt must NEVER overwrite verified confirmation!
+    let releaseLateExpiry;
+    let latePassiveTick = null;
+    const hLateWin = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      setInterval: (fn) => { latePassiveTick = fn; return 888; },
+      clearInterval: () => { latePassiveTick = null; },
+      replayVerifiedChainFromOrd: async (_g, tipId) => ({
+        confirmationVerified: true,
+        state: { tipId, height: 1 },
+      }),
+      fetch: async (url) => {
+        if (url === '/r/blockheight') {
+          return new Promise((resolve) => {
+            releaseLateExpiry = () => resolve(new Response(JSON.stringify(expiredHeight), { status: 200 }));
+          });
+        }
+        if (url === `/r/blockhash/${cand.btcRef.h}`) return new Response(JSON.stringify(cand.btcRef.hash), { status: 200 });
+        if (url.startsWith('/api/tx/') && url.endsWith('/status')) {
+          return new Response(JSON.stringify({ confirmed: true, block_height: 333111 }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const lateRec = { attemptId: 1, status: 'manual_push', commitTxid: 'bb'.repeat(32) };
+    hLateWin.signetMinerState.activeAttemptId = 1;
+    hLateWin.signetMinerState.broadcastOk = false;
+    hLateWin.signetMinerState.revealHex = '02000000ff' + '00'.repeat(60);
+    hLateWin.signetMinerState.revealTxid = '38'.repeat(32);
+    hLateWin.signetMinerState.inscriptionId = `${'38'.repeat(32)}i0`;
+    hLateWin.signetMinerState.announcement = { id: `${'38'.repeat(32)}i0`, h: 1, prev: genesisId };
+    hLateWin.signetMinerState.activeValidation = { candidate: cand, parentTipId: genesisId, parentHeight: 0 };
+    hLateWin.signetMinerState.recoveryRecords = [lateRec];
+    hLateWin.signetMinerState.pendingLoopReveal = {
+      attemptId: 1,
+      revealTxid: '38'.repeat(32),
+      inscriptionId: `${'38'.repeat(32)}i0`,
+      announcement: hLateWin.signetMinerState.announcement,
+      recoveryRec: lateRec,
+      missingPolls: 5,
+      missingNoticeShown: true,
+    };
+    hLateWin.startSignetMinerConfirmPoll(1, '38'.repeat(32), hLateWin.signetMinerState.announcement, lateRec);
+    const lateRetryP = hLateWin.retryBrowserRevealBroadcast(1);
+    await new Promise((r) => setTimeout(r, 10));
+    // While retry validation is in-flight, passive poll verifies confirmation (with adoption still held!)
+    await latePassiveTick();
+    assert.equal(lateRec.status, 'confirmed');
+    assert.equal(hLateWin.signetMinerState.recordedConfirmAttempts.has(1), true);
+    // Now release the expired anchor response -> late retry MUST NOT downgrade confirmed record or retire unadopted gate!
+    releaseLateExpiry();
+    await lateRetryP;
+    assert.equal(lateRec.status, 'confirmed', 'Late retry expiry must never overwrite confirmed record');
+    assert(hLateWin.signetMinerState.pendingLoopReveal !== null, 'Late retry expiry must not retire unadopted confirmed gate');
+    assert(typeof latePassiveTick === 'function', 'Late retry expiry must not stop passive poll before adoption');
+    hLateWin.stopSignetMinerConfirmPoll();
   });
 });

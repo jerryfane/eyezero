@@ -2955,6 +2955,8 @@
       return lastRes;
     }
 
+    const RELAY_MISSING_RETRY_THRESHOLD = 5;
+
     function registerBroadcastedReveal({
       attemptId,
       revealTxid,
@@ -2974,6 +2976,7 @@
         announcement,
         recoveryRec,
         missingPolls: 0,
+        missingNoticeShown: false,
       };
       if (startPassivePoll) {
         startSignetMinerConfirmPoll(attemptId, revealTxid, announcement, recoveryRec);
@@ -2981,7 +2984,7 @@
     }
 
     function markPendingRevealMissingOnRelay({ attemptId, revealTxid, recoveryRec }) {
-      if (signetMinerState.activeAttemptId !== attemptId) return;
+      if (signetMinerState.activeAttemptId !== attemptId || signetMinerState.recordedConfirmAttempts.has(attemptId)) return;
       signetMinerState.broadcastOk = false;
       if (recoveryRec) recoveryRec.status = 'manual_push';
       signetMinerState.error = `Reveal ${shortId(revealTxid)} missing on relay; click RETRY BROADCAST or keep waiting for confirmation.`;
@@ -2990,12 +2993,44 @@
       renderSignetMinerUi();
     }
 
+    function observePendingRevealRelayStatus({ attemptId, revealTxid, recoveryRec, found }) {
+      const pend = signetMinerState.pendingLoopReveal?.attemptId === attemptId ? signetMinerState.pendingLoopReveal : null;
+      if (!pend || signetMinerState.recordedConfirmAttempts.has(attemptId)) {
+        return { reachedThreshold: false };
+      }
+      if (found) {
+        pend.missingPolls = 0;
+        pend.missingNoticeShown = false;
+        return { reachedThreshold: false };
+      }
+      pend.missingPolls = (pend.missingPolls || 0) + 1;
+      if (pend.missingPolls >= RELAY_MISSING_RETRY_THRESHOLD) {
+        if (!pend.missingNoticeShown) {
+          pend.missingNoticeShown = true;
+          markPendingRevealMissingOnRelay({ attemptId, revealTxid, recoveryRec });
+        }
+        return { reachedThreshold: true };
+      }
+      return { reachedThreshold: false };
+    }
+
+    function canRetryBrowserReveal(attemptId = signetMinerState.activeAttemptId) {
+      const id = Number(attemptId);
+      if (!Number.isInteger(id) || id <= 0) return false;
+      if (signetMinerState.activeAttemptId !== id) return false;
+      if (signetMinerState.recordedConfirmAttempts.has(id)) return false;
+      if (!signetMinerState.revealHex || !signetMinerState.revealTxid || signetMinerState.broadcastOk) return false;
+      const rec = signetMinerState.recoveryRecords.find((r) => r.attemptId === id) || null;
+      if (rec && (rec.status === 'stale_before_broadcast' || rec.status === 'confirmed' || rec.status === 'consensus_rejected')) {
+        return false;
+      }
+      return true;
+    }
+
     async function retryBrowserRevealBroadcast(expectedAttemptId = signetMinerState.activeAttemptId) {
       const attemptId = Number(expectedAttemptId);
-      if (!Number.isInteger(attemptId) || attemptId <= 0) return false;
       if (signetMinerState.loopRunning || signetMinerState.busy || fuelWalletState.busy || xverseState.busy) return false;
-      if (signetMinerState.activeAttemptId !== attemptId) return false;
-      if (!signetMinerState.revealHex || !signetMinerState.revealTxid || signetMinerState.broadcastOk) return false;
+      if (!canRetryBrowserReveal(attemptId)) return false;
 
       const revealHex = signetMinerState.revealHex;
       const revealTxid = signetMinerState.revealTxid;
@@ -3003,7 +3038,7 @@
       const announcement = signetMinerState.announcement ? { ...signetMinerState.announcement } : null;
       const validationCtx = signetMinerState.activeValidation ? { ...signetMinerState.activeValidation } : null;
       const recoveryRec = signetMinerState.recoveryRecords.find((r) => r.attemptId === attemptId) || null;
-      const isOwned = () => signetMinerState.activeAttemptId === attemptId;
+      const isStillRetryable = () => canRetryBrowserReveal(attemptId);
 
       signetMinerState.busy = true;
       renderSignetMinerUi();
@@ -3014,9 +3049,9 @@
         const bRes = await postRevealWithPropagationRetry(revealHex, revealTxid, validationCtx, {
           maxAttempts: 3,
           delayMs: 1500,
-          isAttemptCurrent: isOwned,
+          isAttemptCurrent: isStillRetryable,
         });
-        if (!isOwned()) return false;
+        if (!isStillRetryable()) return false;
         if (bRes.ok) {
           registerBroadcastedReveal({
             attemptId,
@@ -3033,7 +3068,7 @@
         showMsg('action-msg', `Broadcast retry failed: ${bRes.message}`, 'err-b');
         return false;
       } catch (staleErr) {
-        if (!isOwned()) return false;
+        if (!isStillRetryable()) return false;
         if (staleErr?.isStaleCandidate) {
           if (recoveryRec) recoveryRec.status = 'stale_before_broadcast';
           if (signetMinerState.pendingLoopReveal?.attemptId === attemptId) {
@@ -3339,20 +3374,25 @@
               const r = await fetch(`/api/tx/${pend.revealTxid}/status`, { signal: sig });
               if (!isLoopActive()) break;
               if (r.status === 404) {
-                pend.missingPolls = (pend.missingPolls || 0) + 1;
-                if (pend.missingPolls >= 5) {
-                  markPendingRevealMissingOnRelay({
-                    attemptId: pend.attemptId,
-                    revealTxid: pend.revealTxid,
-                    recoveryRec: pend.recoveryRec,
-                  });
+                const obs = observePendingRevealRelayStatus({
+                  attemptId: pend.attemptId,
+                  revealTxid: pend.revealTxid,
+                  recoveryRec: pend.recoveryRec,
+                  found: false,
+                });
+                if (obs.reachedThreshold) {
                   startSignetMinerConfirmPoll(pend.attemptId, pend.revealTxid, pend.announcement, pend.recoveryRec);
                   signetMinerState.loopRunning = false;
                   break;
                 }
               } else if (r.ok) {
                 const st = await r.json();
-                pend.missingPolls = 0;
+                observePendingRevealRelayStatus({
+                  attemptId: pend.attemptId,
+                  revealTxid: pend.revealTxid,
+                  recoveryRec: pend.recoveryRec,
+                  found: true,
+                });
                 if (st?.confirmed && Number.isInteger(st.block_height) && st.block_height >= 1) {
                   let replayed = null;
                   try {
@@ -3965,10 +4005,11 @@
       }
       // Verify parent block itself is Merkle-verified on the active Bitcoin chain FIRST,
       // then re-read live tip & anchor hash AFTER replay so any reorg during parent replay fails closed!
+      // Only tag isStaleCandidate=true on well-formed evidence of staleness (never on inconclusive/missing proofs or malformed responses).
       if (expectedParentId && expectedParentId !== genesisIdPinned) {
         const parentReplay = await replayVerifiedChainFromOrd(genesisIdPinned, expectedParentId);
         if (!parentReplay?.confirmationVerified || parentReplay.state?.tipId !== expectedParentId) {
-          throw staleError(`Parent block ${shortId(expectedParentId)} failed active-chain Merkle verification`);
+          throw new Error(`Parent block ${shortId(expectedParentId)} could not be Merkle-verified on active chain`);
         }
         if (parentReplay.state.tipBtcHeight > candidate.btcRef.h) {
           throw staleError(`Parent block ${shortId(expectedParentId)} reconfirmed at #${parentReplay.state.tipBtcHeight} above candidate anchor #${candidate.btcRef.h}`);
@@ -3981,9 +4022,12 @@
       const liveHeight = Number(liveHeightRaw);
       const liveAnchorHash = String(liveAnchorHashRaw || '').toLowerCase();
       if (!Number.isInteger(liveHeight) || liveHeight < candidate.btcRef.h) {
-        throw staleError(`Signet tip #${liveHeight} is behind candidate anchor #${candidate.btcRef.h}`);
+        throw new Error(`Signet tip #${liveHeight} is invalid or behind candidate anchor #${candidate.btcRef.h}`);
       }
-      if (!HEX64_RE.test(liveAnchorHash) || liveAnchorHash !== candidate.btcRef.hash.toLowerCase()) {
+      if (!HEX64_RE.test(liveAnchorHash)) {
+        throw new Error(`Invalid Signet blockhash response for anchor #${candidate.btcRef.h}`);
+      }
+      if (liveAnchorHash !== candidate.btcRef.hash.toLowerCase()) {
         throw staleError(`Signet anchor block #${candidate.btcRef.h} reorged (${shortId(candidate.btcRef.hash)} -> ${shortId(liveAnchorHash)})`);
       }
       if (liveHeight + 1 > candidate.btcRef.h + PARAMS.btcRefMaxLag) {
@@ -4055,10 +4099,6 @@
       let inFlight = false;
 
       const isPollActive = () => signetMinerState.activePollAttemptId === attemptId && !ctrl.signal.aborted;
-      let missingPolls = signetMinerState.pendingLoopReveal?.attemptId === attemptId
-        ? (signetMinerState.pendingLoopReveal.missingPolls || 0)
-        : 0;
-      let missingNoticeShown = missingPolls >= 5;
 
       const tick = async () => {
         if (!isPollActive() || inFlight) return;
@@ -4070,23 +4110,13 @@
           const r = await fetch(`/api/tx/${revealTxid}/status`, { signal: sig });
           if (!isPollActive()) return;
           if (r.status === 404) {
-            missingPolls += 1;
-            if (signetMinerState.pendingLoopReveal?.attemptId === attemptId) {
-              signetMinerState.pendingLoopReveal.missingPolls = missingPolls;
-            }
-            if (missingPolls >= 5 && !missingNoticeShown) {
-              missingNoticeShown = true;
-              markPendingRevealMissingOnRelay({ attemptId, revealTxid, recoveryRec });
-            }
+            observePendingRevealRelayStatus({ attemptId, revealTxid, recoveryRec, found: false });
             return;
           }
           if (!r.ok) return;
           const st = await r.json();
           if (!isPollActive()) return;
-          missingPolls = 0;
-          if (signetMinerState.pendingLoopReveal?.attemptId === attemptId) {
-            signetMinerState.pendingLoopReveal.missingPolls = 0;
-          }
+          observePendingRevealRelayStatus({ attemptId, revealTxid, recoveryRec, found: true });
           if (st?.confirmed && Number.isInteger(st.block_height) && st.block_height >= 1) {
             // Verify full EyeZero consensus replay before marking confirmed (Bitcoin inclusion alone is not EyeZero validity)
             const insId = announcement?.id || `${revealTxid}i0`;
@@ -4568,7 +4598,7 @@
           onclick: () => startContinuousSignetMining(),
         }, signetMinerState.mode === 'fuel' ? 'START MINING' : 'MINE 1 BLOCK (XVERSE)'));
       }
-      if (signetMinerState.revealHex && signetMinerState.revealTxid && !signetMinerState.broadcastOk) {
+      if (canRetryBrowserReveal()) {
         const retryAttemptId = signetMinerState.activeAttemptId;
         primaryBtns.push(el('button', {
           class: 'btn-ghost',
@@ -4830,7 +4860,7 @@
           onclick: () => mineSignetBlockWithXverse(),
         }, xverseState.connected ? 'MINE NEXT SIGNET BLOCK' : 'CONNECT XVERSE & MINE'));
       }
-      if (signetMinerState.revealHex && signetMinerState.revealTxid && !signetMinerState.broadcastOk) {
+      if (canRetryBrowserReveal()) {
         const retryAttemptId = signetMinerState.activeAttemptId;
         actions.push(el('button', {
           class: 'btn-ghost',

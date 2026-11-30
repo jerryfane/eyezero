@@ -1,11 +1,58 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { runInNewContext } from 'node:vm';
 import * as E from '../engine/src/index.js';
 import { createSignetGateway } from '../scripts/signet-gateway.mjs';
+
+function nodeSha256(...bufs) {
+  const h = createHash('sha256');
+  for (const b of bufs) h.update(b);
+  return h.digest();
+}
+
+function nodeTaggedHash(tag, ...bufs) {
+  const tagHash = nodeSha256(Buffer.from(tag, 'utf8'));
+  return nodeSha256(tagHash, tagHash, ...bufs);
+}
+
+function nodeVarInt(n) {
+  if (n < 0xfd) return Buffer.from([n]);
+  if (n <= 0xffff) { const b = Buffer.alloc(3); b[0] = 0xfd; b.writeUInt16LE(n, 1); return b; }
+  const b = Buffer.alloc(5); b[0] = 0xfe; b.writeUInt32LE(n, 1); return b;
+}
+
+// 100% independent BIP-341 Tapscript SIGHASH_DEFAULT implementation using Node's OpenSSL SHA-256
+function independentBip341TapscriptSighash({
+  version, lockTime, prevTxidLE, prevVout, sequence, prevAmount, prevScriptPubKey, outAmount, outScriptPubKey, tapscript,
+}) {
+  const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0, 0); return b; };
+  const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v), 0); return b; };
+  const leafHash = nodeTaggedHash('TapLeaf', Buffer.from([0xc0]), nodeVarInt(tapscript.length), Buffer.from(tapscript));
+  const shaPrevouts = nodeSha256(Buffer.from(prevTxidLE), u32(prevVout));
+  const shaAmounts = nodeSha256(u64(prevAmount));
+  const shaSpks = nodeSha256(nodeVarInt(prevScriptPubKey.length), Buffer.from(prevScriptPubKey));
+  const shaSeqs = nodeSha256(u32(sequence));
+  const shaOuts = nodeSha256(u64(outAmount), nodeVarInt(outScriptPubKey.length), Buffer.from(outScriptPubKey));
+  return new Uint8Array(nodeTaggedHash(
+    'TapSighash',
+    Buffer.from([0x00, 0x00]),
+    u32(version),
+    u32(lockTime),
+    shaPrevouts,
+    shaAmounts,
+    shaSpks,
+    shaSeqs,
+    shaOuts,
+    Buffer.from([0x02]),
+    u32(0),
+    leafHash,
+    Buffer.from([0x00]),
+    u32(0xffffffff),
+  ));
+}
 
 function doubleSha256ReversedHex(bytes) {
   const h = E.sha256(E.sha256(bytes));
@@ -84,6 +131,10 @@ function loadUiMinerHarness(overrides = {}) {
   const code = html.slice(xvStart, navStart);
 
   const msgs = [];
+  const domNodes = {
+    'signet-mine-btn': { hidden: false, disabled: false, title: '', textContent: '' },
+    'signet-miner-card': { hidden: false, children: [], replaceChildren(...kids) { this.children = kids; } },
+  };
   const ctx = {
     E,
     window: { self: null, top: null },
@@ -112,8 +163,8 @@ function loadUiMinerHarness(overrides = {}) {
     DEMO_MODE: false,
     PARAMS: E.V1_SIGNET_PARAMS,
     FETCH_TIMEOUT_MS: 5000,
-    $: () => null,
-    el: () => ({}),
+    $: (id) => domNodes[id] ?? null,
+    el: (tag, attrs, ...kids) => ({ tag, attrs, kids }),
     fmtI0: () => '0',
     shortId: (s) => String(s || '').slice(0, 8),
     copyText: () => {},
@@ -212,7 +263,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(sigBytes.length, 64);
     assert.equal(E.bytesToHex(tapscriptBytes), E.bytesToHex(commit.tapscript));
     assert.equal(E.bytesToHex(controlBlockBytes), E.bytesToHex(commit.controlBlock));
-    const independentSighash = E.computeTapscriptSighash({
+    const independentSighash = independentBip341TapscriptSighash({
       version: parsed.version,
       lockTime: parsed.lockTime,
       prevTxidLE: parsed.prevTxidLE,
@@ -222,7 +273,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       prevScriptPubKey: commit.commitSpk,
       outAmount: parsed.outAmount,
       outScriptPubKey: parsed.outScriptPubKey,
-      leafHash: E.tapLeafHash(tapscriptBytes),
+      tapscript: tapscriptBytes,
     });
     assert.equal(E.schnorrVerify(independentSighash, commit.revealPubKey, sigBytes), true);
 
@@ -480,7 +531,8 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(sendTransferCalls, 0);
     assert.match(hSwitch.signetMinerState.error || '', /network or account changed|Signet/i);
 
-    // D. Complete recovery bundle created before funding and retained across a second attempt when outpoint lookup fails
+    // D. Complete recovery bundle created & rendered with live miner card DOM before funding (no BigInt stringify throw!)
+    //    and retained across a second attempt when outpoint lookup fails
     let txCounter = 0;
     const provFunded = makeProvider({
       onRequest: async (method) => {
@@ -504,15 +556,76 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     hRec.ctx.window.BitcoinProvider = provFunded;
     await hRec.mineSignetBlockWithXverse();
     await hRec.mineSignetBlockWithXverse();
+    assert.equal(txCounter, 2, 'Expected both attempts to reach sendTransfer with rendered miner card');
     assert.equal(hRec.signetMinerState.recoveryRecords.length, 2);
     for (const rec of hRec.signetMinerState.recoveryRecords) {
       assert.equal(rec.kind, 'eyezero-browser-miner-recovery');
       assert.match(rec.revealPrivHex, /^[0-9a-f]{64}$/);
+      assert.match(rec.targetHex, /^0x[0-9a-f]+$/);
+      assert.doesNotThrow(() => JSON.stringify(rec));
       assert(rec.tapscriptHex.length > 40);
       assert.match(rec.leafHashHex, /^[0-9a-f]{64}$/);
       assert.match(rec.controlBlockHex, /^[0-9a-f]{66}$/);
       assert.match(rec.commitTxid, /^[0-9a-f]{64}$/);
     }
+
+    // D2. Failed getAddresses after switching network must refuse funding (no stale cached address)
+    let staleAddrCalls = 0;
+    const provBadAddr = makeProvider({
+      initialNet: 'Testnet',
+      onRequest: async (method) => {
+        if (method === 'getAddresses') return { status: 'error', error: { code: -32000, message: 'unavailable' } };
+        if (method === 'sendTransfer') { staleAddrCalls++; return { status: 'success', result: { txid: '99'.repeat(32) } }; }
+      },
+    });
+    const hBadAddr = loadUiMinerHarness({ ordState: baseState, ordConfirmationVerified: true });
+    hBadAddr.ctx.window.BitcoinProvider = provBadAddr;
+    await hBadAddr.mineSignetBlockWithXverse();
+    assert.equal(staleAddrCalls, 0);
+
+    // D3. Eligibility changing during final wallet_getNetwork must stop sendTransfer
+    let raceCalls = 0;
+    let getNetCount = 0;
+    const hRace = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      fetch: async (url) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        return new Response('not found', { status: 404 });
+      },
+    });
+    hRace.ctx.window.BitcoinProvider = makeProvider({
+      onRequest: async (method) => {
+        if (method === 'wallet_getNetwork') {
+          getNetCount++;
+          if (getNetCount >= 2) { hRace.ctx.simActive = true; hRace.ctx.ordConfirmationVerified = false; }
+          return { status: 'success', result: { bitcoin: { name: 'Signet' } } };
+        }
+        if (method === 'sendTransfer') { raceCalls++; return { status: 'success', result: { txid: '88'.repeat(32) } }; }
+      },
+    });
+    await hRace.mineSignetBlockWithXverse();
+    assert.equal(raceCalls, 0);
+
+    // D4. Ambiguous transport error from sendTransfer must preserve recovery bundle (not delete it)
+    const hAmb = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      fetch: async (url) => {
+        if (url === '/r/blockheight') return new Response(JSON.stringify(333110), { status: 200 });
+        if (url === '/r/blockhash/333110') return new Response(JSON.stringify('00'.repeat(32)), { status: 200 });
+        return new Response('not found', { status: 404 });
+      },
+    });
+    hAmb.ctx.window.BitcoinProvider = makeProvider({
+      onRequest: async (method) => {
+        if (method === 'sendTransfer') throw new Error('extension port closed mid-flight');
+      },
+    });
+    await hAmb.mineSignetBlockWithXverse();
+    assert.equal(hAmb.signetMinerState.recoveryRecords.length, 1);
+    assert.equal(hAmb.signetMinerState.recoveryRecords[0].status, 'funding_ambiguous');
 
     // E. Unrelated HTTP 200 body must NOT be treated as broadcast receipt
     const hRelay = loadUiMinerHarness({

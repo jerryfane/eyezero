@@ -1568,12 +1568,21 @@
           }
         }
         const txids = await getVerifiedBlockTxids(activeConfHash);
-        if (txids === null) return false;
+        if (txids === null) return { verified: false, derivedNumber: null };
         const revealTxid = inscriptionId.slice(0, 64).toLowerCase();
         if (!txids.has(revealTxid)) {
           throw new Error(`Inscription ${inscriptionId} reveal tx is not included in active Bitcoin block #${meta.height}`);
         }
-        return true;
+        let txIndex = 0;
+        for (const id of txids) {
+          if (id === revealTxid) break;
+          txIndex += 1;
+        }
+        const insIdx = Number(inscriptionId.slice(65));
+        const candidateNum = (txIndex < 100_000 && Number.isInteger(insIdx) && insIdx >= 0 && insIdx < 1000)
+          ? (meta.height * 100_000 + txIndex) * 1000 + insIdx
+          : null;
+        return { verified: true, derivedNumber: Number.isSafeInteger(candidateNum) ? candidateNum : null };
       }
 
       // Pipeline Round-Trip #1: fetch Genesis metadata + Genesis JSON + Tip block/metadata all in parallel!
@@ -1635,7 +1644,6 @@
             ? [cachedBody, await fetchJson(`/r/inscription/${cursor}`)]
             : await Promise.all([fetchJson(`/content/${cursor}`), fetchJson(`/r/inscription/${cursor}`)]);
         if (!Number.isInteger(meta?.height) || meta.height < 1) throw new Error(`Block ${cursor} is unconfirmed on ord`);
-        if (!Number.isSafeInteger(meta?.number) || meta.number < 0) throw new Error(`Block ${cursor} lacks valid ordinal inscription number`);
         if (!Number.isInteger(blkBody?.btcRef?.h) || blkBody.btcRef.h < 0) throw new Error(`Invalid btcRef.h in ${cursor}`);
         if (typeof blkBody?.prev !== 'string' || !E.isValidInscriptionId(blkBody.prev)) throw new Error(`Invalid prev in ${cursor}`);
         // Pipeline blockhash & active-block Merkle checks in background while walking blk.prev!
@@ -1671,14 +1679,23 @@
       if (!checkpointBoot && cursor !== genesisId) throw new Error('Ancestry did not reach pinned genesis');
 
       // Await ALL pipelined active-chain hash & raw-block Merkle membership checks before replaying or caching!
-      const [genesisConfirmationVerified, , childVerifyResults] = await Promise.all([
+      const [genesisVerifyRes, , childVerifyResults] = await Promise.all([
         genesisVerifyPromise,
         Promise.all(childHashPromises),
         Promise.all(childVerifyPromises),
       ]);
-      const confirmationVerified = genesisConfirmationVerified && childVerifyResults.every(Boolean);
+      const genesisConfirmationVerified = Boolean(genesisVerifyRes?.verified);
+      const confirmationVerified = genesisConfirmationVerified && childVerifyResults.every((r) => Boolean(r?.verified));
       if (needGenesisDoc) contentBodyCache.set(genesisId, rawGenesisDoc);
       if (checkpointEntry && checkpointBody) contentBodyCache.set(checkpointEntry.block.id, checkpointBody);
+      for (let i = 0; i < rawChain.length; i++) {
+        const vRes = childVerifyResults[i];
+        const rawNum = rawChain[i].meta?.number;
+        const hasHostNum = Number.isSafeInteger(rawNum) && rawNum >= 0;
+        const hasDerivedNum = Number.isSafeInteger(vRes?.derivedNumber) && vRes.derivedNumber >= 0;
+        rawChain[i].resolvedNumber = hasDerivedNum ? vRes.derivedNumber : (hasHostNum ? rawNum : 0);
+        rawChain[i].orderResolved = hasDerivedNum || hasHostNum;
+      }
       rawChain.reverse();
 
       const bootState = checkpointBoot ?? E.createGenesisState(genesisId, replayParams, genesisMeta.height);
@@ -1686,15 +1703,17 @@
       const blocks = checkpointEntry ? [checkpointEntry] : [];
       const ohlcMap = new Map();
       const launchMap = new Map();
-      for (const { blk, blkBody, meta } of rawChain) {
+      let tipOrderResolved = true;
+      for (const { blk, blkBody, meta, resolvedNumber, orderResolved } of rawChain) {
         const prev = s;
-        const ctx = { btcHeight: meta.height, inscriptionNumber: meta.number, getBlockHash: (h) => freshHashes.get(h) ?? null };
+        const ctx = { btcHeight: meta.height, inscriptionNumber: resolvedNumber, getBlockHash: (h) => freshHashes.get(h) ?? null };
         s = E.applyBlock(s, blk, ctx, replayParams);
+        tipOrderResolved = orderResolved;
         recordBlockOhlc(ohlcMap, launchMap, prev, s, blk, meta.height, replayParams);
         contentBodyCache.set(blk.id, blkBody);
-        blocks.push({ block: blk, meta });
+        blocks.push({ block: blk, meta: { ...meta, number: resolvedNumber } });
       }
-      return { state: s, bootState, blocks, ohlcMap, launchMap, genesisBtcHeight: genesisMeta.height, confirmationVerified, genesisConfirmationVerified, genesisDoc, params: replayParams };
+      return { state: s, bootState, blocks, ohlcMap, launchMap, genesisBtcHeight: genesisMeta.height, confirmationVerified, genesisConfirmationVerified, tipOrderResolved, genesisDoc, params: replayParams };
     }
 
     function updateSyncPill() {
@@ -1721,6 +1740,7 @@
           try {
             const candidate = await replayVerifiedChainFromOrd(genesisIdPinned, tipId);
             let incumbentValid = false;
+            let incumbentOrderResolved = true;
             if (ordTipId) {
               try {
                 const prevConf = ordConfirmationVerified;
@@ -1732,6 +1752,7 @@
                 ordLaunchHeightByToken = rechecked.launchMap;
                 ordConfirmationVerified = rechecked.confirmationVerified;
                 ordGenesisConfirmationVerified = rechecked.genesisConfirmationVerified;
+                incumbentOrderResolved = rechecked.tipOrderResolved !== false;
                 incumbentValid = true;
                 if (ordConfirmationVerified !== prevConf) { updateSyncPill(); renderAll(); }
               } catch (incErr) {
@@ -1740,6 +1761,17 @@
               }
             }
             if (incumbentValid && ordConfirmationVerified && !candidate.confirmationVerified) continue;
+            if (
+              incumbentValid &&
+              ordState &&
+              candidate.state.tipId !== ordState.tipId &&
+              candidate.state.cumulativeWork === ordState.cumulativeWork &&
+              candidate.state.tipBtcHeight === ordState.tipBtcHeight &&
+              (!incumbentOrderResolved || candidate.tipOrderResolved === false)
+            ) {
+              showMsg('action-msg', `Unresolved equal-work same-block fork tie between ${shortId(ordState.tipId)} and ${shortId(candidate.state.tipId)} (missing ordinal order).`, 'err-b');
+              continue;
+            }
             const tipCmp = (!incumbentValid || !ordState) ? 1 : E.compareChainTips(candidate.state, ordState);
             if (incumbentValid && ordState && candidate.state.tipId !== ordState.tipId && tipCmp === 0) {
               showMsg('action-msg', `Unresolved equal-work fork tie between ${shortId(ordState.tipId)} and ${shortId(candidate.state.tipId)} (identical height & ordinal number).`, 'err-b');
@@ -1993,22 +2025,22 @@
 
     async function xverseRpc(prov, method, params = null) {
       if (!prov || typeof prov.request !== 'function') {
-        return { ok: false, code: -1, message: 'No pinned Xverse wallet provider available' };
+        return { ok: false, explicitError: false, code: -1, message: 'No pinned Xverse wallet provider available' };
       }
       try {
         const res = await prov.request(method, params);
         if (res && typeof res === 'object') {
           if (res.status === 'error' || res.error) {
             const errObj = res.error || {};
-            return { ok: false, code: errObj.code ?? -1, message: errObj.message || 'Xverse request rejected' };
+            return { ok: false, explicitError: true, code: errObj.code ?? -1, message: errObj.message || 'Xverse request rejected' };
           }
           if (res.status === 'success' || 'result' in res) {
             return { ok: true, result: res.result };
           }
         }
-        return { ok: false, code: -1, message: 'Unexpected response from Xverse provider' };
+        return { ok: false, explicitError: false, code: -1, message: 'Unexpected response from Xverse provider' };
       } catch (err) {
-        return { ok: false, code: err?.code ?? -1, message: err?.message || String(err) };
+        return { ok: false, explicitError: false, code: err?.code ?? -1, message: err?.message || String(err) };
       }
     }
 
@@ -2518,8 +2550,6 @@
       activePollAttemptId: 0,
       commitTxid: null,
       commitVout: null,
-      commitAddress: null,
-      commitAmountSats: null,
       revealTxid: null,
       revealHex: null,
       inscriptionId: null,
@@ -2776,21 +2806,42 @@
     }
 
     async function revalidateCandidateAnchor(candidate, expectedParentId, expectedParentHeight) {
-      const elig = getSignetMinerEligibility();
-      if (!elig.ok) throw new Error(elig.reason);
+      const preElig = getSignetMinerEligibility();
+      if (!preElig.ok) throw new Error(preElig.reason);
       if (ordState.tipId !== expectedParentId || ordState.height !== expectedParentHeight) {
         throw new Error(`EyeZero chain tip moved (${shortId(expectedParentId)} -> ${shortId(ordState.tipId)}); aborting stale block #${candidate.h}`);
       }
-      const liveHeight = Number(await fetchJson('/r/blockheight'));
+      const [liveHeightRaw, liveAnchorHashRaw] = await Promise.all([
+        fetchJson('/r/blockheight'),
+        fetchJson(`/r/blockhash/${candidate.btcRef.h}`),
+      ]);
+      const liveHeight = Number(liveHeightRaw);
+      const liveAnchorHash = String(liveAnchorHashRaw || '').toLowerCase();
       if (!Number.isInteger(liveHeight) || liveHeight < candidate.btcRef.h) {
         throw new Error(`Signet tip #${liveHeight} is behind candidate anchor #${candidate.btcRef.h}`);
       }
-      const liveAnchorHash = String(await fetchJson(`/r/blockhash/${candidate.btcRef.h}`)).toLowerCase();
-      if (liveAnchorHash !== candidate.btcRef.hash.toLowerCase()) {
+      if (!HEX64_RE.test(liveAnchorHash) || liveAnchorHash !== candidate.btcRef.hash.toLowerCase()) {
         throw new Error(`Signet anchor block #${candidate.btcRef.h} reorged (${shortId(candidate.btcRef.hash)} -> ${shortId(liveAnchorHash)})`);
       }
       if (liveHeight + 1 > candidate.btcRef.h + PARAMS.btcRefMaxLag) {
         throw new Error(`Candidate anchor #${candidate.btcRef.h} expired at Signet tip #${liveHeight} (max lag ${PARAMS.btcRefMaxLag})`);
+      }
+      // Verify parent block itself is still confirmed on the active Bitcoin chain (guards against parent reorg)
+      if (expectedParentId && expectedParentId !== genesisIdPinned) {
+        const parentMeta = await fetchJson(`/r/inscription/${expectedParentId}`);
+        if (!Number.isInteger(parentMeta?.height) || parentMeta.height < 1) {
+          throw new Error(`Parent block ${shortId(expectedParentId)} is no longer confirmed on the active chain`);
+        }
+        const activeParentHash = String(await fetchJson(`/r/blockhash/${parentMeta.height}`)).toLowerCase();
+        if (typeof parentMeta.blockhash === 'string' && parentMeta.blockhash.toLowerCase() !== activeParentHash) {
+          throw new Error(`Parent block ${shortId(expectedParentId)} was reorged off active block #${parentMeta.height}`);
+        }
+      }
+      // Re-check eligibility and selected parent AFTER all awaits!
+      const postElig = getSignetMinerEligibility();
+      if (!postElig.ok) throw new Error(postElig.reason);
+      if (ordState.tipId !== expectedParentId || ordState.height !== expectedParentHeight) {
+        throw new Error(`EyeZero chain tip moved during validation (${shortId(expectedParentId)} -> ${shortId(ordState.tipId)})`);
       }
       return { liveHeight, liveAnchorHash };
     }
@@ -2944,8 +2995,6 @@
       signetMinerState.confirmedBtcHeight = null;
       signetMinerState.commitTxid = null;
       signetMinerState.commitVout = null;
-      signetMinerState.commitAddress = null;
-      signetMinerState.commitAmountSats = null;
       signetMinerState.revealHex = null;
       signetMinerState.revealTxid = null;
       signetMinerState.inscriptionId = null;
@@ -2955,6 +3004,7 @@
       renderSignetMinerUi();
 
       let recoveryRec = null;
+      let fundingDispatched = false;
       try {
         // 1. Fail-closed live Signet verification FIRST (before resolving receive address so Mainnet addresses never block switching)
         let netRes = await xverseRpc(prov, 'wallet_getNetwork', null);
@@ -2974,19 +3024,30 @@
           throw new Error(`Refused to mine: Xverse must confirm active network is Signet (live: ${liveNet || 'unverified'})`);
         }
 
-        // Resolve fresh Signet receive address AFTER confirming Signet
+        // Resolve fresh Signet receive address strictly from a live getAddresses call (NEVER fall back to stale cached addresses)
+        const lookupChangeEpoch = xverseState.changeEpoch;
         const addrRes = await xverseRpc(prov, 'getAddresses', { purposes: ['payment', 'ordinals'] });
-        if (!isCurrent()) throw new Error('Xverse session disconnected while resolving Signet address');
-        if (addrRes.ok) applyXverseAddresses(addrRes.result?.addresses ?? addrRes.result);
-        const destAddr = xverseState.ordinalsAddress || xverseState.paymentAddress || '';
+        if (!isCurrent() || xverseState.changeEpoch !== lookupChangeEpoch) {
+          throw new Error('Xverse network or account changed while resolving Signet receive address');
+        }
+        if (!addrRes.ok) {
+          throw new Error(`Could not refresh Signet receive address from Xverse (${addrRes.message}); refusing to reuse cached address.`);
+        }
+        const freshAddrs = Array.isArray(addrRes.result?.addresses)
+          ? addrRes.result.addresses
+          : (Array.isArray(addrRes.result) ? addrRes.result : []);
+        applyXverseAddresses(freshAddrs);
+        const freshOrd = freshAddrs.find((a) => a?.purpose === 'ordinals')?.address || '';
+        const freshPay = freshAddrs.find((a) => a?.purpose === 'payment')?.address || '';
+        const destAddr = typeof freshOrd === 'string' && freshOrd ? freshOrd : (typeof freshPay === 'string' ? freshPay : '');
         let outSpk;
         try {
           outSpk = E.addressToScriptPubKey(destAddr, 'signet');
         } catch {
-          throw new Error('Connected Xverse wallet did not provide a valid Signet receive address.');
+          throw new Error('Connected Xverse wallet did not return a valid Signet receive address.');
         }
 
-        // Pin attemptChangeEpoch AFTER Signet + address resolution; any networkChange/accountChange invalidates this attempt
+        // Pin attemptChangeEpoch AFTER Signet + fresh address resolution; any networkChange/accountChange invalidates this attempt
         const attemptChangeEpoch = xverseState.changeEpoch;
         const isAttemptCurrent = () => isCurrent() && xverseState.changeEpoch === attemptChangeEpoch;
 
@@ -3048,8 +3109,14 @@
         if (preFundLiveNet !== 'Signet') {
           throw new Error(`Refused to fund commit: Xverse switched away from Signet (live: ${preFundLiveNet || 'unverified'})`);
         }
+        // Final synchronous eligibility & parent check AFTER the last wallet await right before dispatch!
+        const finalElig = getSignetMinerEligibility();
+        if (!finalElig.ok) throw new Error(finalElig.reason);
+        if (ordState.tipId !== parentTipId || ordState.height !== parentHeight) {
+          throw new Error(`EyeZero chain tip moved before payment (${shortId(parentTipId)} -> ${shortId(ordState.tipId)})`);
+        }
 
-        // Persist complete per-attempt recovery bundle BEFORE calling sendTransfer (never erased by future attempts)
+        // Persist complete JSON-safe per-attempt recovery bundle BEFORE calling sendTransfer (never erased by future attempts)
         recoveryRec = {
           kind: 'eyezero-browser-miner-recovery',
           version: 1,
@@ -3057,6 +3124,8 @@
           createdAt: new Date().toISOString(),
           network: 'signet',
           blockHeight: candidate.h,
+          parentTipId,
+          parentHeight,
           commitAddress: commitInfo.commitAddress,
           commitSpkHex: commitInfo.commitSpkHex,
           commitAmountSats,
@@ -3071,7 +3140,7 @@
           destAddress: destAddr,
           outSpkHex: E.bytesToHex(outSpk),
           btcRef,
-          target,
+          targetHex: `0x${target.toString(16)}`,
           commitTxid: null,
           commitVout: null,
           revealTxid: null,
@@ -3079,22 +3148,26 @@
           inscriptionId: null,
           status: 'pre_funding',
         };
+        Object.defineProperty(recoveryRec, '_candidate', { value: candidate, enumerable: false });
         signetMinerState.recoveryRecords.unshift(recoveryRec);
 
         // 4. Ask Xverse to fund & broadcast the Signet commit output
         signetMinerState.phase = 'funding_commit';
-        signetMinerState.commitAddress = commitInfo.commitAddress;
-        signetMinerState.commitAmountSats = commitAmountSats;
         renderSignetMinerUi();
 
+        fundingDispatched = true;
         const txRes = await xverseRpc(prov, 'sendTransfer', {
           recipients: [{ address: commitInfo.commitAddress, amount: commitAmountSats }],
           broadcast: true,
         });
         if (!txRes.ok) {
-          // Safe to drop pre-funding record if Xverse explicitly rejected before broadcasting
-          if (!recoveryRec.commitTxid) {
+          const isExplicitUserRejection = Boolean(
+            txRes.explicitError && (txRes.code === 4001 || /user rejected|user denied|cancel/i.test(String(txRes.message || ''))),
+          );
+          if (isExplicitUserRejection && !recoveryRec.commitTxid) {
             signetMinerState.recoveryRecords = signetMinerState.recoveryRecords.filter((r) => r.attemptId !== attemptId);
+          } else {
+            recoveryRec.status = 'funding_ambiguous';
           }
           throw new Error(`Xverse commit funding cancelled or failed: ${txRes.message}`);
         }
@@ -3195,8 +3268,10 @@
           showMsg('action-msg', `Block #${candidate.h} mined (${shortId(revealed.inscriptionId)}) — copy signed reveal hex or recovery JSON in Verify tab.`, 'ok-b');
         }
       } catch (err) {
-        if (recoveryRec && recoveryRec.status === 'pre_funding') {
+        if (recoveryRec && recoveryRec.status === 'pre_funding' && !fundingDispatched) {
           signetMinerState.recoveryRecords = signetMinerState.recoveryRecords.filter((r) => r.attemptId !== attemptId);
+        } else if (recoveryRec && recoveryRec.status === 'pre_funding' && fundingDispatched) {
+          recoveryRec.status = 'funding_ambiguous';
         }
         signetMinerState.error = err?.message || String(err);
         signetMinerState.phase = 'error';
@@ -3249,20 +3324,40 @@
         }, xverseState.connected ? 'MINE NEXT SIGNET BLOCK' : 'CONNECT XVERSE & MINE'));
       }
       if (signetMinerState.revealHex && signetMinerState.revealTxid && !signetMinerState.broadcastOk) {
+        const retryAttemptId = signetMinerState.activeAttemptId;
+        const retryHex = signetMinerState.revealHex;
+        const retryTxid = signetMinerState.revealTxid;
+        const retryInsId = signetMinerState.inscriptionId;
+        const retryAnn = signetMinerState.announcement ? { ...signetMinerState.announcement } : null;
+        const retryRec = signetMinerState.recoveryRecords.find((r) => r.attemptId === retryAttemptId) || null;
         actions.push(el('button', {
           class: 'btn-ghost',
           style: 'height:26px',
           onclick: async () => {
-            const bRes = await postSameOriginRawTx(signetMinerState.revealHex, signetMinerState.revealTxid);
+            if (signetMinerState.activeAttemptId !== retryAttemptId) return;
+            try {
+              if (retryRec?._candidate) {
+                await revalidateCandidateAnchor(retryRec._candidate, retryRec.parentTipId, retryRec.parentHeight);
+              }
+            } catch (staleErr) {
+              if (signetMinerState.activeAttemptId !== retryAttemptId) return;
+              if (retryRec) retryRec.status = 'stale_before_broadcast';
+              signetMinerState.error = `Refused stale reveal retry: ${staleErr?.message || staleErr}`;
+              renderSignetMinerUi();
+              showMsg('action-msg', signetMinerState.error, 'err-b');
+              return;
+            }
+            if (signetMinerState.activeAttemptId !== retryAttemptId) return;
+            const bRes = await postSameOriginRawTx(retryHex, retryTxid);
+            if (signetMinerState.activeAttemptId !== retryAttemptId) return;
             if (bRes.ok) {
               signetMinerState.broadcastOk = true;
               signetMinerState.phase = 'waiting_confirm';
               signetMinerState.error = null;
-              const rec = signetMinerState.recoveryRecords.find((r) => r.attemptId === signetMinerState.activeAttemptId) || null;
-              if (rec) rec.status = 'broadcasted';
-              startSignetMinerConfirmPoll(signetMinerState.activeAttemptId, signetMinerState.revealTxid, signetMinerState.announcement, rec);
+              if (retryRec) retryRec.status = 'broadcasted';
+              startSignetMinerConfirmPoll(retryAttemptId, retryTxid, retryAnn, retryRec);
               renderSignetMinerUi();
-              showMsg('action-msg', `Reveal tx broadcast succeeded: ${signetMinerState.inscriptionId}`, 'ok-b');
+              showMsg('action-msg', `Reveal tx broadcast succeeded: ${retryInsId}`, 'ok-b');
             } else {
               showMsg('action-msg', `Broadcast retry failed: ${bRes.message}`, 'err-b');
             }

@@ -1104,17 +1104,54 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(ambPosts, 1);
     assert.equal(hAmbFuel.fuelWalletState.ambiguousSpends.length, 1);
     assert(hAmbFuel.fuelWalletState.reservedOutpoints.has(`${'88'.repeat(32)}:0`));
-    // Restarting mining or withdrawing MUST NOT post a competing spend of the reserved outpoint
+    // Restarting mining, withdrawing, OR reimporting the exact same Fuel key MUST NOT post a competing spend of the reserved outpoint
     await hAmbFuel.startContinuousSignetMining();
     assert.equal(ambPosts, 1, 'Restarting after ambiguous commit must not double-spend');
     const ambWithdraw = await hAmbFuel.withdrawFuelWalletTo(withdrawDest);
     assert.equal(ambWithdraw, false, 'Withdraw must refuse while ambiguous spend is unreconciled');
+    assert.equal(ambPosts, 1);
+    const sameKeyHex = hAmbFuel.fuelWalletState.privHex;
+    hAmbFuel.importFuelWalletKeyHex(sameKeyHex);
+    assert.equal(hAmbFuel.fuelWalletState.ambiguousSpends.length, 1, 'Reimporting same Fuel key must preserve ambiguous spend records');
+    assert(hAmbFuel.fuelWalletState.reservedOutpoints.has(`${'88'.repeat(32)}:0`), 'Reimporting same Fuel key must preserve reserved outpoints');
+    const reimportWithdraw = await hAmbFuel.withdrawFuelWalletTo(withdrawDest);
+    assert.equal(reimportWithdraw, false, 'Withdraw after reimporting same Fuel key must still refuse unresolved spend');
     assert.equal(ambPosts, 1);
     // Once relay confirms seeing the exact txid, refresh reconciles it into spentOutpoints
     ambKnownOnRelay = true;
     await hAmbFuel.refreshFuelWalletUtxos();
     assert.equal(hAmbFuel.fuelWalletState.ambiguousSpends.length, 0);
     assert(hAmbFuel.fuelWalletState.spentOutpoints.has(`${'88'.repeat(32)}:0`));
+
+    // 3c2. Explicit HTTP 400 relay rejection (e.g. min relay fee not met) releases inputs so higher-fee retry succeeds
+    let feeRejectOnce = true;
+    let feeRetryPosts = 0;
+    const hDefRej = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      fetch: async (url, opts) => {
+        if (url.startsWith('/api/address/') && url.endsWith('/utxo')) {
+          return new Response(JSON.stringify([{ txid: '89'.repeat(32), vout: 0, value: 25_000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (url === '/api/tx' && opts?.method === 'POST') {
+          feeRetryPosts++;
+          if (feeRejectOnce) {
+            feeRejectOnce = false;
+            return new Response('sendrawtransaction RPC error: {"code":-26,"message":"min relay fee not met"}', { status: 400 });
+          }
+          return new Response(parseSingleInputSegwitTx(opts.body).txid, { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const firstFail = await hDefRej.withdrawFuelWalletTo(withdrawDest);
+    assert.equal(firstFail, false);
+    assert.equal(hDefRej.fuelWalletState.ambiguousSpends.length, 0, 'Definitive HTTP 400 rejection must not create ambiguous spend lock');
+    assert.equal(hDefRej.fuelWalletState.reservedOutpoints.size, 0, 'Definitive HTTP 400 rejection must release reserved inputs');
+    hDefRej.signetMinerState.feeRate = 5;
+    const secondOk = await hDefRej.withdrawFuelWalletTo(withdrawDest);
+    assert.equal(secondOk, true, 'Higher-fee withdrawal retry must succeed after definitive HTTP 400 rejection');
+    assert.equal(feeRetryPosts, 2);
 
     // 3d. Xverse withdrawal falls back from P2SH payment address to valid Signet Taproot ordinals address,
     //     AND aborts if Xverse disconnects during UTXO refresh!
@@ -1235,15 +1272,13 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       },
     });
     hRetired.signetMinerState.activeAttemptId = 1;
-    const retryPromise = hRetired.retryBrowserRevealBroadcast({
-      attemptId: 1,
-      revealHex: '02000000bb' + '00'.repeat(60),
-      revealTxid: '34'.repeat(32),
-      inscriptionId: `${'34'.repeat(32)}i0`,
-      announcement: { id: `${'34'.repeat(32)}i0`, h: 1, prev: genesisId },
-      validationCtx: { candidate: cand, parentTipId: genesisId, parentHeight: 0 },
-      recoveryRec: null,
-    });
+    hRetired.signetMinerState.revealHex = '02000000bb' + '00'.repeat(60);
+    hRetired.signetMinerState.revealTxid = '34'.repeat(32);
+    hRetired.signetMinerState.inscriptionId = `${'34'.repeat(32)}i0`;
+    hRetired.signetMinerState.announcement = { id: `${'34'.repeat(32)}i0`, h: 1, prev: genesisId };
+    hRetired.signetMinerState.activeValidation = { candidate: cand, parentTipId: genesisId, parentHeight: 0 };
+    hRetired.signetMinerState.broadcastOk = false;
+    const retryPromise = hRetired.retryBrowserRevealBroadcast(1);
     // Wait until revalidateCandidateAnchor hits /r/blockheight, then supersede attemptId -> 2 before resolving!
     await new Promise((r) => setTimeout(r, 10));
     hRetired.signetMinerState.activeAttemptId = 2;
@@ -1252,19 +1287,57 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(retiredOk, false);
     assert.equal(retiredRetryPosts, 0, 'Retired retry must never POST after losing attempt ownership');
 
-    // 3g. Continuous miner must NOT fund a second commit on the old parent if confirmed tip has not been adopted into ordState yet
+    // 3f2. Reveal retry is strictly single-flight with Xverse auto-connect (Connect & Mine acquires busy lock BEFORE wallet_connect)
+    let resolveConnect;
+    const hSingleFlight = loadUiMinerHarness({
+      ordState: baseState,
+      ordConfirmationVerified: true,
+      PARAMS: easyParams,
+      fetch: async () => new Response('not found', { status: 404 }),
+    });
+    hSingleFlight.ctx.window.BitcoinProvider = {
+      addListener: () => () => {},
+      request: (method) => {
+        if (method === 'wallet_connect') {
+          return new Promise((resolve) => {
+            resolveConnect = () => resolve({ status: 'error', error: { code: 4001, message: 'User rejected' } });
+          });
+        }
+        return Promise.resolve({ status: 'error', error: { code: -32601, message: 'unsupported' } });
+      },
+    };
+    hSingleFlight.signetMinerState.activeAttemptId = 1;
+    hSingleFlight.signetMinerState.revealHex = '02000000bb' + '00'.repeat(60);
+    hSingleFlight.signetMinerState.revealTxid = '34'.repeat(32);
+    hSingleFlight.signetMinerState.inscriptionId = `${'34'.repeat(32)}i0`;
+    hSingleFlight.signetMinerState.announcement = { id: `${'34'.repeat(32)}i0`, h: 1, prev: genesisId };
+    hSingleFlight.signetMinerState.activeValidation = { candidate: cand, parentTipId: genesisId, parentHeight: 0 };
+    hSingleFlight.signetMinerState.broadcastOk = false;
+    const connectMinePromise = hSingleFlight.mineSignetBlockWithXverse();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(hSingleFlight.signetMinerState.busy, true, 'mineSignetBlockWithXverse must claim busy lock before wallet_connect');
+    const overlapRetry = await hSingleFlight.retryBrowserRevealBroadcast(1);
+    assert.equal(overlapRetry, false, 'Reveal retry must be blocked while Xverse auto-connect is in flight');
+    resolveConnect();
+    await connectMinePromise;
+
+    // 3g. Continuous miner + passive confirm poll after Stop/Restart must NOT double-count or fund a second commit before tip adoption
     let oldParentCommits = 0;
     let adoptionPolls = 0;
+    let passiveTickFn = null;
     let hAdopt;
     hAdopt = loadUiMinerHarness({
       ordState: baseState,
       ordConfirmationVerified: true,
       PARAMS: easyParams,
       setTimeout: (fn) => globalThis.setTimeout(fn, 1),
+      setInterval: (fn) => { passiveTickFn = fn; return 987; },
+      clearInterval: () => { passiveTickFn = null; },
       enqueueTipHint: async () => {
-        // Simulate delayed fork-choice adoption (ordState stays at height 0 on poll 1, then stops on poll 2)
+        // Simulate delayed fork-choice adoption (ordState stays at height 0)
         adoptionPolls++;
-        if (adoptionPolls >= 2) hAdopt.stopContinuousSignetMining();
+        if (adoptionPolls === 1) hAdopt.stopContinuousSignetMining();
+        if (adoptionPolls >= 3) hAdopt.stopContinuousSignetMining();
       },
       replayVerifiedChainFromOrd: async (_g, tipId) => ({
         confirmationVerified: true,
@@ -1291,8 +1364,14 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       },
     });
     await hAdopt.startContinuousSignetMining();
-    assert.equal(oldParentCommits, 1, 'Must never fund a second commit on the old parent before tip adoption');
-    assert.equal(hAdopt.signetMinerState.blocksMinedSession, 1, 'Must not double-count session reward while awaiting tip adoption');
+    // Run the passive poll tick while adoption is still held, then restart mining!
+    assert(typeof passiveTickFn === 'function', 'Expected stop with unadopted pending reveal to install passive confirm poll');
+    await passiveTickFn();
+    assert.equal(hAdopt.signetMinerState.blocksMinedSession, 1, 'Passive poll must not double-count confirmed block');
+    assert(hAdopt.signetMinerState.pendingLoopReveal !== null, 'Passive poll must not clear pendingLoopReveal before tip adoption');
+    await hAdopt.startContinuousSignetMining();
+    assert.equal(oldParentCommits, 1, 'Stop + passive poll + restart must never fund a second commit on the old parent before tip adoption');
+    assert.equal(hAdopt.signetMinerState.blocksMinedSession, 1, 'Restart must not double-count session reward while awaiting tip adoption');
     hAdopt.stopSignetMinerConfirmPoll();
   });
 });

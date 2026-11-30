@@ -229,6 +229,8 @@ function loadUiMinerHarness(overrides = {}) {
       persistSet,
       persistRemove,
       isKeyPersisted,
+      parseManagedStorageEventKey,
+      storageKey,
       userSettings,
       saveUserSettings,
       resetUserSettings,
@@ -2743,12 +2745,14 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     }
   });
 
-  it('keeps Signet Fuel Wallet across genesis upgrades, auto-restores funded legacy v1 key over empty v2 key, and keeps Fuel action buttons single-row', async () => {
+  it('keeps Signet Fuel Wallet across genesis upgrades, auto-restores funded legacy v1 key over empty v2 key, preserves switch/reload choices, isolates Session Wallet per genesis, and fits Fuel toolbar without clipping', async () => {
     const v1Genesis = `${'11'.repeat(32)}i0`;
     const v2Genesis = `${'22'.repeat(32)}i0`;
     const v3Genesis = `${'33'.repeat(32)}i0`;
     const v1FuelSk = 'aa'.repeat(32);
     const v2FuelSk = 'bb'.repeat(32);
+    const v1SessSk = '12'.repeat(32);
+    const v2SessSk = '34'.repeat(32);
     const v1Addr = E.deriveP2trAddress(E.hexToBytes(v1FuelSk), 'signet').address;
     const v2Addr = E.deriveP2trAddress(E.hexToBytes(v2FuelSk), 'signet').address;
 
@@ -2764,17 +2768,21 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       };
     };
 
-    // Case 1: Both legacy v1 (funded 42,000 sats) and legacy v2 (empty 0 sats) exist -> auto-restore funded v1!
+    // Case 1: Both legacy v1 (funded 42,000 sats) and legacy v2 (empty 0 sats) exist -> auto-restore funded v1 in 1 fetch/addr!
     const st1 = makeStorage([
       [`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk],
       [`eyezero:v1:signet:${v2Genesis}:fuelSk`, v2FuelSk],
       [`eyezero:v1:signet:${v1Genesis}:xverseConnected`, '1'],
+      [`eyezero:v1:signet:${v1Genesis}:sessionSk`, v1SessSk],
+      [`eyezero:v1:signet:${v2Genesis}:sessionSk`, v2SessSk],
     ]);
+    const fetchCounts = new Map();
     const h1 = loadUiMinerHarness({
       BOOT: { network: 'signet', genesisId: v2Genesis },
       localStorage: st1,
       fetch: async (url) => {
         const u = String(url);
+        fetchCounts.set(u, (fetchCounts.get(u) || 0) + 1);
         if (u.includes(`/address/${v1Addr}/utxo`)) {
           return new Response(JSON.stringify([{ txid: 'cc'.repeat(32), vout: 0, value: 42000, status: { confirmed: true } }]), { status: 200 });
         }
@@ -2787,41 +2795,67 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     h1.ensureFuelWallet();
     await h1.refreshFuelWalletUtxos();
     assert.equal(h1.fuelWalletState.address, v1Addr, 'Must auto-restore funded v1 Signet Fuel Wallet over empty v2 key');
-    assert.equal(h1.fuelWalletState.totalSats, 42000, 'Restored Fuel Wallet must display full 42,000 sat balance');
+    assert.equal(h1.fuelWalletState.totalSats, 42000, 'Restored Fuel Wallet must display full 42,000 sat balance atomically');
+    assert.equal(fetchCounts.get(`/api/address/${v1Addr}/utxo`), 1, 'Auto-restore must reuse validated UTXOs without a second fetch');
     assert.equal(st1.getItem('eyezero:v1:net:signet:fuelSk'), v1FuelSk, 'Restored key must be persisted under network-scoped key');
     assert.equal(st1.getItem(`eyezero:v1:signet:${v1Genesis}:fuelSk`), v1FuelSk, 'Legacy v1 backup key must remain untouched');
     assert.equal(h1.persistGet('xverseConnected'), '1', 'Legacy xverseConnected flag must migrate across genesis upgrade');
 
-    // Explicit disconnect must also clear legacy xverseConnected so reload never resurrects it
-    h1.persistRemove('xverseConnected');
-    assert.equal(h1.persistGet('xverseConnected'), null, 'Removed xverseConnected must stay cleared and not re-migrate legacy key');
+    // Session Wallet must stay strictly genesis-scoped (opening v1 then v2 must NEVER shadow v2's L2 Session Wallet!)
+    const hSessA = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v1Genesis }, localStorage: st1 });
+    const hSessB = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: st1 });
+    assert.equal(hSessA.createSessionWallet().sk, v1SessSk, 'Genesis v1 must keep its own Session Wallet');
+    assert.equal(hSessB.createSessionWallet().sk, v2SessSk, 'Genesis v2 must keep its own Session Wallet without shadowing');
+    assert.equal(
+      hSessB.parseManagedStorageEventKey(`eyezero:v1:signet:${v1Genesis}:sessionSk`),
+      null,
+      'Storage event listener must ignore another genesis Session Wallet key',
+    );
+    assert.deepEqual(
+      { ...hSessB.parseManagedStorageEventKey(`eyezero:v1:signet:${v2Genesis}:sessionSk`) },
+      { clearedAll: false, name: 'sessionSk' },
+    );
+    assert.deepEqual(
+      { ...hSessB.parseManagedStorageEventKey('eyezero:v1:net:signet:fuelSk') },
+      { clearedAll: false, name: 'fuelSk' },
+    );
 
-    // Subsequent genesis upgrade (v2 -> v3) keeps the exact same network-scoped Fuel Wallet without probing
+    // Explicit disconnect must clear legacy xverseConnected; if legacy removal fails, persistRemove must report false!
+    assert.equal(h1.persistRemove('xverseConnected'), true);
+    assert.equal(h1.persistGet('xverseConnected'), null, 'Removed xverseConnected must stay cleared and not re-migrate legacy key');
+    const denyLegacyRemoveStorage = {
+      get length() { return 1; },
+      key: (i) => (i === 0 ? `eyezero:v1:signet:${v1Genesis}:ordBaseUrl` : null),
+      getItem: (k) => (k === `eyezero:v1:signet:${v1Genesis}:ordBaseUrl` ? 'https://ordinals.com' : null),
+      setItem: () => {},
+      removeItem: (k) => { if (k.includes(v1Genesis)) throw new Error('Denied'); },
+    };
+    const hDeny = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: denyLegacyRemoveStorage });
+    assert.equal(hDeny.persistRemove('ordBaseUrl'), false, 'Failed legacy cleanup must report false instead of success');
+
+    // Subsequent genesis upgrade (v2 -> v3) keeps the exact same network-scoped Fuel Wallet
     const hNext = loadUiMinerHarness({
       BOOT: { network: 'signet', genesisId: v3Genesis },
       localStorage: st1,
     });
     assert.equal(hNext.ensureFuelWallet().address, v1Addr, 'Network-scoped Fuel Wallet must survive future genesis upgrades');
 
-    // Case 2: Both v2 (5,000 sats) and v1 (42,000 sats) are funded -> keep v2 active AND expose 1-click Switch notice for v1
+    // Case 2: Both v2 (5,000 sats) and v1 (42,000 sats) are funded -> survive reload AND Switch back-and-forth!
     const st2 = makeStorage([
       [`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk],
       [`eyezero:v1:signet:${v2Genesis}:fuelSk`, v2FuelSk],
     ]);
-    const h2 = loadUiMinerHarness({
-      BOOT: { network: 'signet', genesisId: v2Genesis },
-      localStorage: st2,
-      fetch: async (url) => {
-        const u = String(url);
-        if (u.includes(`/address/${v1Addr}/utxo`)) {
-          return new Response(JSON.stringify([{ txid: 'dd'.repeat(32), vout: 0, value: 42000, status: { confirmed: true } }]), { status: 200 });
-        }
-        if (u.includes(`/address/${v2Addr}/utxo`)) {
-          return new Response(JSON.stringify([{ txid: 'ee'.repeat(32), vout: 0, value: 5000, status: { confirmed: true } }]), { status: 200 });
-        }
-        return new Response('not found', { status: 404 });
-      },
-    });
+    const dualFetch = async (url) => {
+      const u = String(url);
+      if (u.includes(`/address/${v1Addr}/utxo`)) {
+        return new Response(JSON.stringify([{ txid: 'dd'.repeat(32), vout: 0, value: 42000, status: { confirmed: true } }]), { status: 200 });
+      }
+      if (u.includes(`/address/${v2Addr}/utxo`)) {
+        return new Response(JSON.stringify([{ txid: 'ee'.repeat(32), vout: 0, value: 5000, status: { confirmed: true } }]), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const h2 = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: st2, fetch: dualFetch });
     h2.ensureFuelWallet();
     await h2.refreshFuelWalletUtxos();
     assert.equal(h2.fuelWalletState.address, v2Addr, 'Must not silently drop a funded current Fuel Wallet');
@@ -2829,14 +2863,106 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(h2.fuelWalletState.legacyFundedBackups.length, 1, 'Must surface other funded legacy Fuel Wallet');
     assert.equal(h2.fuelWalletState.legacyFundedBackups[0].totalSats, 42000);
 
-    // Case 3: Single-row Fuel action toolbar renders with .fuel-actions class and compact preset labels
-    h2.renderSignetMinerUi();
-    const fuelBodyKids = h2.domNodes['mine-fuel-card'].children[1].kids;
-    const actionRow = fuelBodyKids.find((k) => k?.attrs?.class === 'fuel-actions');
-    assert(actionRow, 'Fuel action bar must use single-row .fuel-actions container');
+    // Reloading after canonical fuelSk is written must STILL discover the other funded wallet!
+    const h2Reload = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: st2, fetch: dualFetch });
+    h2Reload.ensureFuelWallet();
+    await h2Reload.refreshFuelWalletUtxos();
+    assert.equal(h2Reload.fuelWalletState.address, v2Addr);
+    assert.equal(h2Reload.fuelWalletState.legacyFundedBackups.length, 1, 'Reload must keep discovering funded legacy wallet');
+    assert.equal(h2Reload.fuelWalletState.legacyFundedBackups[0].address, v1Addr);
+
+    // Clicking Switch to v1 must immediately retain outgoing funded v2 AND keep v2 switchable after reload!
+    h2Reload.importFuelWalletKeyHex(v1FuelSk);
+    assert.equal(h2Reload.fuelWalletState.address, v1Addr);
+    assert.equal(h2Reload.fuelWalletState.utxos.length, 0, 'Switching wallets must immediately clear outgoing wallet UTXOs');
+    assert.equal(h2Reload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr), true, 'Switch must immediately retain outgoing funded wallet');
+    await h2Reload.refreshFuelWalletUtxos();
+    assert.equal(h2Reload.fuelWalletState.totalSats, 42000);
+    assert.equal(h2Reload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr && b.totalSats === 5000), true, 'Switch refresh must keep outgoing 5,000-sat wallet switchable');
+    const h2AfterSwitchReload = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: st2, fetch: dualFetch });
+    h2AfterSwitchReload.ensureFuelWallet();
+    await h2AfterSwitchReload.refreshFuelWalletUtxos();
+    assert.equal(h2AfterSwitchReload.fuelWalletState.address, v1Addr);
+    assert.equal(h2AfterSwitchReload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr && b.totalSats === 5000), true, 'Reload after Switch must still offer switching back to v2');
+
+    // Case 3: Backup 503 during initial recovery surfaces visible legacyRecoveryError and retries cleanly on next Refresh
+    const st3 = makeStorage([
+      [`eyezero:v1:signet:${v1Genesis}:fuelSk`, v1FuelSk],
+      [`eyezero:v1:signet:${v2Genesis}:fuelSk`, v2FuelSk],
+    ]);
+    let failV1 = true;
+    const h3 = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: st3,
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes(`/address/${v1Addr}/utxo`)) {
+          if (failV1) return new Response('unavailable', { status: 503 });
+          return new Response(JSON.stringify([{ txid: 'ff'.repeat(32), vout: 0, value: 42000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (u.includes(`/address/${v2Addr}/utxo`)) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    h3.ensureFuelWallet();
+    await h3.refreshFuelWalletUtxos();
+    assert.equal(h3.fuelWalletState.address, v2Addr);
+    assert(h3.fuelWalletState.legacyRecoveryError, 'Incomplete legacy recovery must surface a visible warning');
+    assert.equal(st3.getItem('eyezero:v1:net:signet:fuelSk'), null, 'Must not finalize canonical key while a legacy probe failed');
+    failV1 = false;
+    await h3.refreshFuelWalletUtxos();
+    assert.equal(h3.fuelWalletState.address, v1Addr, 'Retry refresh after 503 must auto-restore funded v1 wallet');
+    assert.equal(h3.fuelWalletState.totalSats, 42000);
+    assert.equal(h3.fuelWalletState.legacyRecoveryError, null);
+
+    // Case 4: Fuel action bar DOM + real headless Chromium rendered geometry check across breakpoints (no clipping at 961/1024px, single row at 1280/1440px)
+    h2AfterSwitchReload.renderSignetMinerUi();
+    const fuelPaneBody = h2AfterSwitchReload.domNodes['mine-fuel-card'].children[1];
+    assert(String(fuelPaneBody?.attrs?.class || '').includes('fuel-pane-b'), 'Fuel pane body must establish container-query context');
+    const actionRow = fuelPaneBody.kids.find((k) => k?.attrs?.class === 'fuel-actions');
+    assert(actionRow, 'Fuel action bar must use .fuel-actions container');
     const labels = actionRow.kids.filter((k) => k?.tag === 'button').map((b) => b.kids.join(''));
     assert.deepEqual(labels, ['+10k', '+25k', '+50k', 'Fund', 'Withdraw All', 'Refresh']);
+
+    const { execFileSync } = await import('node:child_process');
+    const { existsSync } = await import('node:fs');
+    const chromeBin = ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find((p) => existsSync(p));
+    assert(chromeBin, 'Headless Chrome/Chromium required for rendered toolbar geometry regression check');
     const uiHtml = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
-    assert(uiHtml.includes('.fuel-actions {') && uiHtml.includes('flex-wrap: nowrap;'), 'CSS must keep .fuel-actions single-row on desktop');
+    const styleMatch = uiHtml.match(/<style>([\s\S]*?)<\/style>/);
+    assert(styleMatch, 'Could not extract <style> from ui/index.html');
+    const fixtureHtml = `<!doctype html><html><head><style>${styleMatch[1]}</style></head><body>` +
+      `<div class="shell"><aside class="rail"></aside><main class="main"><div class="cols-2">` +
+      `<div class="pane" id="fuel-card"><div class="pane-b fuel-pane-b"><div class="fuel-actions" id="fa">` +
+      `<button class="btn-pri ok-f">+10k</button><button class="btn-ghost">+25k</button><button class="btn-ghost">+50k</button>` +
+      `<input class="field-in num fuel-custom-in" placeholder="Custom sats">` +
+      `<button class="btn-pri cyan-f">Fund</button><button class="btn-ghost">Withdraw All</button><button class="btn-ghost">Refresh</button>` +
+      `</div></div></div>` +
+      `<div class="pane" id="feed-card"><div class="pane-b">Feed</div></div>` +
+      `</div></main></div>` +
+      `<script>const card=document.getElementById('fuel-card').getBoundingClientRect();` +
+      `const kids=[...document.getElementById('fa').children].map(c=>{const r=c.getBoundingClientRect();return {t:c.textContent||'input',l:r.left,r:r.right,top:Math.round(r.top)};});` +
+      `document.title=JSON.stringify({cardRight:card.right,kids});</script></body></html>`;
+    const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(fixtureHtml)}`;
+    for (const width of [360, 641, 961, 1024, 1136, 1280, 1440]) {
+      const dom = execFileSync(chromeBin, [
+        '--headless=new', '--no-sandbox', '--disable-gpu', `--window-size=${width},800`, '--dump-dom', dataUrl,
+      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      const titleMatch = dom.match(/<title>([\s\S]*?)<\/title>/);
+      assert(titleMatch, `Chrome did not produce layout geometry at ${width}px`);
+      const geom = JSON.parse(titleMatch[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+      for (const k of geom.kids) {
+        assert(
+          k.r <= geom.cardRight + 1,
+          `Toolbar control "${k.t}" clipped past Fuel card at ${width}px (right=${k.r.toFixed(1)} > cardRight=${geom.cardRight.toFixed(1)})`,
+        );
+      }
+      if (width >= 1280) {
+        const rows = new Set(geom.kids.map((k) => k.top)).size;
+        assert.equal(rows, 1, `Expected all Fuel controls on 1 single row at ${width}px, got ${rows} rows`);
+      }
+    }
   });
 });

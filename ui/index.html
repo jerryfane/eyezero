@@ -462,17 +462,20 @@
     .gate-banner.ok { background: var(--ok-soft); border: 1px solid var(--ok-line); color: var(--ok); }
     .gate-banner.warn { background: var(--warn-soft); border: 1px solid var(--warn-line); color: var(--warn); }
 
+    .fuel-pane-b {
+      container-type: inline-size; min-width: 0;
+    }
     .fuel-actions {
-      display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; min-width: 0;
+      display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; min-width: 0;
     }
     .fuel-actions > button {
-      height: 28px; font-size: 10.5px; padding: 0 8px; white-space: nowrap; flex-shrink: 0;
+      height: 28px; font-size: 10.5px; padding: 0 7px; white-space: nowrap; flex-shrink: 0;
     }
     .fuel-actions > .fuel-custom-in {
-      height: 28px; font-size: 11px; flex: 1 1 72px; min-width: 68px;
+      height: 28px; font-size: 11px; flex: 1 1 64px; min-width: 58px;
       background: var(--well); border: 1px solid var(--line-2); border-radius: var(--r-ctrl); padding: 0 7px;
     }
-    @media (max-width: 640px) {
+    @container (max-width: 420px) {
       .fuel-actions { flex-wrap: wrap; }
     }
 
@@ -1246,7 +1249,18 @@
       '127.0.0.1',
       '[::1]',
     ]);
-    const SENSITIVE_STORAGE_KEYS = new Set(['sessionSk', 'fuelSk']);
+    const SENSITIVE_STORAGE_KEYS = new Set(['sessionSk', 'fuelSk', 'fuelSkArchive']);
+    // Session Wallet is an EyeZero L2 account key bound to a specific genesis chain; Fuel Wallet, Xverse, and Settings are network-scoped.
+    const GENESIS_SCOPED_STORAGE_KEYS = new Set(['sessionSk']);
+    const SETTINGS_STORAGE_KEYS = Object.freeze(['ordBaseUrl', 'esploraBaseUrl', 'minerFeeRate', 'customEntmootAddr']);
+    const MANAGED_STORAGE_KEYS = Object.freeze([
+      'sessionSk',
+      'fuelSk',
+      'fuelSkArchive',
+      'xverseConnected',
+      'quickBuyI0',
+      ...SETTINGS_STORAGE_KEYS,
+    ]);
 
     function isInEmbeddedFrame() {
       try { return window.self !== window.top; } catch { return true; }
@@ -1280,21 +1294,35 @@
       if (SENSITIVE_STORAGE_KEYS.has(name) && !isDedicatedAppOrigin()) return null;
       const net = storageScopeNet();
       if (!net) return null;
+      if (GENESIS_SCOPED_STORAGE_KEYS.has(name)) {
+        return `eyezero:v1:${net}:${BOOT.genesisId || 'demo'}:${name}`;
+      }
       return `eyezero:v1:net:${net}:${name}`;
     }
 
+    function parseManagedStorageEventKey(fullKey) {
+      if (isInEmbeddedFrame() || !storageScopeNet()) return null;
+      if (fullKey === null) return { clearedAll: true, name: null };
+      for (const name of MANAGED_STORAGE_KEYS) {
+        const k = storageKey(name);
+        if (k && k === fullKey) return { clearedAll: false, name };
+      }
+      return null;
+    }
+
     function listLegacyScopedEntries(name) {
-      if (isInEmbeddedFrame()) return [];
-      if (SENSITIVE_STORAGE_KEYS.has(name) && !isDedicatedAppOrigin()) return [];
+      if (isInEmbeddedFrame() || GENESIS_SCOPED_STORAGE_KEYS.has(name)) return { ok: true, entries: [] };
+      if (SENSITIVE_STORAGE_KEYS.has(name) && !isDedicatedAppOrigin()) return { ok: true, entries: [] };
       const net = storageScopeNet();
-      if (!net) return [];
+      if (!net) return { ok: true, entries: [] };
       try {
         const st = globalThis.localStorage;
-        if (!st || typeof st.length !== 'number' || typeof st.key !== 'function') return [];
+        if (!st) return { ok: false, entries: [] };
+        if (typeof st.length !== 'number' || typeof st.key !== 'function') return { ok: true, entries: [] };
         const prefix = `eyezero:v1:${net}:`;
         const suffix = `:${name}`;
         const curGenesis = String(BOOT.genesisId || 'demo');
-        const out = [];
+        const entries = [];
         for (let i = 0; i < st.length; i++) {
           const k = st.key(i);
           if (!k || !k.startsWith(prefix) || !k.endsWith(suffix)) continue;
@@ -1302,15 +1330,15 @@
           if (!mid || mid === 'net' || mid.includes(':')) continue;
           const value = st.getItem(k);
           if (value === null) continue;
-          out.push({ key: k, genesisId: mid, value, isCurrentGenesis: mid === curGenesis });
+          entries.push({ key: k, genesisId: mid, value, isCurrentGenesis: mid === curGenesis });
         }
-        out.sort((a, b) => {
+        entries.sort((a, b) => {
           if (a.isCurrentGenesis !== b.isCurrentGenesis) return a.isCurrentGenesis ? -1 : 1;
           return a.genesisId.localeCompare(b.genesisId);
         });
-        return out;
+        return { ok: true, entries };
       } catch {
-        return [];
+        return { ok: false, entries: [] };
       }
     }
 
@@ -1322,10 +1350,10 @@
         if (!st) return null;
         const direct = st.getItem(key);
         if (direct !== null) return direct;
-        if (!fallbackLegacy) return null;
+        if (!fallbackLegacy || GENESIS_SCOPED_STORAGE_KEYS.has(name)) return null;
         const legacy = listLegacyScopedEntries(name);
-        if (!legacy.length) return null;
-        const chosen = legacy[0].value;
+        if (!legacy.ok || !legacy.entries.length) return null;
+        const chosen = legacy.entries[0].value;
         try { st.setItem(key, chosen); } catch {}
         return chosen;
       } catch {
@@ -1354,10 +1382,14 @@
         if (!st) return false;
         st.removeItem(key);
         // Clear legacy genesis-scoped non-sensitive keys too so explicit disconnect/reset never resurrects stale flags.
-        if (!SENSITIVE_STORAGE_KEYS.has(name)) {
-          for (const entry of listLegacyScopedEntries(name)) {
-            try { st.removeItem(entry.key); } catch {}
+        if (!SENSITIVE_STORAGE_KEYS.has(name) && !GENESIS_SCOPED_STORAGE_KEYS.has(name)) {
+          const legacy = listLegacyScopedEntries(name);
+          if (!legacy.ok) return false;
+          let allRemoved = true;
+          for (const entry of legacy.entries) {
+            try { st.removeItem(entry.key); } catch { allRemoved = false; }
           }
+          if (!allRemoved) return false;
         }
         return true;
       } catch {
@@ -1371,8 +1403,8 @@
       if (
         name === 'fuelSk' &&
         typeof fuelWalletState !== 'undefined' &&
-        Array.isArray(fuelWalletState.pendingLegacyFuelCandidates) &&
-        fuelWalletState.pendingLegacyFuelCandidates.some((c) => c.privHex === expectedHex)
+        fuelWalletState.needsLegacyAutoSelect &&
+        listLegacyScopedEntries('fuelSk').entries.some((e) => String(e.value || '').trim().toLowerCase() === expectedHex)
       ) {
         return true;
       }
@@ -1380,7 +1412,6 @@
     }
 
     // User Settings & Endpoint Routing (non-sensitive preferences; safe http(s)-only validation)
-    const SETTINGS_STORAGE_KEYS = Object.freeze(['ordBaseUrl', 'esploraBaseUrl', 'minerFeeRate', 'customEntmootAddr']);
     // Only explicit dedicated HTTPS app hosts support cross-origin browser API overrides (stock Ord on ordinals.com or loopback enforces strict same-origin CSP).
     const CROSS_ORIGIN_API_HOSTS = new Set(['eyezero-signet.themartian.app']);
     const ENTMOOT_WEBRTC_MULTIADDR_RE = /^\/ip([46])\/([^/]+)\/udp\/(\d+)\/webrtc-direct\/certhash\/u([^/]+)(?:\/certhash\/[^/]+)*\/p2p\/([1-9A-HJ-NP-Za-km-z]{32,128})$/;
@@ -3468,13 +3499,15 @@
       withdrawDestInput: '',
       customTopUpDraft: '',
       identityEpoch: 0,
-      pendingLegacyFuelCandidates: null,
+      needsLegacyAutoSelect: false,
       legacyFundedBackups: [],
+      legacyRecoveryError: null,
     };
 
     function bindFuelWalletIdentity(priv, privHex, derived, ins) {
-      if (fuelWalletState.address) {
-        getFuelWalletTracker(fuelWalletState.address).pendingChangeUtxo = fuelWalletState.pendingChangeUtxo;
+      const prevAddress = fuelWalletState.address;
+      if (prevAddress) {
+        getFuelWalletTracker(prevAddress).pendingChangeUtxo = fuelWalletState.pendingChangeUtxo;
       }
       const tr = getFuelWalletTracker(derived.address);
       fuelWalletState.privKey = priv;
@@ -3489,6 +3522,14 @@
       fuelWalletState.reservedOutpoints = tr.reservedOutpoints;
       fuelWalletState.protectedOutpoints = tr.protectedOutpoints;
       fuelWalletState.ambiguousSpends = tr.ambiguousSpends;
+      if (prevAddress !== derived.address) {
+        fuelWalletState.utxos = [];
+        fuelWalletState.confirmedSats = 0;
+        fuelWalletState.unconfirmedSats = 0;
+        fuelWalletState.totalSats = 0;
+        fuelWalletState.lastRefreshedAt = 0;
+        fuelWalletState.lastError = null;
+      }
     }
 
     function copyText(text, label = 'Text', { alwaysShowBox = false } = {}) {
@@ -3559,6 +3600,77 @@
       });
     }
 
+    function readFuelKeyArchiveHexes() {
+      const raw = persistGet('fuelSkArchive', { fallbackLegacy: false });
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        const out = [];
+        const seen = new Set();
+        for (const item of parsed) {
+          const clean = String(item || '').trim().toLowerCase();
+          if (HEX64_RE.test(clean) && !seen.has(clean)) {
+            seen.add(clean);
+            out.push(clean);
+          }
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    }
+
+    function archiveFuelKeyHexes(hexes) {
+      const merged = readFuelKeyArchiveHexes();
+      const seen = new Set(merged);
+      let changed = false;
+      for (const h of hexes) {
+        const clean = String(h || '').trim().toLowerCase();
+        if (!HEX64_RE.test(clean) || seen.has(clean)) continue;
+        seen.add(clean);
+        merged.push(clean);
+        changed = true;
+      }
+      if (!changed) return;
+      persistSet('fuelSkArchive', JSON.stringify(merged.slice(-32)));
+    }
+
+    function collectStoredFuelCandidates() {
+      const out = [];
+      const seenHex = new Set();
+      const addCandidate = (rawHex, meta = {}) => {
+        const clean = String(rawHex || '').trim().toLowerCase();
+        if (!HEX64_RE.test(clean) || seenHex.has(clean)) return;
+        try {
+          const priv = E.hexToBytes(clean);
+          const derived = E.deriveP2trAddress(priv, 'signet');
+          const ins = deriveFuelInscriptionWallet(priv);
+          seenHex.add(clean);
+          out.push({
+            privHex: clean,
+            priv,
+            derived,
+            ins,
+            address: derived.address,
+            genesisId: meta.genesisId || null,
+            isCurrentGenesis: Boolean(meta.isCurrentGenesis),
+          });
+        } catch {}
+      };
+      if (fuelWalletState.privHex) addCandidate(fuelWalletState.privHex);
+      const canonical = persistGet('fuelSk', { fallbackLegacy: false });
+      if (canonical) addCandidate(canonical);
+      const legacy = listLegacyScopedEntries('fuelSk');
+      for (const entry of legacy.entries) {
+        addCandidate(entry.value, { genesisId: entry.genesisId, isCurrentGenesis: entry.isCurrentGenesis });
+      }
+      for (const archived of readFuelKeyArchiveHexes()) {
+        addCandidate(archived);
+      }
+      return out;
+    }
+
     function ensureFuelWallet() {
       if (BOOT.network !== 'signet' || DEMO_MODE) return null;
       if (fuelWalletState.privKey && fuelWalletState.address && fuelWalletState.inscriptionAddress) return fuelWalletState;
@@ -3569,43 +3681,24 @@
           const derived = E.deriveP2trAddress(priv, 'signet');
           const ins = deriveFuelInscriptionWallet(priv);
           bindFuelWalletIdentity(priv, canonical, derived, ins);
-          fuelWalletState.pendingLegacyFuelCandidates = null;
+          fuelWalletState.needsLegacyAutoSelect = false;
+          archiveFuelKeyHexes([canonical]);
           return fuelWalletState;
         } catch {}
       }
-      const legacyEntries = listLegacyScopedEntries('fuelSk');
-      const candidates = [];
-      const seenHex = new Set();
-      for (const entry of legacyEntries) {
-        const clean = String(entry.value || '').trim().toLowerCase();
-        if (!HEX64_RE.test(clean) || seenHex.has(clean)) continue;
-        try {
-          const priv = E.hexToBytes(clean);
-          const derived = E.deriveP2trAddress(priv, 'signet');
-          const ins = deriveFuelInscriptionWallet(priv);
-          seenHex.add(clean);
-          candidates.push({
-            privHex: clean,
-            priv,
-            derived,
-            ins,
-            address: derived.address,
-            genesisId: entry.genesisId,
-            isCurrentGenesis: entry.isCurrentGenesis,
-          });
-        } catch {}
-      }
+      const candidates = collectStoredFuelCandidates();
       if (candidates.length === 1) {
         const only = candidates[0];
         bindFuelWalletIdentity(only.priv, only.privHex, only.derived, only.ins);
         persistSet('fuelSk', only.privHex);
-        fuelWalletState.pendingLegacyFuelCandidates = null;
+        archiveFuelKeyHexes([only.privHex]);
+        fuelWalletState.needsLegacyAutoSelect = false;
         return fuelWalletState;
       }
       if (candidates.length > 1) {
         const initial = candidates[0];
         bindFuelWalletIdentity(initial.priv, initial.privHex, initial.derived, initial.ins);
-        fuelWalletState.pendingLegacyFuelCandidates = candidates;
+        fuelWalletState.needsLegacyAutoSelect = true;
         return fuelWalletState;
       }
       const priv = new Uint8Array(32);
@@ -3615,77 +3708,9 @@
       const ins = deriveFuelInscriptionWallet(priv);
       bindFuelWalletIdentity(priv, privHex, derived, ins);
       persistSet('fuelSk', privHex);
-      fuelWalletState.pendingLegacyFuelCandidates = null;
+      archiveFuelKeyHexes([privHex]);
+      fuelWalletState.needsLegacyAutoSelect = false;
       return fuelWalletState;
-    }
-
-    async function reconcileLegacyFuelWallets(sig) {
-      const fw = fuelWalletState;
-      const candidates = fw.pendingLegacyFuelCandidates;
-      if (!Array.isArray(candidates) || candidates.length < 2) return;
-      if (signetMinerState.loopRunning || signetMinerState.busy || fw.busy) return;
-      if (fw.legacyReconcilePromise) {
-        await fw.legacyReconcilePromise;
-        return;
-      }
-      const startEpoch = fw.identityEpoch;
-      const run = (async () => {
-        const results = [];
-        for (const cand of candidates) {
-          const r = await fetch(esploraUrl(`/address/${cand.address}/utxo`), { signal: sig });
-          if (!r.ok) return;
-          const raw = await r.json();
-          if (!Array.isArray(raw)) return;
-          let totalSats = 0;
-          for (const u of raw) {
-            const txid = typeof u?.txid === 'string' ? u.txid.trim().toLowerCase() : '';
-            if (!HEX64_RE.test(txid) || !Number.isInteger(u?.vout) || u.vout < 0 || !Number.isSafeInteger(u?.value) || u.value <= 0) {
-              continue;
-            }
-            totalSats += u.value;
-          }
-          results.push({ ...cand, totalSats });
-        }
-        if (fw.identityEpoch !== startEpoch || signetMinerState.loopRunning || signetMinerState.busy || fw.busy) {
-          return;
-        }
-        if (persistGet('fuelSk', { fallbackLegacy: false }) !== null) {
-          fw.pendingLegacyFuelCandidates = null;
-          return;
-        }
-        const current = results.find((c) => c.privHex === fw.privHex) || results[0];
-        const fundedOthers = results
-          .filter((c) => c.privHex !== current.privHex && c.totalSats > 0)
-          .sort((a, b) => b.totalSats - a.totalSats);
-        if (current.totalSats === 0 && fundedOthers.length > 0) {
-          const best = fundedOthers[0];
-          bindFuelWalletIdentity(best.priv, best.privHex, best.derived, best.ins);
-          persistSet('fuelSk', best.privHex);
-          fw.pendingLegacyFuelCandidates = null;
-          fw.legacyFundedBackups = fundedOthers.slice(1).map((c) => ({
-            privHex: c.privHex,
-            address: c.address,
-            totalSats: c.totalSats,
-            genesisId: c.genesisId,
-          }));
-          addMineLog(`Restored funded Signet Fuel Wallet (${shortId(best.address)}, ${best.totalSats.toLocaleString()} sats) from prior genesis.`, 'ok');
-          return;
-        }
-        persistSet('fuelSk', fw.privHex);
-        fw.pendingLegacyFuelCandidates = null;
-        fw.legacyFundedBackups = fundedOthers.map((c) => ({
-          privHex: c.privHex,
-          address: c.address,
-          totalSats: c.totalSats,
-          genesisId: c.genesisId,
-        }));
-      })().catch(() => {
-        // Leave pendingLegacyFuelCandidates intact so the next UTXO refresh retries cleanly.
-      }).finally(() => {
-        fw.legacyReconcilePromise = null;
-      });
-      fw.legacyReconcilePromise = run;
-      await run;
     }
 
     function importFuelWalletKeyHex(rawHex) {
@@ -3700,21 +3725,69 @@
       const priv = E.hexToBytes(clean);
       const derived = E.deriveP2trAddress(priv, 'signet');
       const ins = deriveFuelInscriptionWallet(priv);
+      const outgoingPrivHex = fuelWalletState.privHex;
+      const outgoingAddress = fuelWalletState.address;
+      const outgoingTotalSats = fuelWalletState.totalSats;
+      archiveFuelKeyHexes([outgoingPrivHex, clean]);
       fuelWalletState.identityEpoch += 1;
-      fuelWalletState.pendingLegacyFuelCandidates = null;
-      fuelWalletState.legacyFundedBackups = (fuelWalletState.legacyFundedBackups || []).filter((b) => b.privHex !== clean);
+      fuelWalletState.needsLegacyAutoSelect = false;
+      const retainedBackups = (fuelWalletState.legacyFundedBackups || []).filter((b) => b.privHex !== clean);
+      if (outgoingPrivHex && outgoingPrivHex !== clean && outgoingTotalSats > 0 && !retainedBackups.some((b) => b.privHex === outgoingPrivHex)) {
+        retainedBackups.unshift({ privHex: outgoingPrivHex, address: outgoingAddress, totalSats: outgoingTotalSats });
+      }
+      fuelWalletState.legacyFundedBackups = retainedBackups;
       bindFuelWalletIdentity(priv, clean, derived, ins);
       persistSet('fuelSk', clean);
-      fuelWalletState.utxos = [];
-      fuelWalletState.confirmedSats = 0;
-      fuelWalletState.unconfirmedSats = 0;
-      fuelWalletState.totalSats = 0;
-      fuelWalletState.lastError = null;
       fuelWalletState.showImportBox = false;
       addMineLog(`Imported Signet Fuel Wallet (${shortId(derived.address)})`, 'ok');
       renderSignetMinerUi();
       refreshFuelWalletUtxos().catch(() => {});
       return derived.address;
+    }
+
+    async function fetchValidatedAddressUtxos(address, sig) {
+      const r = await fetch(esploraUrl(`/address/${address}/utxo`), { signal: sig });
+      if (!r.ok) {
+        const msg = (await r.text().catch(() => '')).trim();
+        throw new Error(msg || `HTTP ${r.status}`);
+      }
+      const raw = await r.json();
+      if (!Array.isArray(raw)) throw new Error('Invalid UTXO list from /api/address');
+      const validated = [];
+      for (const u of raw) {
+        const txid = typeof u?.txid === 'string' ? u.txid.trim().toLowerCase() : '';
+        if (!HEX64_RE.test(txid) || !Number.isInteger(u?.vout) || u.vout < 0 || !Number.isSafeInteger(u?.value) || u.value <= 0) {
+          continue;
+        }
+        validated.push({ txid, vout: u.vout, value: u.value, confirmed: Boolean(u?.status?.confirmed) });
+      }
+      return validated;
+    }
+
+    function applyValidatedFuelUtxos(fw, validatedUtxos) {
+      const live = [];
+      const liveKeys = new Set();
+      for (const u of validatedUtxos) {
+        const key = `${u.txid}:${u.vout}`;
+        if (fw.spentOutpoints.has(key) || fw.reservedOutpoints.has(key) || fw.protectedOutpoints.has(key)) continue;
+        liveKeys.add(key);
+        live.push(u);
+      }
+      if (fw.pendingChangeUtxo) {
+        const pk = `${fw.pendingChangeUtxo.txid}:${fw.pendingChangeUtxo.vout}`;
+        if (fw.spentOutpoints.has(pk) || fw.reservedOutpoints.has(pk) || fw.protectedOutpoints.has(pk) || liveKeys.has(pk)) {
+          if (fw.spentOutpoints.has(pk) || liveKeys.has(pk)) fw.pendingChangeUtxo = null;
+        } else {
+          live.push({ ...fw.pendingChangeUtxo, confirmed: false });
+        }
+      }
+      live.sort((a, b) => b.value - a.value);
+      fw.utxos = live;
+      fw.confirmedSats = live.filter((u) => u.confirmed).reduce((acc, u) => acc + u.value, 0);
+      fw.unconfirmedSats = live.filter((u) => !u.confirmed).reduce((acc, u) => acc + u.value, 0);
+      fw.totalSats = fw.confirmedSats + fw.unconfirmedSats;
+      fw.lastRefreshedAt = Date.now();
+      return live;
     }
 
     async function reconcileAmbiguousFuelSpends(walletAddr, sig) {
@@ -3753,6 +3826,9 @@
     async function refreshFuelWalletUtxos({ signal = null } = {}) {
       const fw = ensureFuelWallet();
       if (!fw) return [];
+      const startEpoch = fw.identityEpoch;
+      const activeAddr = fw.address;
+      const activePrivHex = fw.privHex;
       fw.loading = true;
       fw.lastError = null;
       renderSignetMinerUi();
@@ -3760,48 +3836,91 @@
         const sig = signal && typeof AbortSignal.any === 'function'
           ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
           : (signal || AbortSignal.timeout(FETCH_TIMEOUT_MS));
-        if (Array.isArray(fw.pendingLegacyFuelCandidates) && fw.pendingLegacyFuelCandidates.length > 1) {
-          await reconcileLegacyFuelWallets(sig);
-        }
-        const walletAddr = fw.address;
-        await reconcileAmbiguousFuelSpends(walletAddr, sig);
-        if (fw.address !== walletAddr) return [];
-        const r = await fetch(esploraUrl(`/address/${walletAddr}/utxo`), { signal: sig });
-        if (fw.address !== walletAddr) return [];
-        if (!r.ok) {
-          const msg = (await r.text().catch(() => '')).trim();
-          throw new Error(msg || `HTTP ${r.status}`);
-        }
-        const raw = await r.json();
-        if (fw.address !== walletAddr) return [];
-        if (!Array.isArray(raw)) throw new Error('Invalid UTXO list from /api/address');
-        const live = [];
-        const liveKeys = new Set();
-        for (const u of raw) {
-          const txid = typeof u?.txid === 'string' ? u.txid.trim().toLowerCase() : '';
-          if (!HEX64_RE.test(txid) || !Number.isInteger(u?.vout) || u.vout < 0 || !Number.isSafeInteger(u?.value) || u.value <= 0) {
-            continue;
-          }
-          const key = `${txid}:${u.vout}`;
-          if (fw.spentOutpoints.has(key) || fw.reservedOutpoints.has(key) || fw.protectedOutpoints.has(key)) continue;
-          liveKeys.add(key);
-          live.push({ txid, vout: u.vout, value: u.value, confirmed: Boolean(u?.status?.confirmed) });
-        }
-        if (fw.pendingChangeUtxo) {
-          const pk = `${fw.pendingChangeUtxo.txid}:${fw.pendingChangeUtxo.vout}`;
-          if (fw.spentOutpoints.has(pk) || fw.reservedOutpoints.has(pk) || fw.protectedOutpoints.has(pk) || liveKeys.has(pk)) {
-            if (fw.spentOutpoints.has(pk) || liveKeys.has(pk)) fw.pendingChangeUtxo = null;
-          } else {
-            live.push({ ...fw.pendingChangeUtxo, confirmed: false });
+        await reconcileAmbiguousFuelSpends(activeAddr, sig);
+        if (fw.identityEpoch !== startEpoch || fw.address !== activeAddr) return [];
+        const activeValidated = await fetchValidatedAddressUtxos(activeAddr, sig);
+        if (fw.identityEpoch !== startEpoch || fw.address !== activeAddr) return [];
+
+        const allCandidates = collectStoredFuelCandidates();
+        const otherCandidates = allCandidates.filter((c) => c.privHex !== activePrivHex);
+        const probedOthers = [];
+        let otherProbeErrors = 0;
+        for (const cand of otherCandidates) {
+          try {
+            const utxos = await fetchValidatedAddressUtxos(cand.address, sig);
+            const totalSats = utxos.reduce((acc, u) => acc + u.value, 0);
+            probedOthers.push({ ...cand, rawUtxos: utxos, totalSats });
+          } catch (err) {
+            if (err?.name === 'AbortError') throw err;
+            otherProbeErrors += 1;
           }
         }
-        live.sort((a, b) => b.value - a.value);
-        fw.utxos = live;
-        fw.confirmedSats = live.filter((u) => u.confirmed).reduce((acc, u) => acc + u.value, 0);
-        fw.unconfirmedSats = live.filter((u) => !u.confirmed).reduce((acc, u) => acc + u.value, 0);
-        fw.totalSats = fw.confirmedSats + fw.unconfirmedSats;
-        fw.lastRefreshedAt = Date.now();
-        return live;
+        if (fw.identityEpoch !== startEpoch || fw.address !== activeAddr) return [];
+
+        const fundedOthers = probedOthers
+          .filter((c) => c.totalSats > 0)
+          .sort((a, b) => b.totalSats - a.totalSats);
+
+        if (otherProbeErrors > 0) {
+          fw.legacyRecoveryError = `Could not check ${otherProbeErrors} other stored Fuel wallet${otherProbeErrors === 1 ? '' : 's'}; click Refresh to retry.`;
+        } else {
+          fw.legacyRecoveryError = null;
+        }
+
+        const liveActive = applyValidatedFuelUtxos(fw, activeValidated);
+        const canAutoSelect = (
+          fw.needsLegacyAutoSelect &&
+          otherProbeErrors === 0 &&
+          !signetMinerState.loopRunning &&
+          !signetMinerState.busy &&
+          !fw.busy &&
+          persistGet('fuelSk', { fallbackLegacy: false }) === null
+        );
+        if (canAutoSelect && fw.totalSats === 0 && fundedOthers.length > 0) {
+          const best = fundedOthers[0];
+          await reconcileAmbiguousFuelSpends(best.address, sig);
+          if (
+            fw.identityEpoch !== startEpoch ||
+            signetMinerState.loopRunning ||
+            signetMinerState.busy ||
+            fw.busy ||
+            persistGet('fuelSk', { fallbackLegacy: false }) !== null
+          ) {
+            return fw.utxos;
+          }
+          // Install restored identity and its validated UTXO snapshot atomically (no second fetch or stale balance window).
+          bindFuelWalletIdentity(best.priv, best.privHex, best.derived, best.ins);
+          const liveBest = applyValidatedFuelUtxos(fw, best.rawUtxos);
+          persistSet('fuelSk', best.privHex);
+          archiveFuelKeyHexes(allCandidates.map((c) => c.privHex));
+          fw.needsLegacyAutoSelect = false;
+          fw.legacyFundedBackups = fundedOthers.slice(1).map((c) => ({
+            privHex: c.privHex,
+            address: c.address,
+            totalSats: c.totalSats,
+          }));
+          addMineLog(`Restored funded Signet Fuel Wallet (${shortId(best.address)}, ${fw.totalSats.toLocaleString()} sats) from prior genesis.`, 'ok');
+          return liveBest;
+        }
+        if (canAutoSelect) {
+          persistSet('fuelSk', fw.privHex);
+          archiveFuelKeyHexes(allCandidates.map((c) => c.privHex));
+          fw.needsLegacyAutoSelect = false;
+        } else if (fw.needsLegacyAutoSelect && persistGet('fuelSk', { fallbackLegacy: false }) !== null) {
+          fw.needsLegacyAutoSelect = false;
+        }
+        if (otherProbeErrors === 0) {
+          fw.legacyFundedBackups = fundedOthers.map((c) => ({
+            privHex: c.privHex,
+            address: c.address,
+            totalSats: c.totalSats,
+          }));
+        } else if (fundedOthers.length > 0) {
+          const byHex = new Map((fw.legacyFundedBackups || []).filter((b) => b.privHex !== fw.privHex).map((b) => [b.privHex, b]));
+          for (const c of fundedOthers) byHex.set(c.privHex, { privHex: c.privHex, address: c.address, totalSats: c.totalSats });
+          fw.legacyFundedBackups = Array.from(byHex.values()).sort((a, b) => b.totalSats - a.totalSats);
+        }
+        return liveActive;
       } catch (err) {
         if (err?.name !== 'AbortError') fw.lastError = err?.message || String(err);
         return fw.utxos;
@@ -5825,10 +5944,13 @@
             el('button', { class: 'btn-ghost', disabled: fw.loading, onclick: () => refreshFuelWalletUtxos() }, fw.loading ? '...' : 'Refresh'),
           ),
         );
+        if (fw.legacyRecoveryError) {
+          fuelBody.push(el('div', { class: 'warn num', style: 'font-size:10.5px' }, fw.legacyRecoveryError));
+        }
         if (Array.isArray(fw.legacyFundedBackups) && fw.legacyFundedBackups.length > 0) {
           for (const backup of fw.legacyFundedBackups) {
             fuelBody.push(el('div', { class: 'warn', style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11px' },
-              el('span', null, `Also found ${backup.totalSats.toLocaleString()} sats in prior-genesis Fuel wallet (${shortId(backup.address)}).`),
+              el('span', null, `Also found ${backup.totalSats.toLocaleString()} sats in another stored Fuel wallet (${shortId(backup.address)}).`),
               el('button', {
                 class: 'btn-ghost',
                 style: 'height:24px;font-size:10.5px',
@@ -5836,7 +5958,7 @@
                 onclick: () => {
                   try {
                     const addr = importFuelWalletKeyHex(backup.privHex);
-                    showMsg('action-msg', `Switched to prior-genesis Signet Fuel Wallet (${shortId(addr)}).`, 'ok-b');
+                    showMsg('action-msg', `Switched to stored Signet Fuel Wallet (${shortId(addr)}).`, 'ok-b');
                   } catch (err) {
                     showMsg('action-msg', `Switch error: ${err?.message || err}`, 'err-b');
                   }
@@ -5920,7 +6042,7 @@
           el('span', null, 'Mining Fuel Wallet'),
           el('span', { class: `tag ${fw && fw.totalSats >= 2000 ? 'ok' : 'warn'}` }, fw ? `${fw.totalSats.toLocaleString()} sats` : 'SIGNET ONLY'),
         ),
-        el('div', { class: 'pane-b' }, ...fuelBody),
+        el('div', { class: 'pane-b fuel-pane-b' }, ...fuelBody),
       );
 
       // 4. Live Activity Log + 24/7 Headless CLI Command (Equal height via flex:1 log box)
@@ -8511,12 +8633,10 @@
       }, { once: true });
     }
     window.addEventListener('storage', (ev) => {
-      const k = ev?.key ?? null;
-      const scopePrefix = `eyezero:v1:net:${BOOT.network || 'demo'}:`;
-      if (k !== null && !k.startsWith(scopePrefix)) return;
-      const shortKey = k === null ? null : k.slice(scopePrefix.length);
-      const isWalletKey = shortKey === null || shortKey === 'sessionSk' || shortKey === 'fuelSk';
-      const isSettingsKey = shortKey === null || SETTINGS_STORAGE_KEYS.includes(shortKey);
+      const parsed = parseManagedStorageEventKey(ev?.key ?? null);
+      if (!parsed) return;
+      const isWalletKey = parsed.clearedAll || parsed.name === 'sessionSk' || parsed.name === 'fuelSk' || parsed.name === 'fuelSkArchive';
+      const isSettingsKey = parsed.clearedAll || SETTINGS_STORAGE_KEYS.includes(parsed.name);
       if (isSettingsKey) {
         Object.assign(userSettings, loadUserSettingsFromStorage());
         signetMinerState.feeRate = userSettings.minerFeeRate;

@@ -1467,6 +1467,7 @@
       ];
       if (typeof signetMinerState !== 'undefined' && signetMinerState) {
         signetMinerState.feeRate = nextFee;
+        signetMinerState.customFeeDraft = String(nextFee);
       }
       return { ...userSettings, persisted: results.every(Boolean) };
     }
@@ -1479,6 +1480,7 @@
       userSettings.customEntmootAddr = '';
       if (typeof signetMinerState !== 'undefined' && signetMinerState) {
         signetMinerState.feeRate = 2;
+        signetMinerState.customFeeDraft = '2';
       }
       return { cleared: removed.every(Boolean) };
     }
@@ -3324,6 +3326,7 @@
       pendingLoopReveal: null,
       phase: 'idle',
       feeRate: userSettings.minerFeeRate,
+      customFeeDraft: String(userSettings.minerFeeRate || 2),
       hashes: 0,
       hashrate: 0,
       attemptSeq: 0,
@@ -5374,12 +5377,71 @@
           onclick: () => { signetMinerState.mode = 'xverse'; renderSignetMinerUi(); },
         }, '1-BLOCK (XVERSE POPUP)'),
       );
-      const feeSeg = el('div', { class: 'seg num' },
-        ...[1, 2, 3, 5].map((rate) => el('button', {
+      const FEE_PRESETS = [1, 2, 3, 5];
+      const applyMinerFeeRate = (rawRate, { rerender = true } = {}) => {
+        const s = String(rawRate ?? '').trim();
+        if (!/^\d+$/.test(s)) return false;
+        const n = Number(s);
+        if (!Number.isInteger(n) || n < 1 || n > 50) return false;
+        saveUserSettings({ minerFeeRate: n });
+        signetMinerState.feeRate = n;
+        signetMinerState.customFeeDraft = String(n);
+        if (typeof syncSettingsInputsFromState === 'function') syncSettingsInputsFromState();
+        if (rerender) renderSignetMinerUi();
+        return true;
+      };
+      const isCustomFeeActive = !FEE_PRESETS.includes(signetMinerState.feeRate);
+      const feeCustomWrap = el('label', {
+        id: 'mine-fee-custom-wrap',
+        class: `qb-custom-wrap${isCustomFeeActive ? ' active' : ''}`,
+        title: 'Custom mining fee rate (1–50 sat/vB)',
+        style: 'display:inline-flex;align-items:center;gap:4px;padding:0 6px;height:24px',
+      },
+        el('input', {
+          id: 'mine-fee-custom',
+          class: 'qb-custom-in num',
+          type: 'text',
+          inputmode: 'numeric',
+          value: signetMinerState.customFeeDraft ?? String(signetMinerState.feeRate),
+          disabled: signetMinerState.loopRunning || signetMinerState.busy,
+          'aria-label': 'Custom mining fee rate in sat/vB',
+          style: 'width:34px;text-align:right',
+          oninput: (e) => {
+            const val = e.target.value;
+            signetMinerState.customFeeDraft = val;
+            const trimmed = val.trim();
+            const ok = /^\d+$/.test(trimmed) && Number(trimmed) >= 1 && Number(trimmed) <= 50;
+            feeCustomWrap.classList?.toggle?.('invalid', trimmed !== '' && !ok);
+            if (ok) {
+              applyMinerFeeRate(Number(trimmed), { rerender: false });
+              feeCustomWrap.classList?.toggle?.('active', !FEE_PRESETS.includes(signetMinerState.feeRate));
+            }
+          },
+          onchange: (e) => {
+            const ok = applyMinerFeeRate(e.target.value, { rerender: true });
+            if (!ok) {
+              showMsg('action-msg', 'Custom mining fee rate must be a whole number between 1 and 50 sat/vB.', 'err-b');
+            }
+          },
+          onkeydown: (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              const ok = applyMinerFeeRate(e.target.value, { rerender: true });
+              if (!ok) {
+                showMsg('action-msg', 'Custom mining fee rate must be a whole number between 1 and 50 sat/vB.', 'err-b');
+              }
+            }
+          },
+        }),
+        el('span', { class: 'dim num', style: 'font-size:10px' }, 'sat/vB'),
+      );
+      const feeSeg = el('div', { class: 'seg num', style: 'display:inline-flex;align-items:center;flex-wrap:wrap' },
+        ...FEE_PRESETS.map((rate) => el('button', {
           class: `seg-b ${signetMinerState.feeRate === rate ? 'active' : ''}`,
           disabled: signetMinerState.loopRunning || signetMinerState.busy,
-          onclick: () => { signetMinerState.feeRate = rate; renderSignetMinerUi(); },
+          onclick: () => { applyMinerFeeRate(rate, { rerender: true }); },
         }, `${rate} sat/vB`)),
+        feeCustomWrap,
       );
 
       const primaryBtns = [];

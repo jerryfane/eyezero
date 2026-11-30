@@ -2371,6 +2371,26 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     customBtn.attrs.onclick();
     assert(h2.msgs.some((m) => m.cls === 'err-b' && m.msg.includes('2,000')), 'Custom Fuel top-up < 2,000 sats must be rejected');
 
+    // Custom Mining Fee Rate input renders inside Mining controls, persists to Settings/localStorage, and rejects out-of-range values
+    const findById = (node, id) => {
+      if (!node || typeof node !== 'object') return null;
+      if (node.attrs?.id === id) return node;
+      if (Array.isArray(node.kids)) {
+        for (const k of node.kids) { const r = findById(k, id); if (r) return r; }
+      }
+      return null;
+    };
+    const mineFeeInput = findById({ kids: h2.domNodes['mine-control-card'].children }, 'mine-fee-custom');
+    assert(mineFeeInput, 'Mining control card must render inline #mine-fee-custom fee input');
+    mineFeeInput.attrs.onchange({ target: { value: '12' } });
+    assert.equal(h2.signetMinerState.feeRate, 12, 'Valid custom Mining fee rate must update signetMinerState.feeRate');
+    assert.equal(h2.userSettings.minerFeeRate, 12, 'Valid custom Mining fee rate must sync to userSettings.minerFeeRate');
+    assert.equal(h2.persistGet('minerFeeRate'), '12', 'Valid custom Mining fee rate must persist to localStorage');
+    const badMsgsBefore = h2.msgs.length;
+    mineFeeInput.attrs.onchange({ target: { value: '99' } });
+    assert.equal(h2.signetMinerState.feeRate, 12, 'Out-of-range custom Mining fee rate must be ignored');
+    assert(h2.msgs.slice(badMsgsBefore).some((m) => m.cls === 'err-b' && m.msg.includes('1 and 50')), 'Out-of-range fee must show error');
+
     // Resetting settings clears ONLY settings keys and preserves sessionSk + fuelSk!
     const resetRes = h2.resetUserSettings();
     assert.equal(resetRes.cleared, true);

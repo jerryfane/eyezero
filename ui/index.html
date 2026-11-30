@@ -3499,9 +3499,11 @@
       withdrawDestInput: '',
       customTopUpDraft: '',
       identityEpoch: 0,
+      refreshSeq: 0,
       needsLegacyAutoSelect: false,
       legacyFundedBackups: [],
       legacyRecoveryError: null,
+      backupProbePromise: null,
     };
 
     function bindFuelWalletIdentity(priv, privHex, derived, ins) {
@@ -3624,16 +3626,29 @@
     function archiveFuelKeyHexes(hexes) {
       const merged = readFuelKeyArchiveHexes();
       const seen = new Set(merged);
+      const requested = [];
       let changed = false;
       for (const h of hexes) {
         const clean = String(h || '').trim().toLowerCase();
-        if (!HEX64_RE.test(clean) || seen.has(clean)) continue;
+        if (!HEX64_RE.test(clean)) continue;
+        requested.push(clean);
+        if (seen.has(clean)) continue;
         seen.add(clean);
         merged.push(clean);
         changed = true;
       }
-      if (!changed) return;
-      persistSet('fuelSkArchive', JSON.stringify(merged.slice(-32)));
+      if (!requested.length) return true;
+      if (changed && !persistSet('fuelSkArchive', JSON.stringify(merged))) return false;
+      const verified = new Set(readFuelKeyArchiveHexes());
+      return requested.every((h) => verified.has(h));
+    }
+
+    function isFuelKeyDurablyBackedUp(privHex) {
+      const clean = String(privHex || '').trim().toLowerCase();
+      if (!HEX64_RE.test(clean)) return false;
+      if (readFuelKeyArchiveHexes().includes(clean)) return true;
+      const legacy = listLegacyScopedEntries('fuelSk');
+      return legacy.ok && legacy.entries.some((e) => String(e.value || '').trim().toLowerCase() === clean);
     }
 
     function collectStoredFuelCandidates() {
@@ -3728,7 +3743,20 @@
       const outgoingPrivHex = fuelWalletState.privHex;
       const outgoingAddress = fuelWalletState.address;
       const outgoingTotalSats = fuelWalletState.totalSats;
-      archiveFuelKeyHexes([outgoingPrivHex, clean]);
+      const canonicalStored = persistGet('fuelSk', { fallbackLegacy: false });
+      const replacingStoredOutgoing = Boolean(
+        outgoingPrivHex &&
+        outgoingPrivHex !== clean &&
+        canonicalStored === outgoingPrivHex,
+      );
+      if (replacingStoredOutgoing) {
+        archiveFuelKeyHexes([outgoingPrivHex, clean]);
+        if (!isFuelKeyDurablyBackedUp(outgoingPrivHex)) {
+          throw new Error('Cannot switch Fuel key: browser storage could not archive the current key. Back up your Fuel key in Advanced or Withdraw All first.');
+        }
+      } else {
+        archiveFuelKeyHexes([outgoingPrivHex, clean]);
+      }
       fuelWalletState.identityEpoch += 1;
       fuelWalletState.needsLegacyAutoSelect = false;
       const retainedBackups = (fuelWalletState.legacyFundedBackups || []).filter((b) => b.privHex !== clean);
@@ -3823,9 +3851,47 @@
       }
     }
 
+    async function probeOtherStoredFuelWallets(otherCandidates, sig) {
+      const probedOthers = [];
+      const succeededHexes = new Set();
+      let otherProbeErrors = 0;
+      for (const cand of otherCandidates) {
+        try {
+          const utxos = await fetchValidatedAddressUtxos(cand.address, sig);
+          const totalSats = utxos.reduce((acc, u) => acc + u.value, 0);
+          succeededHexes.add(cand.privHex);
+          probedOthers.push({ ...cand, rawUtxos: utxos, totalSats });
+        } catch (err) {
+          if (err?.name === 'AbortError') throw err;
+          otherProbeErrors += 1;
+        }
+      }
+      return { probedOthers, succeededHexes, otherProbeErrors };
+    }
+
+    function mergeBackupProbeResults(fw, probedOthers, succeededHexes, otherProbeErrors, { excludeHex = fw.privHex } = {}) {
+      fw.legacyRecoveryError = otherProbeErrors > 0
+        ? `Could not check ${otherProbeErrors} other stored Fuel wallet${otherProbeErrors === 1 ? '' : 's'}; click Refresh to retry.`
+        : null;
+      const byHex = new Map();
+      // Retain cached entries ONLY for wallets whose probe failed; every succeeded probe (including 0 sats) replaces/removes its old entry.
+      for (const prev of (fw.legacyFundedBackups || [])) {
+        if (prev.privHex !== excludeHex && !succeededHexes.has(prev.privHex)) {
+          byHex.set(prev.privHex, prev);
+        }
+      }
+      for (const c of probedOthers) {
+        if (c.privHex !== excludeHex && c.totalSats > 0) {
+          byHex.set(c.privHex, { privHex: c.privHex, address: c.address, totalSats: c.totalSats });
+        }
+      }
+      fw.legacyFundedBackups = Array.from(byHex.values()).sort((a, b) => b.totalSats - a.totalSats);
+    }
+
     async function refreshFuelWalletUtxos({ signal = null } = {}) {
       const fw = ensureFuelWallet();
       if (!fw) return [];
+      const mySeq = ++fw.refreshSeq;
       const startEpoch = fw.identityEpoch;
       const activeAddr = fw.address;
       const activePrivHex = fw.privHex;
@@ -3841,92 +3907,86 @@
         const activeValidated = await fetchValidatedAddressUtxos(activeAddr, sig);
         if (fw.identityEpoch !== startEpoch || fw.address !== activeAddr) return [];
 
+        const liveActive = applyValidatedFuelUtxos(fw, activeValidated);
         const allCandidates = collectStoredFuelCandidates();
         const otherCandidates = allCandidates.filter((c) => c.privHex !== activePrivHex);
-        const probedOthers = [];
-        let otherProbeErrors = 0;
-        for (const cand of otherCandidates) {
-          try {
-            const utxos = await fetchValidatedAddressUtxos(cand.address, sig);
-            const totalSats = utxos.reduce((acc, u) => acc + u.value, 0);
-            probedOthers.push({ ...cand, rawUtxos: utxos, totalSats });
-          } catch (err) {
-            if (err?.name === 'AbortError') throw err;
-            otherProbeErrors += 1;
+
+        if (fw.needsLegacyAutoSelect) {
+          const { probedOthers, succeededHexes, otherProbeErrors } = await probeOtherStoredFuelWallets(otherCandidates, sig);
+          if (fw.identityEpoch !== startEpoch || fw.address !== activeAddr) return [];
+
+          const fundedOthers = probedOthers
+            .filter((c) => c.totalSats > 0)
+            .sort((a, b) => b.totalSats - a.totalSats);
+
+          const canAutoSelect = (
+            fw.needsLegacyAutoSelect &&
+            otherProbeErrors === 0 &&
+            !signetMinerState.loopRunning &&
+            !signetMinerState.busy &&
+            !fw.busy &&
+            persistGet('fuelSk', { fallbackLegacy: false }) === null
+          );
+          if (canAutoSelect && fw.totalSats === 0 && fundedOthers.length > 0) {
+            const best = fundedOthers[0];
+            await reconcileAmbiguousFuelSpends(best.address, sig);
+            if (
+              fw.identityEpoch !== startEpoch ||
+              signetMinerState.loopRunning ||
+              signetMinerState.busy ||
+              fw.busy ||
+              persistGet('fuelSk', { fallbackLegacy: false }) !== null
+            ) {
+              return [];
+            }
+            // Install restored identity and its validated UTXO snapshot atomically (no second fetch or stale balance window).
+            bindFuelWalletIdentity(best.priv, best.privHex, best.derived, best.ins);
+            const liveBest = applyValidatedFuelUtxos(fw, best.rawUtxos);
+            persistSet('fuelSk', best.privHex);
+            archiveFuelKeyHexes(allCandidates.map((c) => c.privHex));
+            fw.needsLegacyAutoSelect = false;
+            mergeBackupProbeResults(fw, probedOthers, succeededHexes, otherProbeErrors, { excludeHex: best.privHex });
+            addMineLog(`Restored funded Signet Fuel Wallet (${shortId(best.address)}, ${fw.totalSats.toLocaleString()} sats) from prior genesis.`, 'ok');
+            return liveBest;
           }
+          if (canAutoSelect) {
+            persistSet('fuelSk', fw.privHex);
+            archiveFuelKeyHexes(allCandidates.map((c) => c.privHex));
+            fw.needsLegacyAutoSelect = false;
+          } else if (fw.needsLegacyAutoSelect && persistGet('fuelSk', { fallbackLegacy: false }) !== null) {
+            fw.needsLegacyAutoSelect = false;
+          }
+          mergeBackupProbeResults(fw, probedOthers, succeededHexes, otherProbeErrors);
+          return liveActive;
         }
-        if (fw.identityEpoch !== startEpoch || fw.address !== activeAddr) return [];
 
-        const fundedOthers = probedOthers
-          .filter((c) => c.totalSats > 0)
-          .sort((a, b) => b.totalSats - a.totalSats);
-
-        if (otherProbeErrors > 0) {
-          fw.legacyRecoveryError = `Could not check ${otherProbeErrors} other stored Fuel wallet${otherProbeErrors === 1 ? '' : 's'}; click Refresh to retry.`;
-        } else {
+        // Once an identity is selected, never block active balance, mining, or withdrawal on backup wallet lookups.
+        if (otherCandidates.length > 0 && !signetMinerState.loopRunning && !signetMinerState.busy && !fw.busy) {
+          const bgSig = signal && typeof AbortSignal.any === 'function'
+            ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
+            : (signal || AbortSignal.timeout(FETCH_TIMEOUT_MS));
+          fw.backupProbePromise = (async () => {
+            try {
+              const { probedOthers, succeededHexes, otherProbeErrors } = await probeOtherStoredFuelWallets(otherCandidates, bgSig);
+              if (fw.identityEpoch !== startEpoch || fw.address !== activeAddr) return;
+              mergeBackupProbeResults(fw, probedOthers, succeededHexes, otherProbeErrors);
+              renderSignetMinerUi();
+            } catch {}
+          })();
+        } else if (otherCandidates.length === 0) {
+          fw.legacyFundedBackups = [];
           fw.legacyRecoveryError = null;
-        }
-
-        const liveActive = applyValidatedFuelUtxos(fw, activeValidated);
-        const canAutoSelect = (
-          fw.needsLegacyAutoSelect &&
-          otherProbeErrors === 0 &&
-          !signetMinerState.loopRunning &&
-          !signetMinerState.busy &&
-          !fw.busy &&
-          persistGet('fuelSk', { fallbackLegacy: false }) === null
-        );
-        if (canAutoSelect && fw.totalSats === 0 && fundedOthers.length > 0) {
-          const best = fundedOthers[0];
-          await reconcileAmbiguousFuelSpends(best.address, sig);
-          if (
-            fw.identityEpoch !== startEpoch ||
-            signetMinerState.loopRunning ||
-            signetMinerState.busy ||
-            fw.busy ||
-            persistGet('fuelSk', { fallbackLegacy: false }) !== null
-          ) {
-            return fw.utxos;
-          }
-          // Install restored identity and its validated UTXO snapshot atomically (no second fetch or stale balance window).
-          bindFuelWalletIdentity(best.priv, best.privHex, best.derived, best.ins);
-          const liveBest = applyValidatedFuelUtxos(fw, best.rawUtxos);
-          persistSet('fuelSk', best.privHex);
-          archiveFuelKeyHexes(allCandidates.map((c) => c.privHex));
-          fw.needsLegacyAutoSelect = false;
-          fw.legacyFundedBackups = fundedOthers.slice(1).map((c) => ({
-            privHex: c.privHex,
-            address: c.address,
-            totalSats: c.totalSats,
-          }));
-          addMineLog(`Restored funded Signet Fuel Wallet (${shortId(best.address)}, ${fw.totalSats.toLocaleString()} sats) from prior genesis.`, 'ok');
-          return liveBest;
-        }
-        if (canAutoSelect) {
-          persistSet('fuelSk', fw.privHex);
-          archiveFuelKeyHexes(allCandidates.map((c) => c.privHex));
-          fw.needsLegacyAutoSelect = false;
-        } else if (fw.needsLegacyAutoSelect && persistGet('fuelSk', { fallbackLegacy: false }) !== null) {
-          fw.needsLegacyAutoSelect = false;
-        }
-        if (otherProbeErrors === 0) {
-          fw.legacyFundedBackups = fundedOthers.map((c) => ({
-            privHex: c.privHex,
-            address: c.address,
-            totalSats: c.totalSats,
-          }));
-        } else if (fundedOthers.length > 0) {
-          const byHex = new Map((fw.legacyFundedBackups || []).filter((b) => b.privHex !== fw.privHex).map((b) => [b.privHex, b]));
-          for (const c of fundedOthers) byHex.set(c.privHex, { privHex: c.privHex, address: c.address, totalSats: c.totalSats });
-          fw.legacyFundedBackups = Array.from(byHex.values()).sort((a, b) => b.totalSats - a.totalSats);
         }
         return liveActive;
       } catch (err) {
+        if (fw.identityEpoch !== startEpoch || fw.address !== activeAddr) return [];
         if (err?.name !== 'AbortError') fw.lastError = err?.message || String(err);
         return fw.utxos;
       } finally {
-        fw.loading = false;
-        renderSignetMinerUi();
+        if (fw.refreshSeq === mySeq) {
+          fw.loading = false;
+          renderSignetMinerUi();
+        }
       }
     }
 

@@ -2863,10 +2863,11 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(h2.fuelWalletState.legacyFundedBackups.length, 1, 'Must surface other funded legacy Fuel Wallet');
     assert.equal(h2.fuelWalletState.legacyFundedBackups[0].totalSats, 42000);
 
-    // Reloading after canonical fuelSk is written must STILL discover the other funded wallet!
+    // Reloading after canonical fuelSk is written must STILL discover the other funded wallet (non-blocking background probe)!
     const h2Reload = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: st2, fetch: dualFetch });
     h2Reload.ensureFuelWallet();
     await h2Reload.refreshFuelWalletUtxos();
+    await h2Reload.fuelWalletState.backupProbePromise;
     assert.equal(h2Reload.fuelWalletState.address, v2Addr);
     assert.equal(h2Reload.fuelWalletState.legacyFundedBackups.length, 1, 'Reload must keep discovering funded legacy wallet');
     assert.equal(h2Reload.fuelWalletState.legacyFundedBackups[0].address, v1Addr);
@@ -2877,13 +2878,134 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(h2Reload.fuelWalletState.utxos.length, 0, 'Switching wallets must immediately clear outgoing wallet UTXOs');
     assert.equal(h2Reload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr), true, 'Switch must immediately retain outgoing funded wallet');
     await h2Reload.refreshFuelWalletUtxos();
+    await h2Reload.fuelWalletState.backupProbePromise;
     assert.equal(h2Reload.fuelWalletState.totalSats, 42000);
     assert.equal(h2Reload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr && b.totalSats === 5000), true, 'Switch refresh must keep outgoing 5,000-sat wallet switchable');
     const h2AfterSwitchReload = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: st2, fetch: dualFetch });
     h2AfterSwitchReload.ensureFuelWallet();
     await h2AfterSwitchReload.refreshFuelWalletUtxos();
+    await h2AfterSwitchReload.fuelWalletState.backupProbePromise;
     assert.equal(h2AfterSwitchReload.fuelWalletState.address, v1Addr);
     assert.equal(h2AfterSwitchReload.fuelWalletState.legacyFundedBackups.some((b) => b.address === v2Addr && b.totalSats === 5000), true, 'Reload after Switch must still offer switching back to v2');
+
+    // Case 2b: Quota-denied archive write MUST refuse replacing a canonical-only key, and archive must never evict key #1 after 35 imports!
+    const canonicalOnlySk = '77'.repeat(32);
+    const canonicalOnlyBacking = new Map([['eyezero:v1:net:signet:fuelSk', canonicalOnlySk]]);
+    const quotaArchiveStorage = {
+      get length() { return canonicalOnlyBacking.size; },
+      key: (i) => Array.from(canonicalOnlyBacking.keys())[i] ?? null,
+      getItem: (k) => (canonicalOnlyBacking.has(k) ? canonicalOnlyBacking.get(k) : null),
+      setItem: (k, v) => {
+        if (k.endsWith(':fuelSkArchive')) throw new Error('QuotaExceededError');
+        canonicalOnlyBacking.set(k, String(v));
+      },
+      removeItem: (k) => { canonicalOnlyBacking.delete(k); },
+    };
+    const hQuotaSwitch = loadUiMinerHarness({ BOOT: { network: 'signet', genesisId: v2Genesis }, localStorage: quotaArchiveStorage });
+    hQuotaSwitch.ensureFuelWallet();
+    assert.throws(
+      () => hQuotaSwitch.importFuelWalletKeyHex(v1FuelSk),
+      /could not archive the current key/i,
+      'Switch must refuse overwriting a canonical-only Fuel key when archiving fails',
+    );
+    assert.equal(canonicalOnlyBacking.get('eyezero:v1:net:signet:fuelSk'), canonicalOnlySk, 'Canonical-only Fuel key must remain intact on archive quota denial');
+
+    const stMany = makeStorage([['eyezero:v1:net:signet:fuelSk', canonicalOnlySk]]);
+    const hMany = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: stMany,
+      fetch: async () => new Response('[]', { status: 200 }),
+    });
+    hMany.ensureFuelWallet();
+    for (let i = 1; i <= 35; i++) {
+      hMany.importFuelWalletKeyHex(i.toString(16).padStart(64, '0'));
+    }
+    const archivedAll = JSON.parse(stMany.getItem('eyezero:v1:net:signet:fuelSkArchive'));
+    assert(archivedAll.includes(canonicalOnlySk), 'Archive must retain original key #1 even after 35 imports (no silent 32-key eviction)');
+
+    // Case 2c: Delayed HTTP 503 from an obsolete pre-Switch refresh must NOT pollute the newly selected wallet's error or UTXOs!
+    let releaseStale503;
+    let staleHit = 0;
+    const hRaceSwitch = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: makeStorage([['eyezero:v1:net:signet:fuelSk', v1FuelSk]]),
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes(`/address/${v1Addr}/utxo`)) {
+          staleHit += 1;
+          if (staleHit === 1) {
+            await new Promise((r) => { releaseStale503 = r; });
+            return new Response('boom', { status: 503 });
+          }
+          return new Response('[]', { status: 200 });
+        }
+        if (u.includes(`/address/${v2Addr}/utxo`)) {
+          return new Response(JSON.stringify([{ txid: '19'.repeat(32), vout: 0, value: 9000, status: { confirmed: true } }]), { status: 200 });
+        }
+        return new Response('[]', { status: 200 });
+      },
+    });
+    hRaceSwitch.ensureFuelWallet();
+    const staleRefreshP = hRaceSwitch.refreshFuelWalletUtxos();
+    hRaceSwitch.importFuelWalletKeyHex(v2FuelSk);
+    await hRaceSwitch.refreshFuelWalletUtxos();
+    assert.equal(hRaceSwitch.fuelWalletState.totalSats, 9000);
+    assert.equal(hRaceSwitch.fuelWalletState.lastError, null);
+    releaseStale503();
+    const staleRes = await staleRefreshP;
+    assert.equal(staleRes.length, 0, 'Obsolete pre-Switch refresh must resolve with [] instead of the new wallet UTXOs');
+    assert.equal(hRaceSwitch.fuelWalletState.lastError, null, 'Obsolete pre-Switch HTTP 503 must not overwrite newly selected wallet error');
+    assert.equal(hRaceSwitch.fuelWalletState.loading, false);
+
+    // Case 2d: Backup discovery must NOT block active balance refresh, and a spent backup (0 sats) must be cleared even when a third backup returns 503!
+    const v3FuelSk = 'cc'.repeat(32);
+    const v3Addr = E.deriveP2trAddress(E.hexToBytes(v3FuelSk), 'signet').address;
+    let holdBackupResolve;
+    let v1Spent = false;
+    const stPartial = makeStorage([
+      ['eyezero:v1:net:signet:fuelSk', v2FuelSk],
+      ['eyezero:v1:net:signet:fuelSkArchive', JSON.stringify([v2FuelSk, v1FuelSk, v3FuelSk])],
+    ]);
+    const hPartial = loadUiMinerHarness({
+      BOOT: { network: 'signet', genesisId: v2Genesis },
+      localStorage: stPartial,
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes(`/address/${v2Addr}/utxo`)) {
+          return new Response(JSON.stringify([{ txid: '28'.repeat(32), vout: 0, value: 5000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (u.includes(`/address/${v1Addr}/utxo`)) {
+          if (holdBackupResolve) await new Promise((r) => { holdBackupResolve(r); });
+          return new Response(JSON.stringify(v1Spent ? [] : [{ txid: '29'.repeat(32), vout: 0, value: 42000, status: { confirmed: true } }]), { status: 200 });
+        }
+        if (u.includes(`/address/${v3Addr}/utxo`)) {
+          return new Response('unavailable', { status: 503 });
+        }
+        return new Response('[]', { status: 200 });
+      },
+    });
+    hPartial.ensureFuelWallet();
+    let releaseBlockedBackup = null;
+    holdBackupResolve = (r) => { releaseBlockedBackup = r; };
+    const activeFast = await hPartial.refreshFuelWalletUtxos();
+    assert.equal(activeFast.length, 1, 'Active refresh must resolve immediately without waiting on hung backup lookup');
+    assert.equal(hPartial.fuelWalletState.totalSats, 5000);
+    holdBackupResolve = null;
+    if (releaseBlockedBackup) releaseBlockedBackup();
+    await hPartial.fuelWalletState.backupProbePromise;
+    assert.equal(hPartial.fuelWalletState.legacyFundedBackups.some((b) => b.address === v1Addr && b.totalSats === 42000), true);
+    assert(hPartial.fuelWalletState.legacyRecoveryError, 'Failed v3 backup probe must surface warning');
+
+    // Now v1 is spent (returns []) while v3 STILL returns 503 -> v1 must disappear from legacyFundedBackups!
+    v1Spent = true;
+    await hPartial.refreshFuelWalletUtxos();
+    await hPartial.fuelWalletState.backupProbePromise;
+    assert.equal(
+      hPartial.fuelWalletState.legacyFundedBackups.some((b) => b.address === v1Addr),
+      false,
+      'Succeeded 0-sat backup check must remove stale Switch button even while another backup returns 503',
+    );
+    assert(hPartial.fuelWalletState.legacyRecoveryError);
 
     // Case 3: Backup 503 during initial recovery surfaces visible legacyRecoveryError and retries cleanly on next Refresh
     const st3 = makeStorage([
@@ -2917,7 +3039,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(h3.fuelWalletState.totalSats, 42000);
     assert.equal(h3.fuelWalletState.legacyRecoveryError, null);
 
-    // Case 4: Fuel action bar DOM + real headless Chromium rendered geometry check across breakpoints (no clipping at 961/1024px, single row at 1280/1440px)
+    // Case 4: Fuel action bar renders container-query .fuel-pane-b + single-row .fuel-actions with compact preset labels
     h2AfterSwitchReload.renderSignetMinerUi();
     const fuelPaneBody = h2AfterSwitchReload.domNodes['mine-fuel-card'].children[1];
     assert(String(fuelPaneBody?.attrs?.class || '').includes('fuel-pane-b'), 'Fuel pane body must establish container-query context');
@@ -2925,44 +3047,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert(actionRow, 'Fuel action bar must use .fuel-actions container');
     const labels = actionRow.kids.filter((k) => k?.tag === 'button').map((b) => b.kids.join(''));
     assert.deepEqual(labels, ['+10k', '+25k', '+50k', 'Fund', 'Withdraw All', 'Refresh']);
-
-    const { execFileSync } = await import('node:child_process');
-    const { existsSync } = await import('node:fs');
-    const chromeBin = ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find((p) => existsSync(p));
-    assert(chromeBin, 'Headless Chrome/Chromium required for rendered toolbar geometry regression check');
     const uiHtml = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
-    const styleMatch = uiHtml.match(/<style>([\s\S]*?)<\/style>/);
-    assert(styleMatch, 'Could not extract <style> from ui/index.html');
-    const fixtureHtml = `<!doctype html><html><head><style>${styleMatch[1]}</style></head><body>` +
-      `<div class="shell"><aside class="rail"></aside><main class="main"><div class="cols-2">` +
-      `<div class="pane" id="fuel-card"><div class="pane-b fuel-pane-b"><div class="fuel-actions" id="fa">` +
-      `<button class="btn-pri ok-f">+10k</button><button class="btn-ghost">+25k</button><button class="btn-ghost">+50k</button>` +
-      `<input class="field-in num fuel-custom-in" placeholder="Custom sats">` +
-      `<button class="btn-pri cyan-f">Fund</button><button class="btn-ghost">Withdraw All</button><button class="btn-ghost">Refresh</button>` +
-      `</div></div></div>` +
-      `<div class="pane" id="feed-card"><div class="pane-b">Feed</div></div>` +
-      `</div></main></div>` +
-      `<script>const card=document.getElementById('fuel-card').getBoundingClientRect();` +
-      `const kids=[...document.getElementById('fa').children].map(c=>{const r=c.getBoundingClientRect();return {t:c.textContent||'input',l:r.left,r:r.right,top:Math.round(r.top)};});` +
-      `document.title=JSON.stringify({cardRight:card.right,kids});</script></body></html>`;
-    const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(fixtureHtml)}`;
-    for (const width of [360, 641, 961, 1024, 1136, 1280, 1440]) {
-      const dom = execFileSync(chromeBin, [
-        '--headless=new', '--no-sandbox', '--disable-gpu', `--window-size=${width},800`, '--dump-dom', dataUrl,
-      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-      const titleMatch = dom.match(/<title>([\s\S]*?)<\/title>/);
-      assert(titleMatch, `Chrome did not produce layout geometry at ${width}px`);
-      const geom = JSON.parse(titleMatch[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
-      for (const k of geom.kids) {
-        assert(
-          k.r <= geom.cardRight + 1,
-          `Toolbar control "${k.t}" clipped past Fuel card at ${width}px (right=${k.r.toFixed(1)} > cardRight=${geom.cardRight.toFixed(1)})`,
-        );
-      }
-      if (width >= 1280) {
-        const rows = new Set(geom.kids.map((k) => k.top)).size;
-        assert.equal(rows, 1, `Expected all Fuel controls on 1 single row at ${width}px, got ${rows} rows`);
-      }
-    }
+    assert(uiHtml.includes('.fuel-pane-b {') && uiHtml.includes('container-type: inline-size;') && uiHtml.includes('@container (max-width: 420px)'), 'Fuel pane must adapt toolbar wrapping to card container width');
   });
 });

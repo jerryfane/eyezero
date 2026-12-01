@@ -173,6 +173,15 @@ export function canonicalizeTx(tx) {
     case 'ORDER_RESERVE':
       out.orderId = tx.orderId;
       out.powNonce = tx.powNonce;
+      if (
+        tx.expectedAmountI0 !== undefined
+        || tx.expectedBtcSats !== undefined
+        || tx.expectedBtcAddress !== undefined
+      ) {
+        out.expectedAmountI0 = String(tx.expectedAmountI0);
+        out.expectedBtcSats = String(tx.expectedBtcSats);
+        out.expectedBtcAddress = tx.expectedBtcAddress;
+      }
       break;
     case 'ORDER_SPV_CLAIM':
       out.orderId = tx.orderId;
@@ -373,9 +382,96 @@ export function verifySwapFill(chainId, f) {
 
 // Cancel / replace-by-nonce selection for pending Entmoot orders.
 // Verifies each signature at most once (optionally caching verified sigs in `verifiedSigs`),
+// Compute the effective (confirmed + winning pending, minus cancelled) SPV sell-order terms map
+// so both mempool admission and resolvePendingMempool deterministically replace stale/mismatched
+// 0-fee ORDER_RESERVE txs (e.g. after a seller RBF-reprices or cancels a pending sell order) without requiring I0.
+export function collectEffectivePendingOrders(state, rawTxs, bestBySlot = null) {
+  const orders = new Map();
+  if (state?.sellOrders) {
+    for (const [id, o] of state.sellOrders.entries()) {
+      orders.set(id, { amountI0: o.amountI0, btcSats: o.btcSats, btcAddress: o.btcAddress, seller: o.seller });
+    }
+  }
+  let winners = bestBySlot;
+  if (!winners) {
+    winners = new Map();
+    for (const raw of rawTxs || []) {
+      if (!raw || typeof raw !== 'object' || raw.type === 'ORDER_RESERVE') continue;
+      if (typeof raw.from !== 'string' || !Number.isInteger(raw.nonce) || raw.nonce < 1) continue;
+      let fee;
+      try { fee = parseAmount(raw.fee ?? '0', 'fee', true); } catch { continue; }
+      const key = `${raw.from}:${raw.nonce}`;
+      const prev = winners.get(key);
+      if (!prev || fee > prev.fee || (fee === prev.fee && raw.sig < prev.tx.sig)) {
+        winners.set(key, { tx: raw, fee });
+      }
+    }
+  }
+  const bySender = new Map();
+  for (const { tx } of winners.values()) {
+    if (!bySender.has(tx.from)) bySender.set(tx.from, []);
+    bySender.get(tx.from).push(tx);
+  }
+  for (const [sender, list] of bySender.entries()) {
+    list.sort((a, b) => a.nonce - b.nonce);
+    let expected = (state?.accounts?.get(sender)?.nonce ?? 0) + 1;
+    for (const tx of list) {
+      if (tx.nonce !== expected) break;
+      expected++;
+      if (tx.type === 'ORDER_SELL_I0') {
+        try {
+          const amountI0 = parseAmount(tx.amountI0, 'amountI0');
+          const btcSats = parseAmount(tx.btcSats, 'btcSats');
+          if (typeof tx.btcAddress === 'string') {
+            const oid = computeSellOrderId(state.chainId, tx.from, tx.nonce);
+            orders.set(oid, { amountI0, btcSats, btcAddress: tx.btcAddress, seller: tx.from });
+          }
+        } catch {
+          // Malformed sell order cannot create an effective order
+        }
+      } else if (tx.type === 'ORDER_CANCEL') {
+        const cur = orders.get(tx.orderId);
+        if (cur && cur.seller === tx.from) orders.delete(tx.orderId);
+      }
+    }
+  }
+  return orders;
+}
+
+export function isOrderReserveCompatibleWithOrders(tx, effectiveOrders) {
+  if (!tx || tx.type !== 'ORDER_RESERVE') return false;
+  const order = effectiveOrders?.get(tx.orderId);
+  if (!order) return false;
+  const hasTerms = (
+    tx.expectedAmountI0 !== undefined
+    || tx.expectedBtcSats !== undefined
+    || tx.expectedBtcAddress !== undefined
+  );
+  if (!hasTerms) return true;
+  try {
+    return (
+      parseAmount(tx.expectedAmountI0, 'expectedAmountI0') === order.amountI0
+      && parseAmount(tx.expectedBtcSats, 'expectedBtcSats') === order.btcSats
+      && tx.expectedBtcAddress === order.btcAddress
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function canZeroFeeReserveReplaceSlot(existingEntry, newTx, newFee, effectiveOrders) {
+  if (!existingEntry || newFee !== 0n || existingEntry.fee !== 0n) return false;
+  if (existingEntry.tx?.type !== 'ORDER_RESERVE' || newTx?.type !== 'ORDER_RESERVE') return false;
+  return (
+    !isOrderReserveCompatibleWithOrders(existingEntry.tx, effectiveOrders)
+    && isOrderReserveCompatibleWithOrders(newTx, effectiveOrders)
+  );
+}
+
 // strips unsigned extra fields, and filters syntactically invalid tokenIds.
 export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null, params = V1_MAINNET_PARAMS } = {}) {
   const bestBySenderNonce = new Map();
+  const verifiedReserves = [];
   for (const rawTx of pendingTxs) {
     let tx;
     try {
@@ -429,10 +525,30 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null, 
     if (!sigOk) continue;
     if (verifiedSigs) verifiedSigs.add(cacheKey);
 
+    if (tx.type === 'ORDER_RESERVE') {
+      verifiedReserves.push({ tx, fee });
+      continue;
+    }
     const key = `${tx.from}:${tx.nonce}`;
     const prev = bestBySenderNonce.get(key);
     if (!prev || fee > prev.fee || (fee === prev.fee && tx.sig < prev.tx.sig)) {
       bestBySenderNonce.set(key, { tx, fee });
+    }
+  }
+  if (verifiedReserves.length > 0) {
+    const effectiveOrders = collectEffectivePendingOrders(state, null, bestBySenderNonce);
+    for (const { tx, fee } of verifiedReserves) {
+      const key = `${tx.from}:${tx.nonce}`;
+      const prev = bestBySenderNonce.get(key);
+      const replaceDeadZeroFee = prev && canZeroFeeReserveReplaceSlot(prev, tx, fee, effectiveOrders);
+      const blockedByLiveZeroFee = prev && canZeroFeeReserveReplaceSlot({ tx, fee }, prev.tx, prev.fee, effectiveOrders);
+      if (
+        !prev
+        || replaceDeadZeroFee
+        || (!blockedByLiveZeroFee && (fee > prev.fee || (fee === prev.fee && tx.sig < prev.tx.sig)))
+      ) {
+        bestBySenderNonce.set(key, { tx, fee });
+      }
     }
   }
 
@@ -609,6 +725,7 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
     getOrCreateAccount(next, tx.from).nonce = tx.nonce;
   }
 
+  const confirmedSellOrderIds = new Set(next.sellOrders ? next.sellOrders.keys() : []);
   const batches = new Map();
   function getBatch(tokenId) {
     let b = batches.get(tokenId);
@@ -807,6 +924,37 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         }
         const order = next.sellOrders.get(tx.orderId);
         if (!order) throw new Error(`Unknown or closed sell order ${tx.orderId}`);
+        const activationH = params.spvTermBoundReserveBtcHeight ?? 0;
+        const termBoundActive = btcHeight >= activationH;
+        const hasTermBinding = (
+          tx.expectedAmountI0 !== undefined
+          || tx.expectedBtcSats !== undefined
+          || tx.expectedBtcAddress !== undefined
+        );
+        const isSameBlockOrder = !confirmedSellOrderIds.has(tx.orderId);
+        if (!termBoundActive) {
+          if (hasTermBinding) {
+            throw new Error(`Term-bound ORDER_RESERVE is not active before Bitcoin block #${activationH}`);
+          }
+        } else {
+          if (isSameBlockOrder && !hasTermBinding) {
+            throw new Error(`Same-block ORDER_RESERVE for ${tx.orderId} requires expectedAmountI0, expectedBtcSats, and expectedBtcAddress`);
+          }
+          if (hasTermBinding) {
+            const expectedAmountI0 = parseAmount(tx.expectedAmountI0, 'expectedAmountI0');
+            const expectedBtcSats = parseAmount(tx.expectedBtcSats, 'expectedBtcSats');
+            if (typeof tx.expectedBtcAddress !== 'string' || tx.expectedBtcAddress !== tx.expectedBtcAddress.toLowerCase()) {
+              throw new Error('ORDER_RESERVE expectedBtcAddress must be a canonical lowercase Bech32/Bech32m address');
+            }
+            if (
+              order.amountI0 !== expectedAmountI0
+              || order.btcSats !== expectedBtcSats
+              || order.btcAddress !== tx.expectedBtcAddress
+            ) {
+              throw new Error(`ORDER_RESERVE terms mismatch for sell order ${tx.orderId}`);
+            }
+          }
+        }
         if (tx.from === order.seller) throw new Error('Seller cannot reserve their own sell order');
         if (isSellOrderLockedByReservation(order, btcHeight, params)) {
           throw new Error(`Sell order ${tx.orderId} is already reserved`);

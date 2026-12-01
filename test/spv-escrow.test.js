@@ -140,6 +140,41 @@ function mineBlock(state, minerPk, txs, btcHeight, hashMap, params) {
   return { block, state: nextState };
 }
 
+function applyForgedBlockDirectly(state, minerPk, txs, btcHeight, hashMap, params) {
+  const refH = btcHeight - 1;
+  if (!hashMap.has(refH)) hashMap.set(refH, E.sha256Hex(`btc-hash-${refH}`));
+  const btcRef = { h: refH, hash: hashMap.get(refH) };
+  const target = E.nextTarget(state, params);
+  let winId = null;
+  for (let i = 1; i <= 500_000; i++) {
+    const cand = `${E.sha256Hex(`forged-${state.height + 1}-${btcHeight}-${i}`)}i0`;
+    if (E.meetsTarget(cand, target)) {
+      winId = cand;
+      break;
+    }
+  }
+  assert.ok(winId, 'Failed to grind vanity block ID for forged block');
+  const rawBlock = E.grindBlockWorkNonce({
+    v: params.version,
+    id: winId,
+    h: state.height + 1,
+    prev: state.tipId,
+    btcRef,
+    miner: minerPk,
+    nonce: 0,
+    stateRoot: '00'.repeat(32),
+    diff: {},
+    checkpoint: null,
+    txs,
+  }, target);
+  const ctx = {
+    btcHeight,
+    inscriptionNumber: 1000 + state.height + 1,
+    getBlockHash: (h) => hashMap.get(h) ?? null,
+  };
+  return E.applyBlock(state, rawBlock, ctx, params);
+}
+
 function encodeBase58Check(versionByte, payloadBytes) {
   const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const payload = concatBytes(new Uint8Array([versionByte]), payloadBytes);
@@ -218,6 +253,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: buyer.pk,
       orderId: order.id,
+      expectedAmountI0: order.amountI0.toString(),
+      expectedBtcSats: order.btcSats.toString(),
+      expectedBtcAddress: order.btcAddress,
       powNonce,
       nonce: 1,
       fee: '0',
@@ -381,6 +419,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: seller.pk,
       orderId: order1Id,
+      expectedAmountI0: (10n * UNIT).toString(),
+      expectedBtcSats: '10000',
+      expectedBtcAddress: sellerBtc.address,
       powNonce: selfPow,
       nonce: 3,
       fee: '0',
@@ -396,6 +437,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: buyer1.pk,
       orderId: order1Id,
+      expectedAmountI0: (10n * UNIT).toString(),
+      expectedBtcSats: '10000',
+      expectedBtcAddress: sellerBtc.address,
       powNonce: badPowNonce,
       nonce: 1,
       fee: '0',
@@ -408,6 +452,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: buyer1.pk,
       orderId: order1Id,
+      expectedAmountI0: (10n * UNIT).toString(),
+      expectedBtcSats: '10000',
+      expectedBtcAddress: sellerBtc.address,
       powNonce: pow1,
       nonce: 1,
       fee: '0',
@@ -424,6 +471,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: buyer1.pk,
       orderId: order2Id,
+      expectedAmountI0: (10n * UNIT).toString(),
+      expectedBtcSats: '10000',
+      expectedBtcAddress: sellerBtc.address,
       powNonce: pow1b,
       nonce: 2,
       fee: '0',
@@ -667,6 +717,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: buyer2.pk,
       orderId: order3Id,
+      expectedAmountI0: (5n * UNIT).toString(),
+      expectedBtcSats: '5000',
+      expectedBtcAddress: sellerBtc.address,
       powNonce: pow2,
       nonce: 1,
       fee: '0',
@@ -683,6 +736,126 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
     assert.throws(() => mineBlock(state, miner.pk, [cancelOrder3], 235, hashMap, secParams), /actively reserved/i);
     ({ state } = mineBlock(state, miner.pk, [cancelOrder3], 236, hashMap, secParams));
     assert.equal(state.sellOrders.has(order3Id), false);
+
+    // 10. Same-block RBF sell replacement with modified economic terms MUST reject the buyer's prior ORDER_RESERVE,
+    //     while a benign fee-only RBF bump with identical terms MUST still accept it!
+    const order4Id = E.computeSellOrderId(state.chainId, seller.pk, 6);
+    const sellOrig = E.signTx(state.chainId, {
+      type: 'ORDER_SELL_I0',
+      from: seller.pk,
+      amountI0: (4n * UNIT).toString(),
+      btcSats: '1000',
+      btcAddress: sellerBtc.address,
+      nonce: 6,
+      fee: '10',
+    }, seller.sk);
+    const sellRepriced = E.signTx(state.chainId, {
+      type: 'ORDER_SELL_I0',
+      from: seller.pk,
+      amountI0: (4n * UNIT).toString(),
+      btcSats: '9000',
+      btcAddress: sellerBtc.address,
+      nonce: 6,
+      fee: '50',
+    }, seller.sk);
+    const sellOtherAmt = E.signTx(state.chainId, {
+      type: 'ORDER_SELL_I0',
+      from: seller.pk,
+      amountI0: (2n * UNIT).toString(),
+      btcSats: '1000',
+      btcAddress: sellerBtc.address,
+      nonce: 6,
+      fee: '50',
+    }, seller.sk);
+    const sellOtherAddr = E.signTx(state.chainId, {
+      type: 'ORDER_SELL_I0',
+      from: seller.pk,
+      amountI0: (4n * UNIT).toString(),
+      btcSats: '1000',
+      btcAddress: buyerBtc.address,
+      nonce: 6,
+      fee: '50',
+    }, seller.sk);
+    const sellFeeBumpOnly = E.signTx(state.chainId, {
+      type: 'ORDER_SELL_I0',
+      from: seller.pk,
+      amountI0: (4n * UNIT).toString(),
+      btcSats: '1000',
+      btcAddress: sellerBtc.address,
+      nonce: 6,
+      fee: '50',
+    }, seller.sk);
+    const pow4 = E.grindReservePowNonce(state.chainId, buyer2.pk, 2, order4Id, secParams.spvReservePowBits);
+    const res4OrigTerms = E.signTx(state.chainId, {
+      type: 'ORDER_RESERVE',
+      from: buyer2.pk,
+      orderId: order4Id,
+      expectedAmountI0: (4n * UNIT).toString(),
+      expectedBtcSats: '1000',
+      expectedBtcAddress: sellerBtc.address,
+      powNonce: pow4,
+      nonce: 2,
+      fee: '0',
+    }, buyer2.sk);
+    // Preview/miner selection drops buyer2's reservation when seller replaces 1,000 sats -> 9,000 sats
+    const rbfPrev = E.previewPending(state, [sellOrig, res4OrigTerms, sellRepriced], 236, secParams);
+    assert.deepEqual(rbfPrev.accepted.map((t) => t.type), ['ORDER_SELL_I0']);
+    assert.equal(rbfPrev.projectedState.sellOrders.get(order4Id)?.btcSats, 9000n);
+    assert.equal(rbfPrev.projectedState.sellOrders.get(order4Id)?.reservedBy, null);
+    // Direct applyBlock (bypassing buildCandidateBlock!) MUST reject mismatched price, amount, address, and unbound same-block reserve
+    assert.throws(() => applyForgedBlockDirectly(state, miner.pk, [sellRepriced, res4OrigTerms], 237, hashMap, secParams), /terms mismatch/i);
+    assert.throws(() => applyForgedBlockDirectly(state, miner.pk, [sellOtherAmt, res4OrigTerms], 237, hashMap, secParams), /terms mismatch/i);
+    assert.throws(() => applyForgedBlockDirectly(state, miner.pk, [sellOtherAddr, res4OrigTerms], 237, hashMap, secParams), /terms mismatch/i);
+    const unboundSameBlkRes = E.signTx(state.chainId, {
+      type: 'ORDER_RESERVE',
+      from: buyer2.pk,
+      orderId: order4Id,
+      powNonce: pow4,
+      nonce: 2,
+      fee: '0',
+    }, buyer2.sk);
+    assert.throws(() => applyForgedBlockDirectly(state, miner.pk, [sellOrig, unboundSameBlkRes], 237, hashMap, secParams), /requires expectedAmountI0/i);
+
+    // Order-independent 0-fee dead-reserve replacement in resolvePendingMempool:
+    // After seller reprices 1,000 -> 9,000 sats, buyer2's new 0-fee 9,000-sat reserve MUST beat the stale 1,000-sat reserve in BOTH orders!
+    const res4RepricedTerms = E.signTx(state.chainId, {
+      type: 'ORDER_RESERVE',
+      from: buyer2.pk,
+      orderId: order4Id,
+      expectedAmountI0: (4n * UNIT).toString(),
+      expectedBtcSats: '9000',
+      expectedBtcAddress: sellerBtc.address,
+      powNonce: pow4,
+      nonce: 2,
+      fee: '0',
+    }, buyer2.sk);
+    for (const poolOrder of [
+      [sellOrig, res4OrigTerms, sellRepriced, res4RepricedTerms],
+      [res4RepricedTerms, sellRepriced, res4OrigTerms, sellOrig],
+    ]) {
+      const retryPrev = E.previewPending(state, poolOrder, 236, secParams);
+      assert.deepEqual(retryPrev.accepted.map((t) => t.type), ['ORDER_SELL_I0', 'ORDER_RESERVE']);
+      assert.equal(retryPrev.accepted[1].expectedBtcSats, '9000');
+      assert.equal(retryPrev.projectedState.sellOrders.get(order4Id)?.reservedBy, buyer2.pk);
+    }
+
+    // Consensus activation cutover: before spvTermBoundReserveBtcHeight, legacy 2-field ORDER_RESERVE replays identically
+    // and term-bound ORDER_RESERVE is rejected; at/after activation, term-bound applies cleanly.
+    const preActParams = Object.freeze({ ...secParams, spvTermBoundReserveBtcHeight: 300 });
+    const legacyBlockRes = mineBlock(state, miner.pk, [sellOrig, unboundSameBlkRes], 237, hashMap, preActParams);
+    assert.equal(legacyBlockRes.state.sellOrders.get(order4Id)?.reservedBy, buyer2.pk);
+    assert.throws(
+      () => applyForgedBlockDirectly(state, miner.pk, [sellOrig, res4OrigTerms], 237, hashMap, preActParams),
+      /not active before Bitcoin block #300/i,
+    );
+
+    // Benign fee-only RBF bump keeping exact economic terms still settles together in 1 EyeZero block
+    const feeBumpPrev = E.previewPending(state, [sellOrig, res4OrigTerms, sellFeeBumpOnly], 236, secParams);
+    assert.deepEqual(feeBumpPrev.accepted.map((t) => t.type), ['ORDER_SELL_I0', 'ORDER_RESERVE']);
+    assert.equal(feeBumpPrev.projectedState.sellOrders.get(order4Id)?.reservedBy, buyer2.pk);
+    ({ state } = mineBlock(state, miner.pk, [sellFeeBumpOnly, res4OrigTerms], 237, hashMap, secParams));
+    assert.equal(state.sellOrders.get(order4Id)?.reservedBy, buyer2.pk);
+    assert.equal(state.sellOrders.get(order4Id)?.btcSats, 1000n);
   });
 
   it('verifies pure-JS RIPEMD-160 vectors, P2SH-P2WPKH derivation, and BIP-174 buildUnsignedPsbtBase64', () => {
@@ -855,6 +1028,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
               type: 'ORDER_RESERVE',
               from: buyer.pk,
               orderId: target.id,
+              expectedAmountI0: target.amountI0.toString(),
+              expectedBtcSats: target.btcSats.toString(),
+              expectedBtcAddress: target.btcAddress,
               powNonce,
               nonce,
               fee: '0',

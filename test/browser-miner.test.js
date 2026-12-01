@@ -3727,10 +3727,11 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.deepEqual(swapOrder, ['quote:q1', 'fill:q1'], 'Production ingestSwapBatch must ingest quote before fill even when reversed');
   });
 
-  it('admits 0-I0 SPV ORDER_RESERVE/ORDER_SPV_CLAIM in UI mempool, blocks duplicate HTLC taker fills, and enforces 1,000-sat dust floor', () => {
+  it('admits 0-I0 SPV ORDER_RESERVE/ORDER_SPV_CLAIM in UI mempool, blocks duplicate HTLC taker fills, and enforces 1,000-sat dust floor', async () => {
     const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
     const extractFn = (name) => {
-      const start = html.indexOf(`function ${name}(`);
+      const asyncIdx = html.indexOf(`async function ${name}(`);
+      const start = asyncIdx >= 0 ? asyncIdx : html.indexOf(`function ${name}(`);
       assert.ok(start >= 0, `Missing function ${name} in ui/index.html`);
       let parenDepth = 0;
       let bodyStart = -1;
@@ -3752,22 +3753,57 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       }
       throw new Error(`Unterminated function ${name}`);
     };
+    const extractConst = (name) => {
+      const m = html.match(new RegExp(`const\\s+${name}\\s*=[^;]+;`));
+      assert.ok(m, `Missing const ${name} in ui/index.html`);
+      return m[0];
+    };
     const snippet = [
-      'const HTLC_MIN_SATS = 1_000n;',
-      'const SPV_UI_PAY_SAFETY_MARGIN = 2;',
-      'const SPV_MAX_PAY_INPUTS = 20;',
-      'const SIGNET_MIN_FUEL_CHANGE_SATS = 600n;',
-      'const HEX64_RE = /^[0-9a-f]{64}$/;',
+      extractConst('HTLC_MIN_SATS'),
+      extractConst('SPV_UI_PAY_SAFETY_MARGIN'),
+      extractConst('SPV_MAX_PAY_INPUTS'),
+      extractConst('SIGNET_MIN_FUEL_CHANGE_SATS'),
+      extractConst('MAX_MEMPOOL_SLOTS'),
+      extractConst('MAX_VERIFIED_SIGS'),
+      extractConst('HEX64_RE'),
+      'const spvOrderWatchState = new Map();',
+      'const verifiedSigs = new Set();',
+      'const fillDeliveryStatus = new Map();',
+      'let projectionDirty = true;',
+      'let cachedProjection = null;',
+      'let spvActionInFlight = false;',
+      'let htlcSubmitInFlight = false;',
+      'let activeSwapMode = "market";',
+      'let activeSwapDir = "buy_i0";',
+      'let lastDisplayedMarketMatch = null;',
+      'function invalidateProjection() { projectionDirty = true; cachedProjection = null; }',
+      'function computePreClearState(s, p) { return p; }',
+      'function recordRecentEntmootTx() {}',
+      'async function ensureBtcBlockHash() {}',
+      extractFn('getProjected'),
+      extractFn('nextNonceFor'),
+      extractFn('feeForNonce'),
+      extractFn('spvPaidResKey'),
+      extractFn('getSpvWatchState'),
+      extractFn('setSpvWatchState'),
       extractFn('validatePendingTxAdmission'),
+      extractFn('insertSlotWithEviction'),
+      extractFn('commitPendingTx'),
+      extractFn('broadcastTx'),
       extractFn('isValidSegwitForNet'),
       extractFn('defaultSellerSpvBtcAddress'),
+      extractFn('spvOrderGraceEndHeight'),
       extractFn('isSpvOrderLocked'),
       extractFn('isSpvPayWindowSafe'),
+      extractFn('isSpvTermBoundReserveActive'),
+      extractFn('hasAcceptedPendingSpvClaim'),
       extractFn('selectUtxosForSpvPayment'),
       extractFn('matchSpvPaymentTxJson'),
       extractFn('findOpenTakerBuyFill'),
+      extractFn('reserveSpvSellOrder'),
       extractFn('resolveMarketSwapQuote'),
-      'globalThis.__spvUi = { validatePendingTxAdmission, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, resolveMarketSwapQuote };',
+      extractFn('renderSwapDesk'),
+      'globalThis.__spvUi = { getProjected, invalidateProjection, getSpvWatchState, setSpvWatchState, validatePendingTxAdmission, commitPendingTx, broadcastTx, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, isSpvTermBoundReserveActive, hasAcceptedPendingSpvClaim, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, reserveSpvSellOrder, resolveMarketSwapQuote, renderSwapDesk };',
     ].join('\n\n');
 
     const genesisId = `${'55'.repeat(32)}i0`;
@@ -3793,24 +3829,99 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     }, makerSk);
     swapQuotesById.set(`signet:${makerPk}:${quote.id}`, quote);
 
+    const domMap = new Map();
+    const makeDomNode = (tag, attrs = {}, children = []) => {
+      const node = {
+        tag,
+        attrs: { ...(attrs || {}) },
+        onclick: attrs?.onclick ?? null,
+        disabled: Boolean(attrs?.disabled),
+        hidden: false,
+        value: '',
+        className: attrs?.class ?? '',
+        textContent: '',
+        childNodes: [],
+        appendChild(c) {
+          if (c !== null && c !== undefined && c !== false) this.childNodes.push(c);
+          return c;
+        },
+        replaceChildren(...kids) {
+          this.childNodes = kids.filter((c) => c !== null && c !== undefined && c !== false);
+        },
+        querySelectorAll() { return []; },
+      };
+      for (const c of children) {
+        if (c === null || c === undefined || c === false) continue;
+        if (typeof c === 'string' || typeof c === 'number') {
+          node.textContent += String(c);
+          node.childNodes.push(String(c));
+        } else {
+          node.childNodes.push(c);
+        }
+      }
+      return node;
+    };
+    const collectText = (n) => {
+      if (typeof n === 'string' || typeof n === 'number') return String(n);
+      if (!n) return '';
+      if (n.childNodes?.length) return n.childNodes.map(collectText).join(' ');
+      return n.textContent || '';
+    };
+    const findNodes = (root, pred, out = []) => {
+      if (!root || typeof root !== 'object') return out;
+      if (pred(root)) out.push(root);
+      for (const c of (root.childNodes || [])) findNodes(c, pred, out);
+      return out;
+    };
+    const getDom = (id) => {
+      if (!domMap.has(id)) {
+        const n = makeDomNode('div', { id });
+        if (id === 'htlc-net') n.value = 'signet';
+        domMap.set(id, n);
+      }
+      return domMap.get(id);
+    };
+    const pendingBySlot = new Map();
+    let curState = state;
+    let curBtcHeightVal = 333105;
+    let lastActionMsg = null;
+    const activePersonaObj = { pk: buyerPk, sk: buyerSk };
     const ctx = {
-      E, BigInt, Number, String, Boolean, Map, Set, Array, Date, Math, Error,
+      E, BigInt, Number, String, Boolean, Map, Set, Array, Date, Math, Error, Object, JSON, console,
       UNIT: E.UNIT,
       PARAMS: E.V1_SIGNET_PARAMS,
-      pendingBySlot: new Map(),
+      PERSONAS: [],
+      pendingBySlot,
       swapQuotesById,
       swapFillsById,
-      activePersona: { pk: buyerPk, sk: buyerSk },
+      activePersona: activePersonaObj,
       selectedSwapQuoteId: null,
-      xverseState: { connected: true, ordinalsAddress: ordOnlyAddr, paymentAddress: '2N9s8z4v7L1g2y3x4w5v6u7t8s9r0q1p2o3' },
-      fuelWalletState: { address: fuelAddr },
+      ordConfirmationVerified: true,
+      xverseState: { connected: true, busy: false, ordinalsAddress: ordOnlyAddr, paymentAddress: '2N9s8z4v7L1g2y3x4w5v6u7t8s9r0q1p2o3' },
+      fuelWalletState: { address: fuelAddr, privKey: null },
+      entmootNet: null,
       activeSpvNetwork: () => 'signet',
-      activeState: () => state,
-      activeBtcHeight: () => 333105,
-      $: () => ({ value: 'signet' }),
+      activeState: () => curState,
+      activeBtcHeight: () => curBtcHeightVal,
+      isSimulatedView: () => false,
+      getKnownBtcHash: () => null,
+      getPersistedSpvPaidRecord: () => null,
+      $: getDom,
+      el: (tag, attrs, ...children) => makeDomNode(tag, attrs, children),
+      shortId: (v) => String(v || '').slice(0, 8),
       quoteMapKey: (q) => `${q.network}:${q.maker}:${q.id}`,
+      fillMapKey: (f) => `${f.network}:${f.taker}:${f.id}`,
       fmtI0: (v) => (Number(v) / 1e8).toFixed(2),
+      formatBaseUnitsExact: (v) => (Number(v) / 1e8).toFixed(2),
+      tryParseDecimalToBaseUnits: () => ({ ok: false, empty: true, error: '' }),
+      parsePositiveIntRate: () => ({ ok: false, empty: true, error: '' }),
       getLiveQuotesForNet: () => ({ sellI0: [quote], buyI0: [] }),
+      getLiveFillsForNet: () => [],
+      showMsg: (_id, text, cls) => { lastActionMsg = { text, cls }; },
+      renderAll: () => {
+        const { projectedState, accepted } = ctx.__spvUi.getProjected();
+        ctx.__spvUi.renderSwapDesk(curState, projectedState, accepted);
+      },
     };
     ctx.globalThis = ctx;
     runInNewContext(snippet, ctx);
@@ -3820,7 +3931,15 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const orderId = E.computeSellOrderId(state.chainId, makerPk, 1);
     const powNonce = E.grindReservePowNonce(state.chainId, buyerPk, 1, orderId, 4);
     const resTx = E.signTx(state.chainId, {
-      type: 'ORDER_RESERVE', from: buyerPk, orderId, powNonce, nonce: 1, fee: '0',
+      type: 'ORDER_RESERVE',
+      from: buyerPk,
+      orderId,
+      expectedAmountI0: (10n * E.UNIT).toString(),
+      expectedBtcSats: '1000',
+      expectedBtcAddress: fuelAddr,
+      powNonce,
+      nonce: 1,
+      fee: '0',
     }, buyerSk);
     assert.equal(ui.validatePendingTxAdmission(resTx).ok, true, '0-I0 newcomer ORDER_RESERVE must pass UI mempool admission');
     const xferTx = E.signTx(state.chainId, {
@@ -3880,5 +3999,201 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       ],
     };
     assert.equal(ui.matchSpvPaymentTxJson(dupTagTx, fakeOrder, sellerSpkHex, tag1), null, 'Must reject tx with >1 EyeZero OP_RETURN tag');
+
+    // 6. Per-reservation watch-state isolation: stale txid from reservation R1 must NEVER leak into re-reservation R2 of the same order
+    const ordR1 = { id: orderId, reservationId: 'aa'.repeat(16) };
+    const ordR2 = { id: orderId, reservationId: 'bb'.repeat(16) };
+    ui.setSpvWatchState(ordR1, { status: 'mempool', txid: 'dd'.repeat(32), msg: 'old R1 payment' });
+    assert.equal(ui.getSpvWatchState(ordR1)?.txid, 'dd'.repeat(32));
+    assert.equal(ui.getSpvWatchState(ordR2), null, 'R2 must not inherit R1 watch state');
+
+    // 7. Production renderSwapDesk + reserveSpvSellOrder flow on pending ORDER_SELL_I0:
+    //    - same-block ordering works even when buyer.pk < seller.pk
+    //    - an unexecutable/dropped reserve (missing predecessor nonce) must NOT hide the Reserve button
+    //    - clicking the rendered Reserve button queues 1 term-bound ORDER_RESERVE and re-render removes the button
+    //    - a same-block create+cancel leaves header count at 0 LIVE (no phantom pending count)
+    //    - a higher-fee RBF sell replacement with changed price drops the old reserve and restores Reserve button at new terms
+    const [lowKey, highKey] = [
+      { sk: '31'.repeat(32), pk: E.getPublicKeyHex('31'.repeat(32)) },
+      { sk: '32'.repeat(32), pk: E.getPublicKeyHex('32'.repeat(32)) },
+    ].sort((a, b) => (a.pk < b.pk ? -1 : 1));
+    const sameBlkBuyer = lowKey;
+    const sameBlkSeller = highKey;
+    assert.ok(sameBlkBuyer.pk < sameBlkSeller.pk);
+    const fundedState = E.cloneState(state);
+    fundedState.accounts.set(sameBlkSeller.pk, { nonce: 0, balances: new Map([[0, 50n * E.UNIT]]) });
+    fundedState.totalI0Minted = 50n * E.UNIT;
+    curState = fundedState;
+    activePersonaObj.pk = sameBlkBuyer.pk;
+    activePersonaObj.sk = sameBlkBuyer.sk;
+    pendingBySlot.clear();
+    ui.invalidateProjection();
+
+    const sbOrderId = E.computeSellOrderId(fundedState.chainId, sameBlkSeller.pk, 1);
+    const sbSellTx = E.signTx(fundedState.chainId, {
+      type: 'ORDER_SELL_I0', from: sameBlkSeller.pk, amountI0: (10n * E.UNIT).toString(), btcSats: '1000', btcAddress: fuelAddr, nonce: 1, fee: '10',
+    }, sameBlkSeller.sk);
+    const sellAdm = ui.validatePendingTxAdmission(sbSellTx);
+    assert.equal(sellAdm.ok, true);
+    ui.commitPendingTx(sellAdm);
+
+    // Inject an unexecutable ORDER_RESERVE from a 3rd party with nonce=2 (gap at nonce=1): must NOT hide Reserve button!
+    const gapSk = '33'.repeat(32);
+    const gapPk = E.getPublicKeyHex(gapSk);
+    const gapPow = E.grindReservePowNonce(fundedState.chainId, gapPk, 2, sbOrderId, E.V1_SIGNET_PARAMS.spvReservePowBits);
+    const gapResTx = E.signTx(fundedState.chainId, {
+      type: 'ORDER_RESERVE',
+      from: gapPk,
+      orderId: sbOrderId,
+      expectedAmountI0: (10n * E.UNIT).toString(),
+      expectedBtcSats: '1000',
+      expectedBtcAddress: fuelAddr,
+      powNonce: gapPow,
+      nonce: 2,
+      fee: '0',
+    }, gapSk);
+    const gapAdm = ui.validatePendingTxAdmission(gapResTx);
+    assert.equal(gapAdm.ok, true);
+    ui.commitPendingTx(gapAdm);
+
+    // Pre-activation (< spvTermBoundReserveBtcHeight): pending card must NOT expose same-block Reserve button
+    curBtcHeightVal = E.V1_SIGNET_PARAMS.spvTermBoundReserveBtcHeight - 1;
+    ui.invalidateProjection();
+    ctx.renderAll();
+    const preActCards = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === sbOrderId);
+    assert.equal(preActCards.length, 1);
+    assert.equal(findNodes(preActCards[0], (n) => n.tag === 'button').length, 0, 'Pre-activation pending order must stay confirmed-only');
+    assert.match(collectText(preActCards[0]), /PENDING · WAIT 1 BLK/);
+
+    // Post-activation (>= spvTermBoundReserveBtcHeight): same-block term-bound Reserve is live
+    curBtcHeightVal = E.V1_SIGNET_PARAMS.spvTermBoundReserveBtcHeight;
+    ui.invalidateProjection();
+    ctx.renderAll();
+    assert.equal(getDom('swap-spv-orders-cnt').textContent, '0 LIVE · 1 PEND');
+    const pendingCardBefore = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === sbOrderId);
+    assert.equal(pendingCardBefore.length, 1, 'Expected 1 rendered pending sell order card');
+    const reserveBtnsBefore = findNodes(pendingCardBefore[0], (n) => n.tag === 'button' && collectText(n).includes('NOW (SAME BLK · 0 I0)'));
+    assert.equal(reserveBtnsBefore.length, 1, 'Dropped/unexecutable reserve must NOT hide the pending Reserve button');
+
+    // Click the actual rendered Reserve button (through real production broadcastTx!)
+    lastActionMsg = null;
+    await reserveBtnsBefore[0].onclick();
+    assert.equal(lastActionMsg?.cls, 'ok-b', `First 0-I0 Reserve must succeed via production broadcastTx (got ${JSON.stringify(lastActionMsg)})`);
+    const afterProj = ui.getProjected();
+    const myReserves = [...pendingBySlot.values()].filter((e) => e.tx.type === 'ORDER_RESERVE' && e.tx.from === sameBlkBuyer.pk);
+    assert.equal(myReserves.length, 1, 'Clicking Reserve must publish exactly one ORDER_RESERVE');
+    assert.equal(myReserves[0].tx.orderId, sbOrderId);
+    assert.equal(myReserves[0].tx.fee, '0');
+    assert.equal(myReserves[0].tx.expectedAmountI0, (10n * E.UNIT).toString());
+    assert.equal(myReserves[0].tx.expectedBtcSats, '1000');
+    assert.equal(myReserves[0].tx.expectedBtcAddress, fuelAddr);
+    assert.deepEqual(afterProj.accepted.map((t) => t.type), ['ORDER_SELL_I0', 'ORDER_RESERVE']);
+    assert.equal(afterProj.projectedState.sellOrders.get(sbOrderId)?.reservedBy, sameBlkBuyer.pk);
+
+    // Re-render must remove the Reserve button and display RESERVED BY YOU (SAME BLK)
+    const pendingCardAfter = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === sbOrderId);
+    assert.equal(pendingCardAfter.length, 1);
+    assert.equal(findNodes(pendingCardAfter[0], (n) => n.tag === 'button').length, 0, 'Re-render after reserving must remove Reserve button');
+    assert.match(collectText(pendingCardAfter[0]), /RESERVED BY YOU \(SAME BLK\)/);
+
+    // Seller RBF-replaces price 1,000 -> 9,000 sats: buyer's old reserve must NOT bind to 9,000 sats, and Reserve button must return
+    const sbSellRepriced = E.signTx(fundedState.chainId, {
+      type: 'ORDER_SELL_I0', from: sameBlkSeller.pk, amountI0: (10n * E.UNIT).toString(), btcSats: '9000', btcAddress: fuelAddr, nonce: 1, fee: '50',
+    }, sameBlkSeller.sk);
+    const repAdm = ui.validatePendingTxAdmission(sbSellRepriced);
+    assert.equal(repAdm.ok, true);
+    ui.commitPendingTx(repAdm);
+    ctx.renderAll();
+    const repProj = ui.getProjected();
+    assert.deepEqual(repProj.accepted.map((t) => t.type), ['ORDER_SELL_I0']);
+    assert.equal(repProj.projectedState.sellOrders.get(sbOrderId)?.reservedBy, null);
+    const pendingCardRepriced = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === sbOrderId);
+    assert.equal(pendingCardRepriced.length, 1);
+    assert.match(collectText(pendingCardRepriced[0]), /9,000 sats/);
+    const reserveBtnsRepriced = findNodes(pendingCardRepriced[0], (n) => n.tag === 'button' && collectText(n).includes('NOW (SAME BLK · 0 I0)'));
+    assert.equal(reserveBtnsRepriced.length, 1);
+
+    // 0-I0 buyer clicks the restored Reserve button after repricing: production broadcastTx MUST replace the stale 0-fee reserve at fee='0'!
+    lastActionMsg = null;
+    await reserveBtnsRepriced[0].onclick();
+    assert.equal(lastActionMsg?.cls, 'ok-b', `0-I0 retry after reprice must succeed via production broadcastTx (got ${JSON.stringify(lastActionMsg)})`);
+    const retryReserves = [...pendingBySlot.values()].filter((e) => e.tx.type === 'ORDER_RESERVE' && e.tx.from === sameBlkBuyer.pk);
+    assert.equal(retryReserves.length, 1);
+    assert.equal(retryReserves[0].tx.fee, '0', '0-I0 retry must remain fee=0');
+    assert.equal(retryReserves[0].tx.expectedBtcSats, '9000');
+    const retryProj = ui.getProjected();
+    assert.deepEqual(retryProj.accepted.map((t) => t.type), ['ORDER_SELL_I0', 'ORDER_RESERVE']);
+    assert.equal(retryProj.projectedState.sellOrders.get(sbOrderId)?.reservedBy, sameBlkBuyer.pk);
+    // Replaying the stale 1,000-sat reserve over gossip must NEVER overwrite the live 9,000-sat reserve regardless of sig order
+    assert.equal(ui.validatePendingTxAdmission(myReserves[0].tx).ok, false, 'Stale incompatible 0-fee reserve must never displace live 0-fee reserve');
+    const pendingCardRetried = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === sbOrderId);
+    assert.equal(findNodes(pendingCardRetried[0], (n) => n.tag === 'button').length, 0);
+    assert.match(collectText(pendingCardRetried[0]), /RESERVED BY YOU \(SAME BLK\)/);
+
+    // Same-block create + cancel removes order from projection AND from pending count
+    // (First remove buyer's active reservation so seller's same-block cancel executes cleanly)
+    pendingBySlot.delete(`${sameBlkBuyer.pk}:1`);
+    const sbCancelTx = E.signTx(fundedState.chainId, {
+      type: 'ORDER_CANCEL', from: sameBlkSeller.pk, orderId: sbOrderId, nonce: 2, fee: '0',
+    }, sameBlkSeller.sk);
+    const canAdm = ui.validatePendingTxAdmission(sbCancelTx);
+    assert.equal(canAdm.ok, true);
+    ui.commitPendingTx(canAdm);
+    ctx.renderAll();
+    assert.equal(getDom('swap-spv-orders-cnt').textContent, '0 LIVE', 'Pending count must match projected pending cards (0 after same-block create+cancel)');
+    assert.equal(findNodes(getDom('swap-spv-orders-list'), (n) => Boolean(n.attrs?.['data-spv-pending-order-id'])).length, 0);
+
+    // 8. Confirmed reserved order: a nonce-gapped (dropped) ORDER_SPV_CLAIM + accepted seller ORDER_CANCEL
+    //    must NEVER display SPV CLAIM QUEUED and must leave hasAcceptedPendingSpvClaim(id) === false.
+    const confState = E.cloneState(fundedState);
+    const confOrderId = E.computeSellOrderId(confState.chainId, sameBlkSeller.pk, 1);
+    confState.accounts.set(sameBlkSeller.pk, { nonce: 1, balances: new Map([[0, 40n * E.UNIT]]) });
+    confState.accounts.set(sameBlkBuyer.pk, { nonce: 1, balances: new Map([[0, 0n]]) });
+    confState.sellOrders.set(confOrderId, {
+      id: confOrderId,
+      seller: sameBlkSeller.pk,
+      amountI0: 10n * E.UNIT,
+      btcSats: 5000n,
+      btcAddress: fuelAddr,
+      createdBtcHeight: 333250,
+      reservedBy: sameBlkBuyer.pk,
+      reservationId: 'aa'.repeat(16),
+      reservedBtcHeight: 333251,
+      reserveExpiryBtcHeight: 333263,
+    });
+    curState = confState;
+    curBtcHeightVal = 333305; // well past grace end (333263 + 1 + 12 = 333276), so seller ORDER_CANCEL is valid
+    pendingBySlot.clear();
+    ui.invalidateProjection();
+    // Gossip a nonce-gapped ORDER_SPV_CLAIM (nonce=3 while buyer curNonce=1) + valid seller ORDER_CANCEL (nonce=2)
+    const gappedClaim = E.signTx(confState.chainId, {
+      type: 'ORDER_SPV_CLAIM',
+      from: sameBlkBuyer.pk,
+      orderId: confOrderId,
+      btcBlockHeight: 333255,
+      rawHeaderHex: '00'.repeat(80),
+      rawTxHex: '01000000000000000000',
+      txIndex: 1,
+      siblings: ['11'.repeat(32)],
+      coinbaseRawTxHex: '01000000000000000000',
+      coinbaseSiblings: ['22'.repeat(32)],
+      payVout: 0,
+      nonce: 3,
+      fee: '0',
+    }, sameBlkBuyer.sk);
+    const gappedClaimAdm = ui.validatePendingTxAdmission(gappedClaim);
+    assert.equal(gappedClaimAdm.ok, true);
+    ui.commitPendingTx(gappedClaimAdm);
+    const sellerCancelConf = E.signTx(confState.chainId, {
+      type: 'ORDER_CANCEL', from: sameBlkSeller.pk, orderId: confOrderId, nonce: 2, fee: '0',
+    }, sameBlkSeller.sk);
+    const sellerCancelAdm = ui.validatePendingTxAdmission(sellerCancelConf);
+    assert.equal(sellerCancelAdm.ok, true);
+    ui.commitPendingTx(sellerCancelAdm);
+    ctx.renderAll();
+    assert.equal(ui.hasAcceptedPendingSpvClaim(confOrderId), false, 'Dropped claim + accepted cancel must NOT report accepted pending claim');
+    const confCard = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-order-id'] === confOrderId);
+    assert.equal(confCard.length, 1);
+    assert.equal(collectText(confCard[0]).includes('SPV CLAIM QUEUED'), false, 'Projected cancel must NEVER render SPV CLAIM QUEUED');
   });
 });

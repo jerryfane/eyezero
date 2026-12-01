@@ -81,6 +81,9 @@ export const V1_MAINNET_PARAMS = Object.freeze({
   spvMaxOpenOrdersPerSeller: 16,
   spvMaxActiveReservationsPerBuyer: 1,
   spvMaxZeroFeeReservesPerBlock: 4,
+  // Consensus activation height (btcRef.h) for term-bound ORDER_RESERVE and same-block reservations.
+  // Before this height, legacy 2-field ORDER_RESERVE rules apply verbatim for exact historical replay.
+  spvTermBoundReserveBtcHeight: 0,
 });
 
 export const V1_SIGNET_PARAMS = Object.freeze({
@@ -91,6 +94,7 @@ export const V1_SIGNET_PARAMS = Object.freeze({
   spvNetwork: 'signet',
   spvReservePowBits: 12,
   spvConfirmations: 1,
+  spvTermBoundReserveBtcHeight: 333304,
 });
 
 export const V1_TEST_PARAMS = Object.freeze({

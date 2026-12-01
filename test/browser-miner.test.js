@@ -3758,6 +3758,10 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       'const SPV_MAX_PAY_INPUTS = 20;',
       'const SIGNET_MIN_FUEL_CHANGE_SATS = 600n;',
       'const HEX64_RE = /^[0-9a-f]{64}$/;',
+      'const spvOrderWatchState = new Map();',
+      extractFn('spvPaidResKey'),
+      extractFn('getSpvWatchState'),
+      extractFn('setSpvWatchState'),
       extractFn('validatePendingTxAdmission'),
       extractFn('isValidSegwitForNet'),
       extractFn('defaultSellerSpvBtcAddress'),
@@ -3767,7 +3771,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       extractFn('matchSpvPaymentTxJson'),
       extractFn('findOpenTakerBuyFill'),
       extractFn('resolveMarketSwapQuote'),
-      'globalThis.__spvUi = { validatePendingTxAdmission, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, resolveMarketSwapQuote };',
+      'globalThis.__spvUi = { getSpvWatchState, setSpvWatchState, validatePendingTxAdmission, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, resolveMarketSwapQuote };',
     ].join('\n\n');
 
     const genesisId = `${'55'.repeat(32)}i0`;
@@ -3880,5 +3884,36 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       ],
     };
     assert.equal(ui.matchSpvPaymentTxJson(dupTagTx, fakeOrder, sellerSpkHex, tag1), null, 'Must reject tx with >1 EyeZero OP_RETURN tag');
+
+    // 6. Per-reservation watch-state isolation: stale txid from reservation R1 must NEVER leak into re-reservation R2 of the same order
+    const ordR1 = { id: orderId, reservationId: 'aa'.repeat(16) };
+    const ordR2 = { id: orderId, reservationId: 'bb'.repeat(16) };
+    ui.setSpvWatchState(ordR1, { status: 'mempool', txid: 'dd'.repeat(32), msg: 'old R1 payment' });
+    assert.equal(ui.getSpvWatchState(ordR1)?.txid, 'dd'.repeat(32));
+    assert.equal(ui.getSpvWatchState(ordR2), null, 'R2 must not inherit R1 watch state');
+
+    // 7. Same-block ORDER_SELL_I0 + ORDER_RESERVE lands together in 1 EyeZero block even when buyer.pk < seller.pk
+    const [lowKey, highKey] = [
+      { sk: '31'.repeat(32), pk: E.getPublicKeyHex('31'.repeat(32)) },
+      { sk: '32'.repeat(32), pk: E.getPublicKeyHex('32'.repeat(32)) },
+    ].sort((a, b) => (a.pk < b.pk ? -1 : 1));
+    const sameBlkBuyer = lowKey;
+    const sameBlkSeller = highKey;
+    assert.ok(sameBlkBuyer.pk < sameBlkSeller.pk);
+    const fundedState = E.cloneState(state);
+    fundedState.accounts.set(sameBlkSeller.pk, { nonce: 0, balances: new Map([[0, 50n * E.UNIT]]) });
+    fundedState.totalI0Minted = 50n * E.UNIT;
+    const sbOrderId = E.computeSellOrderId(fundedState.chainId, sameBlkSeller.pk, 1);
+    const sbSellTx = E.signTx(fundedState.chainId, {
+      type: 'ORDER_SELL_I0', from: sameBlkSeller.pk, amountI0: (10n * E.UNIT).toString(), btcSats: '1000', btcAddress: fuelAddr, nonce: 1, fee: '0',
+    }, sameBlkSeller.sk);
+    const sbPow = E.grindReservePowNonce(fundedState.chainId, sameBlkBuyer.pk, 1, sbOrderId, E.V1_SIGNET_PARAMS.spvReservePowBits);
+    const sbReserveTx = E.signTx(fundedState.chainId, {
+      type: 'ORDER_RESERVE', from: sameBlkBuyer.pk, orderId: sbOrderId, powNonce: sbPow, nonce: 1, fee: '0',
+    }, sameBlkBuyer.sk);
+    const sbPrev = E.previewPending(fundedState, [sbReserveTx, sbSellTx], 333105, E.V1_SIGNET_PARAMS);
+    assert.deepEqual(sbPrev.accepted.map((t) => t.type), ['ORDER_SELL_I0', 'ORDER_RESERVE']);
+    assert.equal(sbPrev.projectedState.sellOrders.get(sbOrderId)?.reservedBy, sameBlkBuyer.pk);
+    assert.ok(html.includes('NOW (SAME BLK · 0 I0)'), 'Pending sell order card must expose same-block reserve button');
   });
 });

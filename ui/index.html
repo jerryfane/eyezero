@@ -780,7 +780,7 @@
                       </div>
                     </div>
                   </details>
-                  <button class="btn-pri full cyan-f" id="submit-buy">Sign &amp; Place Buy Order</button>
+                  <button class="btn-pri full cyan-f" id="submit-buy">Place Buy Order</button>
                 </div>
 
                 <div id="trade-sell-pane" style="display:flex;flex-direction:column;gap:9px;flex:1" hidden>
@@ -804,7 +804,7 @@
                       </div>
                     </div>
                   </details>
-                  <button class="btn-pri full bad-f" id="submit-sell">Sign &amp; Place Sell Order</button>
+                  <button class="btn-pri full bad-f" id="submit-sell">Place Sell Order</button>
                 </div>
 
                 <div style="padding-top:8px;border-top:1px solid var(--line-1)" id="token-curve-progress"></div>
@@ -880,7 +880,7 @@
                   <div class="dim" style="font-size:11.5px">On-chain SVG or custom inscription preview shown in Trenches.</div>
                 </div>
                 <div class="field kv-list num" id="launch-review-box" style="flex:1"></div>
-                <button class="btn-pri full cyan-f" id="submit-launch" style="margin-top:auto">Sign &amp; Broadcast Launch</button>
+                <button class="btn-pri full cyan-f" id="submit-launch" style="margin-top:auto">Launch Token</button>
               </div>
             </section>
           </div>
@@ -999,7 +999,7 @@
                 <div class="field" id="htlc-adv-secret-backup" hidden></div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
                   <button class="btn-ghost" id="htlc-adv-prep-btn" style="height:31px">1. Generate &amp; Back Up Secret S</button>
-                  <button class="btn-pri" id="submit-htlc" style="height:31px" disabled>2. Sign &amp; Lock I0 in HTLC</button>
+                  <button class="btn-pri" id="submit-htlc" style="height:31px" disabled>2. Lock I0 in HTLC</button>
                 </div>
               </div>
             </section>
@@ -1053,7 +1053,7 @@
                   <div class="field-t"><span>Amount (I0)</span></div>
                   <input class="field-in big num" id="transfer-amount" type="number" step="any" min="0" value="10" />
                 </div>
-                <button class="btn-pri full cyan-f" id="submit-transfer" style="margin-top:auto">Sign &amp; Send Transfer</button>
+                <button class="btn-pri full cyan-f" id="submit-transfer" style="margin-top:auto">Send I0 Transfer</button>
               </div>
 
               <div id="wtab-orders" class="pane-b rail-steady" hidden>
@@ -6901,7 +6901,7 @@
       if (buyParsed.ok) {
         const i0In = buyParsed.value;
         const q = computeBuyQuote(tok, i0In, $('buy-slip').value);
-        const fs = feeSplitPct();
+        const fs = feeSplitPct(tok);
         const rows = [
           el('div', { class: 'kv' }, el('span', null, 'EST. FILL (NEXT BATCH)'), el('strong', null, `${fmtTok(q.estOut)} ${tok.ticker}`)),
           el('div', { class: 'kv' }, el('span', null, 'SIGNED MIN OUT'), el('span', null, `${fmtTok(q.minTokOut)} ${tok.ticker}`)),
@@ -6923,7 +6923,7 @@
       if (sellParsed.ok) {
         const tokIn = sellParsed.value;
         const q = computeSellQuote(tok, tokIn, $('sell-slip').value);
-        const fs = feeSplitPct();
+        const fs = feeSplitPct(tok);
         const rows = [
           el('div', { class: 'kv' }, el('span', null, 'EST. NET PAYOUT'), el('strong', null, `${fmtI0(q.netI0)} I0`)),
           el('div', { class: 'kv' }, el('span', null, 'SIGNED MIN OUT'), el('span', null, `${fmtI0(q.minI0Out)} I0`)),

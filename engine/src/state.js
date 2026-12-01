@@ -64,6 +64,8 @@ export function createGenesisState(genesisId, params = V1_MAINNET_PARAMS, genesi
     tokens,
     // swapId (64-hex) -> { id, sender, recipient, amount, hashlock, timeoutBtcHeight }
     htlcs: new Map(),
+    // orderId (64-hex) -> { id, seller, amountI0, btcSats, btcAddress, createdBtcHeight, reservedBy, reservationId, reservedBtcHeight, reserveExpiryBtcHeight }
+    sellOrders: new Map(),
   };
 }
 
@@ -80,11 +82,18 @@ export function cloneState(state) {
   for (const [id, h] of state.htlcs) {
     htlcs.set(id, { ...h });
   }
+  const sellOrders = new Map();
+  if (state.sellOrders) {
+    for (const [id, o] of state.sellOrders) {
+      sellOrders.set(id, { ...o });
+    }
+  }
   return {
     ...state,
     accounts,
     tokens,
     htlcs,
+    sellOrders,
   };
 }
 
@@ -217,6 +226,26 @@ function collectCanonicalEntries(state) {
     ]);
   }
 
+  if (state.sellOrders && state.sellOrders.size > 0) {
+    const sortedOrders = [...state.sellOrders.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const [, o] of sortedOrders) {
+      entries.push([
+        'o',
+        o.id,
+        o.seller,
+        o.amountI0.toString(),
+        o.btcSats.toString(),
+        o.btcAddress,
+        o.createdBtcHeight,
+        o.reservedBy ?? null,
+        o.reservationId ?? null,
+        o.reservedBtcHeight ?? 0,
+        o.reserveExpiryBtcHeight ?? 0,
+      ]);
+    }
+  }
+
   return entries;
 }
 
@@ -330,6 +359,7 @@ export function importCheckpointPages(pages, header = {}) {
   };
   const tokens = new Map();
   const htlcs = new Map();
+  const sellOrders = new Map();
   const pageHashes = [];
 
   for (let i = 0; i < totalPages; i++) {
@@ -382,6 +412,49 @@ export function importCheckpointPages(pages, header = {}) {
           hashlock,
           timeoutBtcHeight,
         });
+      } else if (kind === 'o') {
+        const [
+          ,
+          id,
+          seller,
+          amountI0,
+          btcSats,
+          btcAddress,
+          createdBtcHeight,
+          reservedBy = null,
+          reservationId = null,
+          reservedBtcHeight = 0,
+          reserveExpiryBtcHeight = 0,
+        ] = entry;
+        if (
+          typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id) ||
+          typeof seller !== 'string' || !/^[0-9a-f]{64}$/.test(seller) ||
+          typeof btcAddress !== 'string' || btcAddress.length < 14 || btcAddress.length > 90 ||
+          !Number.isInteger(createdBtcHeight) || createdBtcHeight < 0 ||
+          (reservedBy !== null && (typeof reservedBy !== 'string' || !/^[0-9a-f]{64}$/.test(reservedBy))) ||
+          (reservationId !== null && (typeof reservationId !== 'string' || !/^[0-9a-f]{32}$/.test(reservationId))) ||
+          !Number.isInteger(reservedBtcHeight) || reservedBtcHeight < 0 ||
+          !Number.isInteger(reserveExpiryBtcHeight) || reserveExpiryBtcHeight < 0
+        ) {
+          throw new Error(`Malformed sell order entry in checkpoint: ${id}`);
+        }
+        const parsedAmount = BigInt(amountI0);
+        const parsedSats = BigInt(btcSats);
+        if (parsedAmount <= 0n || parsedSats <= 0n) {
+          throw new Error(`Invalid sell order amounts in checkpoint: ${id}`);
+        }
+        sellOrders.set(id, {
+          id,
+          seller,
+          amountI0: parsedAmount,
+          btcSats: parsedSats,
+          btcAddress,
+          createdBtcHeight,
+          reservedBy,
+          reservationId,
+          reservedBtcHeight,
+          reserveExpiryBtcHeight,
+        });
       } else {
         throw new Error(`Unknown checkpoint entry kind: ${kind}`);
       }
@@ -404,6 +477,7 @@ export function importCheckpointPages(pages, header = {}) {
     accounts,
     tokens,
     htlcs,
+    sellOrders,
   };
 
   if (header.expectedStateRoot) {
@@ -481,6 +555,12 @@ export function assertStateConservation(state, params = V1_MAINNET_PARAMS) {
   for (const h of state.htlcs.values()) {
     if (h.amount <= 0n) throw new Error(`Invalid HTLC amount on ${h.id}`);
     i0Sum += h.amount;
+  }
+  if (state.sellOrders) {
+    for (const o of state.sellOrders.values()) {
+      if (o.amountI0 <= 0n) throw new Error(`Invalid sellOrder amountI0 on ${o.id}`);
+      i0Sum += o.amountI0;
+    }
   }
   if (i0Sum !== state.totalI0Minted) {
     throw new Error(`I0 conservation violated: accounted ${i0Sum} !== minted ${state.totalI0Minted}`);

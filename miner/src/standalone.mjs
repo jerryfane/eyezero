@@ -787,6 +787,13 @@ export async function syncChainFromOrd({
         if (Number.isInteger(refH) && refH >= 0) {
           await getBlockHash(refH);
         }
+        if (Array.isArray(item.body?.txs)) {
+          for (const tx of item.body.txs) {
+            if (tx?.type === 'ORDER_SPV_CLAIM' && Number.isInteger(tx.btcBlockHeight) && tx.btcBlockHeight >= 1) {
+              await getBlockHash(tx.btcBlockHeight);
+            }
+          }
+        }
         st = E.applyBlock(
           st,
           { ...item.body, id: item.id },

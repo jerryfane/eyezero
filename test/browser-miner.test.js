@@ -131,10 +131,13 @@ function loadUiMinerHarness(overrides = {}) {
   const swStart = html.indexOf('    function randomHex32()');
   const swEnd = html.indexOf('    let localWallet = createSessionWallet();');
   assert(swStart > 0 && swEnd > swStart, 'Could not locate createSessionWallet in ui/index.html');
+  const spvCacheStart = html.indexOf('    // SPV BTC Block Hash Cache');
+  const spvCacheEnd = html.indexOf('    // End SPV BTC Block Hash Cache');
+  assert(spvCacheStart > 0 && spvCacheEnd > spvCacheStart, 'Could not locate SPV BTC Block Hash Cache in ui/index.html');
   const xvStart = html.indexOf('    // Xverse Bitcoin Wallet Integration');
   const navStart = html.indexOf('    // Navigation');
   assert(xvStart > 0 && navStart > xvStart, 'Could not locate Xverse + browser miner section in ui/index.html');
-  const code = html.slice(psStart, psEnd) + '\n' + html.slice(swStart, swEnd) + '\n' + html.slice(xvStart, navStart);
+  const code = html.slice(psStart, psEnd) + '\n' + html.slice(swStart, swEnd) + '\n' + html.slice(spvCacheStart, spvCacheEnd) + '\n' + html.slice(xvStart, navStart);
 
   const msgs = [];
   const domNodes = {
@@ -888,13 +891,31 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       }), /strictly less than inputs/);
     }
 
-    // Verify Signet gateway /api/address/<tb1...>/utxo accepts Signet and rejects Mainnet
+    // Verify Signet gateway /api/address/<tb1...|2...>/utxo and /txs accept Signet and reject Mainnet
     const signetAddr = E.deriveP2trAddress(new Uint8Array(randomBytes(32)), 'signet').address;
     const mainnetAddr = E.deriveP2trAddress(new Uint8Array(randomBytes(32)), 'mainnet').address;
+    const p2shInfo = E.p2shP2wpkhRedeemScriptFromPubkey('0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798');
+    const b58Check = (ver, hash20) => {
+      const alpha = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+      const payload = new Uint8Array([ver, ...hash20]);
+      const chk = E.sha256(E.sha256(payload)).subarray(0, 4);
+      const full = new Uint8Array([...payload, ...chk]);
+      let num = 0n;
+      for (const b of full) num = (num << 8n) | BigInt(b);
+      let s = '';
+      while (num > 0n) { s = alpha[Number(num % 58n)] + s; num /= 58n; }
+      return s;
+    };
+    const signetP2sh = b58Check(0xc4, p2shInfo.scriptHash);
+    const mainnetP2sh = b58Check(0x05, p2shInfo.scriptHash);
     const mockEsplora = createServer((req, res) => {
-      if (req.url === `/address/${signetAddr}/utxo`) {
+      if (req.url === `/address/${signetAddr}/utxo` || req.url === `/address/${signetP2sh}/utxo`) {
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify([{ txid: 'cc'.repeat(32), vout: 0, value: 25000, status: { confirmed: true, block_height: 333115 } }]));
+      }
+      if (req.url === `/address/${signetAddr}/txs` || req.url === `/address/${signetP2sh}/txs`) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify([{ txid: 'dd'.repeat(32), status: { confirmed: true, block_height: 333116 }, vout: [] }]));
       }
       res.writeHead(404);
       res.end('not found');
@@ -911,6 +932,18 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       assert.equal(list.length, 1);
       assert.equal(list[0].value, 25000);
 
+      const txsRes = await fetch(`${gwBase}/api/address/${signetAddr}/txs`);
+      assert.equal(txsRes.status, 200);
+      assert.equal(txsRes.headers.get('cache-control'), 'no-store');
+      const txList = await txsRes.json();
+      assert.equal(txList.length, 1);
+      assert.equal(txList[0].txid, 'dd'.repeat(32));
+
+      const p2shOk = await fetch(`${gwBase}/api/address/${signetP2sh}/utxo`);
+      assert.equal(p2shOk.status, 200);
+      const p2shMainReject = await fetch(`${gwBase}/api/address/${mainnetP2sh}/utxo`);
+      assert.equal(p2shMainReject.status, 400);
+
       const mainRes = await fetch(`${gwBase}/api/address/${mainnetAddr}/utxo`);
       assert.equal(mainRes.status, 400);
 
@@ -922,7 +955,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       const upperRes = await fetch(`${gwBase}/api/address/${signetAddr.toUpperCase()}/utxo`);
       assert.equal(upperRes.status, 200);
 
-      const badPath = await fetch(`${gwBase}/api/address/${signetAddr}/txs`);
+      const badPath = await fetch(`${gwBase}/api/address/${signetAddr}/mempool`);
       assert.equal(badPath.status, 400);
     } finally {
       gw.close();
@@ -3282,9 +3315,13 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     };
     const swapFnStart = uiHtml.indexOf('    function isSwapFillMessage(');
     const swapFnEnd = uiHtml.indexOf('    function seedDemoSwapQuotes(', swapFnStart);
-    assert(swapFnStart > 0 && swapFnEnd > swapFnStart, 'Could not locate isSwapFillMessage in ui/index.html');
+    const spvCacheStart = uiHtml.indexOf('    // SPV BTC Block Hash Cache');
+    const spvCacheEnd = uiHtml.indexOf('    // End SPV BTC Block Hash Cache');
+    assert(swapFnStart > 0 && swapFnEnd > swapFnStart && spvCacheStart > 0 && spvCacheEnd > spvCacheStart, 'Could not locate isSwapFillMessage/SPV cache in ui/index.html');
     const snippet = [
+      'const HEX64_RE = /^[0-9a-f]{64}$/;',
       uiHtml.slice(hintStart, hintLineEnd),
+      uiHtml.slice(spvCacheStart, spvCacheEnd),
       uiHtml.slice(admStart, admEnd),
       uiHtml.slice(swapFnStart, swapFnEnd),
       uiHtml.slice(entStart, entEnd),
@@ -3314,9 +3351,13 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const swapEnd = uiHtml.indexOf('    function seedDemoSwapQuotes(', swapStart);
     const entStart = uiHtml.indexOf('    function enqueueTipHint(');
     const entEnd = uiHtml.indexOf('    async function syncFromOrd()', entStart);
-    assert(hintStart > 0 && preClearStart > 0 && admStart > 0 && swapStart > 0 && entStart > 0 && entEnd > entStart);
+    const spvCacheStart = uiHtml.indexOf('    // SPV BTC Block Hash Cache');
+    const spvCacheEnd = uiHtml.indexOf('    // End SPV BTC Block Hash Cache');
+    assert(hintStart > 0 && preClearStart > 0 && admStart > 0 && swapStart > 0 && entStart > 0 && entEnd > entStart && spvCacheStart > 0 && spvCacheEnd > spvCacheStart);
     const snippet = [
+      'const HEX64_RE = /^[0-9a-f]{64}$/;',
       uiHtml.slice(hintStart, hintLineEnd),
+      uiHtml.slice(spvCacheStart, spvCacheEnd),
       uiHtml.slice(preClearStart, preClearEnd),
       uiHtml.slice(admStart, admEnd),
       uiHtml.slice(swapStart, swapEnd),
@@ -3684,5 +3725,160 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     });
     assert.equal(swapVm.__ent.ingestSwapBatch([{ kind: 'SWAP_FILL', quoteId: 'q1' }, { id: 'q1', side: 'SELL_I0' }]), true);
     assert.deepEqual(swapOrder, ['quote:q1', 'fill:q1'], 'Production ingestSwapBatch must ingest quote before fill even when reversed');
+  });
+
+  it('admits 0-I0 SPV ORDER_RESERVE/ORDER_SPV_CLAIM in UI mempool, blocks duplicate HTLC taker fills, and enforces 1,000-sat dust floor', () => {
+    const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+    const extractFn = (name) => {
+      const start = html.indexOf(`function ${name}(`);
+      assert.ok(start >= 0, `Missing function ${name} in ui/index.html`);
+      let parenDepth = 0;
+      let bodyStart = -1;
+      for (let i = html.indexOf('(', start); i < html.length; i++) {
+        if (html[i] === '(') parenDepth++;
+        else if (html[i] === ')') {
+          parenDepth--;
+          if (parenDepth === 0) { bodyStart = html.indexOf('{', i); break; }
+        }
+      }
+      assert.ok(bodyStart > start, `Missing body for ${name}`);
+      let depth = 0;
+      for (let i = bodyStart; i < html.length; i++) {
+        if (html[i] === '{') depth++;
+        else if (html[i] === '}') {
+          depth--;
+          if (depth === 0) return html.slice(start, i + 1);
+        }
+      }
+      throw new Error(`Unterminated function ${name}`);
+    };
+    const snippet = [
+      'const HTLC_MIN_SATS = 1_000n;',
+      'const SPV_UI_PAY_SAFETY_MARGIN = 2;',
+      'const SPV_MAX_PAY_INPUTS = 20;',
+      'const SIGNET_MIN_FUEL_CHANGE_SATS = 600n;',
+      'const HEX64_RE = /^[0-9a-f]{64}$/;',
+      extractFn('validatePendingTxAdmission'),
+      extractFn('isValidSegwitForNet'),
+      extractFn('defaultSellerSpvBtcAddress'),
+      extractFn('isSpvOrderLocked'),
+      extractFn('isSpvPayWindowSafe'),
+      extractFn('selectUtxosForSpvPayment'),
+      extractFn('matchSpvPaymentTxJson'),
+      extractFn('findOpenTakerBuyFill'),
+      extractFn('resolveMarketSwapQuote'),
+      'globalThis.__spvUi = { validatePendingTxAdmission, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, resolveMarketSwapQuote };',
+    ].join('\n\n');
+
+    const genesisId = `${'55'.repeat(32)}i0`;
+    const state = E.createGenesisState(genesisId, E.V1_SIGNET_PARAMS, 333100);
+    const makerSk = '21'.repeat(32);
+    const makerPk = E.getPublicKeyHex(makerSk);
+    const buyerSk = '22'.repeat(32);
+    const buyerPk = E.getPublicKeyHex(buyerSk);
+    const ordOnlyAddr = E.deriveP2trAddress(new Uint8Array(32).fill(7), 'signet').address;
+    const fuelAddr = E.deriveP2trAddress(new Uint8Array(32).fill(8), 'signet').address;
+
+    const swapQuotesById = new Map();
+    const swapFillsById = new Map();
+    const quote = E.signSwapQuote(state.chainId, {
+      id: 'q_test_dust',
+      maker: makerPk,
+      side: 'SELL_I0',
+      rateSatsPerI0: '500',
+      minI0: (1n * E.UNIT).toString(),
+      maxI0: (100n * E.UNIT).toString(),
+      network: 'signet',
+      expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    }, makerSk);
+    swapQuotesById.set(`signet:${makerPk}:${quote.id}`, quote);
+
+    const ctx = {
+      E, BigInt, Number, String, Boolean, Map, Set, Array, Date, Math, Error,
+      UNIT: E.UNIT,
+      PARAMS: E.V1_SIGNET_PARAMS,
+      pendingBySlot: new Map(),
+      swapQuotesById,
+      swapFillsById,
+      activePersona: { pk: buyerPk, sk: buyerSk },
+      selectedSwapQuoteId: null,
+      xverseState: { connected: true, ordinalsAddress: ordOnlyAddr, paymentAddress: '2N9s8z4v7L1g2y3x4w5v6u7t8s9r0q1p2o3' },
+      fuelWalletState: { address: fuelAddr },
+      activeSpvNetwork: () => 'signet',
+      activeState: () => state,
+      activeBtcHeight: () => 333105,
+      $: () => ({ value: 'signet' }),
+      quoteMapKey: (q) => `${q.network}:${q.maker}:${q.id}`,
+      fmtI0: (v) => (Number(v) / 1e8).toFixed(2),
+      getLiveQuotesForNet: () => ({ sellI0: [quote], buyI0: [] }),
+    };
+    ctx.globalThis = ctx;
+    runInNewContext(snippet, ctx);
+    const ui = ctx.__spvUi;
+
+    // 1. 0-I0 newcomer ORDER_RESERVE is admitted by validatePendingTxAdmission, while 0-I0 TRANSFER is rejected
+    const orderId = E.computeSellOrderId(state.chainId, makerPk, 1);
+    const powNonce = E.grindReservePowNonce(state.chainId, buyerPk, 1, orderId, 4);
+    const resTx = E.signTx(state.chainId, {
+      type: 'ORDER_RESERVE', from: buyerPk, orderId, powNonce, nonce: 1, fee: '0',
+    }, buyerSk);
+    assert.equal(ui.validatePendingTxAdmission(resTx).ok, true, '0-I0 newcomer ORDER_RESERVE must pass UI mempool admission');
+    const xferTx = E.signTx(state.chainId, {
+      type: 'TRANSFER', from: buyerPk, to: makerPk, tokenId: 0, amount: '1', nonce: 1, fee: '0',
+    }, buyerSk);
+    assert.equal(ui.validatePendingTxAdmission(xferTx).ok, false, '0-I0 TRANSFER must still be rejected');
+
+    // 2. resolveMarketSwapQuote enforces 1,000-sat dust floor (via HTLC_MIN_SATS)
+    const dustRes = ui.resolveMarketSwapQuote('buy_i0', { ok: true, value: 500n }, 'signet');
+    assert.equal(dustRes.ok, false);
+    assert.match(dustRes.error, /1,000 sats/);
+    const okRes = ui.resolveMarketSwapQuote('buy_i0', { ok: true, value: 2_000n }, 'signet');
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.btcSats, 2_000n);
+
+    // 3. findOpenTakerBuyFill catches duplicate unexpired taker fill on same quote
+    assert.equal(ui.findOpenTakerBuyFill(buyerPk, makerPk, quote.id, 'signet'), null);
+    const fill = E.signSwapFill(state.chainId, {
+      id: 'fill_dup_1',
+      quoteId: quote.id,
+      quoteSig: quote.sig,
+      maker: makerPk,
+      taker: buyerPk,
+      side: 'BUY_I0',
+      rateSatsPerI0: quote.rateSatsPerI0,
+      i0Amount: (4n * E.UNIT).toString(),
+      btcSats: '2000',
+      network: 'signet',
+      expiresAt: Math.floor(Date.now() / 1000) + 900,
+    }, buyerSk);
+    swapFillsById.set(`signet:${buyerPk}:${fill.id}`, fill);
+    assert.equal(ui.findOpenTakerBuyFill(buyerPk, makerPk, quote.id, 'signet')?.id, 'fill_dup_1');
+
+    // 4. isSpvOrderLocked delegates directly to engine (1 + 12 = +13 blocks on Signet)
+    const fakeOrder = { reservedBy: buyerPk, reservationId: 'aa'.repeat(16), reservedBtcHeight: 333098, reserveExpiryBtcHeight: 333110, btcSats: 5000n };
+    assert.equal(ui.isSpvOrderLocked(fakeOrder, 333122), true, 'Locked inside 12-block settlement grace window (333122 < 333123)');
+    assert.equal(ui.isSpvOrderLocked(fakeOrder, 333123), false, 'Unlocked once grace window expires (333123 >= 333123)');
+
+    // 5. P2 UI safety guards: 2-block pay safety margin, 20-input / 4096-byte cap, no ordinalsAddress auto-fill, strictly-1 OP_RETURN tag
+    assert.equal(ui.isSpvPayWindowSafe(fakeOrder, 333108), true, 'Safe with 2 blocks left');
+    assert.equal(ui.isSpvPayWindowSafe(fakeOrder, 333109), false, 'Unsafe with only 1 block left');
+    assert.equal(ui.defaultSellerSpvBtcAddress('signet'), fuelAddr, 'Must never auto-fill Xverse ordinalsAddress');
+    const manySmallUtxos = Array.from({ length: 25 }, (_, i) => ({ txid: E.sha256Hex(`u${i}`), vout: 0, value: 600 }));
+    const tooManyRes = ui.selectUtxosForSpvPayment(manySmallUtxos, 14_000n, 2);
+    assert.equal(tooManyRes.inputs, null);
+    assert.equal(tooManyRes.tooManyInputs, true, 'Must cap UTXO count against 4096-byte SPV claim limit');
+    const sellerSpkHex = E.bytesToHex(E.addressToScriptPubKey(fuelAddr, 'signet'));
+    const tag1 = E.bytesToHex(E.encodeSpvOpReturnScript('aa'.repeat(16)));
+    const tag2 = E.bytesToHex(E.encodeSpvOpReturnScript('bb'.repeat(16)));
+    const dupTagTx = {
+      txid: 'cc'.repeat(32),
+      status: { confirmed: true, block_height: 333105 },
+      vout: [
+        { scriptpubkey: sellerSpkHex, value: 5000 },
+        { scriptpubkey: tag1, value: 0 },
+        { scriptpubkey: tag2, value: 0 },
+      ],
+    };
+    assert.equal(ui.matchSpvPaymentTxJson(dupTagTx, fakeOrder, sellerSpkHex, tag1), null, 'Must reject tx with >1 EyeZero OP_RETURN tag');
   });
 });

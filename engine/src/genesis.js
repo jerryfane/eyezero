@@ -374,13 +374,9 @@ export function parseGenesisDoc(doc, { expectedNetwork = null, baseParams = null
   );
   const base = baseParams ?? defaultParamsForNetwork(doc.network);
   const genesisTokens = parseGenesisTokens(doc.genesisTokens, 'genesisTokens', base);
-  const spvNetwork = baseParams && typeof base.spvNetwork === 'string'
-    ? base.spvNetwork
-    : (doc.network === 'demo' ? 'regtest' : doc.network);
 
   const params = Object.freeze({
     ...base,
-    spvNetwork,
     initialBlockReward,
     halvingInterval,
     maxHalvings,

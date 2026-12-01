@@ -1568,7 +1568,9 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
       try {
         const hHex = await fetchFreshBlockHash(tx.btcBlockHeight);
         if (HEX64_RE.test(hHex)) spvHashes.set(tx.btcBlockHeight, hHex);
-      } catch {}
+      } catch (err) {
+        console.warn(`[spv] Failed to prefetch Bitcoin blockhash #${tx.btcBlockHeight}: ${err?.message || err}`);
+      }
     }
   }
   const candidateGetBlockHash = (h) => spvHashes.get(h) ?? null;
@@ -1583,8 +1585,8 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
   // 3. Build candidate block payload + grind payload-bound workHash BEFORE grinding reveal_txid
   const { block: candidate } = buildCandidateBlock(
     state,
-    { miner: minerPubkey, btcRef, txs: accepted, grindWork: true },
-    { getBlockHash: candidateGetBlockHash },
+    { miner: minerPubkey, btcRef, txs: accepted, grindWork: true, getBlockHash: candidateGetBlockHash },
+    null,
     params,
   );
   const bodyBytes = Buffer.from(JSON.stringify(candidate), 'utf8');

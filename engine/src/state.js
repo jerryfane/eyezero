@@ -66,8 +66,6 @@ export function createGenesisState(genesisId, params = V1_MAINNET_PARAMS, genesi
     htlcs: new Map(),
     // orderId (64-hex) -> { id, seller, amountI0, btcSats, btcAddress, createdBtcHeight, reservedBy, reservationId, reservedBtcHeight, reserveExpiryBtcHeight }
     sellOrders: new Map(),
-    // "${txid}:${vout}" -> prevents any Bitcoin SPV payment outpoint from being claimed twice
-    claimedBtcOutpoints: new Set(),
   };
 }
 
@@ -90,14 +88,12 @@ export function cloneState(state) {
       sellOrders.set(id, { ...o });
     }
   }
-  const claimedBtcOutpoints = new Set(state.claimedBtcOutpoints || []);
   return {
     ...state,
     accounts,
     tokens,
     htlcs,
     sellOrders,
-    claimedBtcOutpoints,
   };
 }
 
@@ -250,13 +246,6 @@ function collectCanonicalEntries(state) {
     }
   }
 
-  if (state.claimedBtcOutpoints && state.claimedBtcOutpoints.size > 0) {
-    const sortedOutpoints = [...state.claimedBtcOutpoints].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    for (const op of sortedOutpoints) {
-      entries.push(['u', op]);
-    }
-  }
-
   return entries;
 }
 
@@ -371,7 +360,6 @@ export function importCheckpointPages(pages, header = {}) {
   const tokens = new Map();
   const htlcs = new Map();
   const sellOrders = new Map();
-  const claimedBtcOutpoints = new Set();
   const pageHashes = [];
 
   for (let i = 0; i < totalPages; i++) {
@@ -438,11 +426,28 @@ export function importCheckpointPages(pages, header = {}) {
           reservedBtcHeight = 0,
           reserveExpiryBtcHeight = 0,
         ] = entry;
+        if (
+          typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id) ||
+          typeof seller !== 'string' || !/^[0-9a-f]{64}$/.test(seller) ||
+          typeof btcAddress !== 'string' || btcAddress.length < 14 || btcAddress.length > 90 ||
+          !Number.isInteger(createdBtcHeight) || createdBtcHeight < 0 ||
+          (reservedBy !== null && (typeof reservedBy !== 'string' || !/^[0-9a-f]{64}$/.test(reservedBy))) ||
+          (reservationId !== null && (typeof reservationId !== 'string' || !/^[0-9a-f]{32}$/.test(reservationId))) ||
+          !Number.isInteger(reservedBtcHeight) || reservedBtcHeight < 0 ||
+          !Number.isInteger(reserveExpiryBtcHeight) || reserveExpiryBtcHeight < 0
+        ) {
+          throw new Error(`Malformed sell order entry in checkpoint: ${id}`);
+        }
+        const parsedAmount = BigInt(amountI0);
+        const parsedSats = BigInt(btcSats);
+        if (parsedAmount <= 0n || parsedSats <= 0n) {
+          throw new Error(`Invalid sell order amounts in checkpoint: ${id}`);
+        }
         sellOrders.set(id, {
           id,
           seller,
-          amountI0: BigInt(amountI0),
-          btcSats: BigInt(btcSats),
+          amountI0: parsedAmount,
+          btcSats: parsedSats,
           btcAddress,
           createdBtcHeight,
           reservedBy,
@@ -450,12 +455,6 @@ export function importCheckpointPages(pages, header = {}) {
           reservedBtcHeight,
           reserveExpiryBtcHeight,
         });
-      } else if (kind === 'u') {
-        const [, outpoint] = entry;
-        if (typeof outpoint !== 'string' || !/^[0-9a-f]{64}:(?:0|[1-9]\d*)$/.test(outpoint)) {
-          throw new Error(`Invalid claimedBtcOutpoint in checkpoint: ${outpoint}`);
-        }
-        claimedBtcOutpoints.add(outpoint);
       } else {
         throw new Error(`Unknown checkpoint entry kind: ${kind}`);
       }
@@ -479,7 +478,6 @@ export function importCheckpointPages(pages, header = {}) {
     tokens,
     htlcs,
     sellOrders,
-    claimedBtcOutpoints,
   };
 
   if (header.expectedStateRoot) {

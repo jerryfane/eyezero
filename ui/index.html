@@ -1916,11 +1916,13 @@
       return null;
     }
 
-    async function ensureBtcBlockHash(height) {
+    async function ensureBtcBlockHash(height, { forceFresh = false } = {}) {
       if (!Number.isInteger(height) || height < 0) return null;
-      const cached = getKnownBtcHash(height);
-      if (cached) return cached;
-      if (btcHashInFlight.has(height)) return btcHashInFlight.get(height);
+      if (!forceFresh) {
+        const cached = getKnownBtcHash(height);
+        if (cached) return cached;
+        if (btcHashInFlight.has(height)) return btcHashInFlight.get(height);
+      }
       const p = (async () => {
         try {
           const raw = await fetchJson(`/r/blockhash/${height}`);
@@ -1931,14 +1933,14 @@
         } catch {
           return null;
         } finally {
-          btcHashInFlight.delete(height);
+          if (btcHashInFlight.get(height) === p) btcHashInFlight.delete(height);
         }
       })();
-      btcHashInFlight.set(height, p);
+      if (!forceFresh) btcHashInFlight.set(height, p);
       return p;
     }
 
-    async function prefetchSpvClaimHashes(txList, targetMap = new Map()) {
+    async function prefetchSpvClaimHashes(txList, targetMap = new Map(), { forceFresh = false } = {}) {
       const heights = new Set();
       for (const tx of Array.isArray(txList) ? txList : []) {
         if (tx?.type === 'ORDER_SPV_CLAIM' && Number.isInteger(tx.btcBlockHeight) && tx.btcBlockHeight >= 0) {
@@ -1946,8 +1948,8 @@
         }
       }
       await Promise.all([...heights].map(async (h) => {
-        if (targetMap.has(h)) return;
-        const hash = await ensureBtcBlockHash(h);
+        if (!forceFresh && targetMap.has(h)) return;
+        const hash = await ensureBtcBlockHash(h, { forceFresh });
         if (hash) targetMap.set(h, hash);
       }));
       return targetMap;
@@ -5125,7 +5127,7 @@
             rememberBtcHash(btcHeight, refHash);
 
             const pendingList = [...pendingBySlot.values()].map((e) => e.tx);
-            const minerHashes = await prefetchSpvClaimHashes(pendingList, new Map([[btcRef.h, btcRef.hash]]));
+            const minerHashes = await prefetchSpvClaimHashes(pendingList, new Map([[btcRef.h, btcRef.hash]]), { forceFresh: true });
             if (!isLoopActive()) break;
             const minerGetBlockHash = (h) => minerHashes.get(h) ?? null;
             const { accepted } = E.previewPending(ordState, pendingList, btcHeight, PARAMS, {
@@ -5135,8 +5137,8 @@
             });
             const { block: candidate } = E.buildCandidateBlock(
               ordState,
-              { miner: activePersona.pk, btcRef, txs: accepted, grindWork: true },
-              { btcHeight: btcHeight + 1, inscriptionNumber: 0, getBlockHash: minerGetBlockHash },
+              { miner: activePersona.pk, btcRef, txs: accepted, grindWork: true, getBlockHash: minerGetBlockHash },
+              null,
               PARAMS,
             );
             const bodyBytes = E.utf8ToBytes(JSON.stringify(candidate));
@@ -5953,7 +5955,7 @@
         rememberBtcHash(btcHeight, refHash);
 
         const pendingList = [...pendingBySlot.values()].map((e) => e.tx);
-        const minerHashes = await prefetchSpvClaimHashes(pendingList, new Map([[btcRef.h, btcRef.hash]]));
+        const minerHashes = await prefetchSpvClaimHashes(pendingList, new Map([[btcRef.h, btcRef.hash]]), { forceFresh: true });
         if (!isAttemptCurrent()) throw new Error('Xverse network or account changed while fetching SPV block hashes');
         const minerGetBlockHash = (h) => minerHashes.get(h) ?? null;
         const { accepted } = E.previewPending(ordState, pendingList, btcHeight, PARAMS, {
@@ -5963,8 +5965,8 @@
         });
         const { block: candidate } = E.buildCandidateBlock(
           ordState,
-          { miner: activePersona.pk, btcRef, txs: accepted, grindWork: true },
-          { btcHeight: btcHeight + 1, inscriptionNumber: 0, getBlockHash: minerGetBlockHash },
+          { miner: activePersona.pk, btcRef, txs: accepted, grindWork: true, getBlockHash: minerGetBlockHash },
+          null,
           PARAMS,
         );
         const bodyBytes = E.utf8ToBytes(JSON.stringify(candidate));
@@ -7562,12 +7564,45 @@
     }
 
     // --- Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2) ---
+    const HTLC_MIN_SATS = 1_000n;
+    const SPV_UI_PAY_SAFETY_MARGIN = 2; // Refuse broadcasting BTC pay within 2 BTC blocks of reservation expiry
+    const SPV_MAX_PAY_INPUTS = 20;      // Cap UTXO count so signed raw tx stays strictly <= spvMaxClaimTxBytes (4096 B)
     const spvOrderWatchState = new Map(); // orderId -> { status, txid, btcHeight, msg, checkedAt }
+    const spvPaidByResKey = new Map();    // "${orderId}:${reservationId}" -> { txid, paidAt }
     let spvActionInFlight = false;
     let spvAutoPollBusy = false;
 
     function activeSpvNetwork() {
-      return PARAMS.spvNetwork || (BOOT.network === 'mainnet' ? 'mainnet' : BOOT.network === 'signet' ? 'signet' : 'regtest');
+      return PARAMS.spvNetwork;
+    }
+
+    function spvPaidResKey(order) {
+      return order?.id && order?.reservationId ? `${order.id}:${order.reservationId}` : null;
+    }
+
+    function getPersistedSpvPaidRecord(order) {
+      const rk = spvPaidResKey(order);
+      if (!rk) return null;
+      if (spvPaidByResKey.has(rk)) return spvPaidByResKey.get(rk);
+      try {
+        const raw = persistGet(`spvPaid:${rk}`);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.txid === 'string' && HEX64_RE.test(parsed.txid)) {
+          spvPaidByResKey.set(rk, parsed);
+          return parsed;
+        }
+      } catch {}
+      return null;
+    }
+
+    function savePersistedSpvPaidRecord(order, txid) {
+      const rk = spvPaidResKey(order);
+      const norm = typeof txid === 'string' ? txid.trim().toLowerCase() : '';
+      if (!rk || !HEX64_RE.test(norm)) return;
+      const rec = { txid: norm, paidAt: Date.now() };
+      spvPaidByResKey.set(rk, rec);
+      try { persistSet(`spvPaid:${rk}`, JSON.stringify(rec)); } catch {}
     }
 
     function isValidSegwitForNet(addr, net = activeSpvNetwork()) {
@@ -7581,9 +7616,9 @@
     }
 
     function defaultSellerSpvBtcAddress(net = activeSpvNetwork()) {
-      if (xverseState.connected) {
-        if (isValidSegwitForNet(xverseState.ordinalsAddress, net)) return xverseState.ordinalsAddress.trim();
-        if (isValidSegwitForNet(xverseState.paymentAddress, net)) return xverseState.paymentAddress.trim();
+      // Never auto-fill Xverse ordinalsAddress (protects inscription UTXOs from mixing with BTC payouts)
+      if (xverseState.connected && isValidSegwitForNet(xverseState.paymentAddress, net)) {
+        return xverseState.paymentAddress.trim();
       }
       if (net === 'signet' && fuelWalletState.address && isValidSegwitForNet(fuelWalletState.address, net)) {
         return fuelWalletState.address;
@@ -7592,9 +7627,20 @@
     }
 
     function isSpvOrderLocked(order, btcHeight = activeBtcHeight()) {
-      if (!order || !order.reservedBy || !Number.isInteger(order.reserveExpiryBtcHeight)) return false;
-      const grace = (PARAMS.spvConfirmations ?? 1) + 2;
-      return btcHeight < order.reserveExpiryBtcHeight + grace;
+      return E.isSellOrderLockedByReservation(order, btcHeight, PARAMS);
+    }
+
+    function spvOrderGraceEndHeight(order) {
+      return E.sellOrderLockUntilBtcHeight(order, PARAMS);
+    }
+
+    function isSpvPayWindowSafe(order, curBtcH = activeBtcHeight()) {
+      return Boolean(
+        order?.reservedBy &&
+        order?.reservationId &&
+        Number.isInteger(order.reserveExpiryBtcHeight) &&
+        curBtcH <= order.reserveExpiryBtcHeight - SPV_UI_PAY_SAFETY_MARGIN,
+      );
     }
 
     function hasPendingSpvClaim(orderId) {
@@ -7636,7 +7682,7 @@
       spvActionInFlight = true;
       renderAll();
       try {
-        const powBits = PARAMS.spvReservePowBits ?? 12;
+        const powBits = PARAMS.spvReservePowBits;
         const nonce = nextNonceFor(activePersona.pk);
         const powNonce = E.grindReservePowNonce(s.chainId, activePersona.pk, nonce, order.id, powBits);
         const tx = E.signTx(s.chainId, {
@@ -7686,15 +7732,40 @@
       }
     }
 
-    function selectUtxosForSpvPayment(utxos, targetSats, feeRate, { inputVsize = 58, changeOutVsize = 43, payOutVsize = 43, opReturnVsize = 31 } = {}) {
+    function selectUtxosForSpvPayment(
+      utxos,
+      targetSats,
+      feeRate,
+      { inputVsize = 58, inputRawBytes = 108, changeOutVsize = 43, payOutVsize = 43, opReturnVsize = 31, maxInputs = SPV_MAX_PAY_INPUTS } = {},
+    ) {
       const target = BigInt(targetSats);
       const rate = BigInt(Math.max(1, Math.min(50, Math.round(Number(feeRate) || 2))));
+      const maxTxBytes = PARAMS.spvMaxClaimTxBytes ?? 4096;
       const sorted = [...utxos].sort((a, b) => b.value - a.value);
       const picked = [];
       let sum = 0n;
       for (const u of sorted) {
+        if (picked.length >= maxInputs) {
+          return {
+            inputs: null,
+            totalIn: sum,
+            tooManyInputs: true,
+            neededSats: Number(target),
+            availableSats: Number(sum),
+          };
+        }
         picked.push(u);
         sum += BigInt(u.value);
+        const estRawBytes = 160 + picked.length * inputRawBytes;
+        if (estRawBytes > maxTxBytes - 128) {
+          return {
+            inputs: null,
+            totalIn: sum,
+            tooManyInputs: true,
+            neededSats: Number(target),
+            availableSats: Number(sum),
+          };
+        }
         const vsizeWithChange = 12 + picked.length * inputVsize + payOutVsize + opReturnVsize + changeOutVsize;
         const feeWithChange = BigInt(vsizeWithChange) * rate;
         if (sum >= target + feeWithChange + SIGNET_MIN_FUEL_CHANGE_SATS) {
@@ -7721,8 +7792,13 @@
         showMsg('action-msg', 'Reserve this sell order on-chain first before sending BTC.', 'err-b');
         return;
       }
-      if (activeBtcHeight() >= order.reserveExpiryBtcHeight) {
-        showMsg('action-msg', `Reservation window expired at BTC #${order.reserveExpiryBtcHeight} — re-reserve before paying.`, 'err-b');
+      const existingPay = getPersistedSpvPaidRecord(order) || (spvOrderWatchState.get(order.id)?.txid ? { txid: spvOrderWatchState.get(order.id).txid } : null);
+      if (existingPay?.txid) {
+        showMsg('action-msg', `Payment already sent for this reservation (${shortId(existingPay.txid)}) — wait for auto-claim instead of double-paying.`, 'err-b');
+        return;
+      }
+      if (!isSpvPayWindowSafe(order, activeBtcHeight())) {
+        showMsg('action-msg', `Too close to reservation deadline BTC #${order.reserveExpiryBtcHeight} (${SPV_UI_PAY_SAFETY_MARGIN}-block safety margin) — wait for expiry and re-reserve before paying.`, 'err-b');
         return;
       }
       const fw = fuelWalletState;
@@ -7736,8 +7812,11 @@
         const rawUtxos = await fetchValidatedAddressUtxos(fw.address);
         const liveUtxos = applyValidatedFuelUtxos(fw, rawUtxos);
         const feeRate = Math.max(1, Math.min(50, Math.round(Number(signetMinerState.feeRate) || 2)));
-        const sel = selectUtxosForSpvPayment(liveUtxos, order.btcSats, feeRate);
+        const sel = selectUtxosForSpvPayment(liveUtxos, order.btcSats, feeRate, { inputVsize: 58, inputRawBytes: 108 });
         if (!sel.inputs) {
+          if (sel.tooManyInputs) {
+            throw new Error(`Fuel Wallet has too many small UTXOs to fit inside the ${PARAMS.spvMaxClaimTxBytes}-byte SPV claim limit — consolidate UTXOs first.`);
+          }
           throw new Error(`Insufficient Fuel Wallet balance (need ~${sel.neededSats.toLocaleString()} sats, have ${sel.availableSats.toLocaleString()} sats).`);
         }
         const sellerSpk = E.addressToScriptPubKey(order.btcAddress, spvNet);
@@ -7755,6 +7834,9 @@
           outputs,
           auxRandFactory: () => { const a = new Uint8Array(32); crypto.getRandomValues(a); return a; },
         });
+        if (signed.txHex.length / 2 > PARAMS.spvMaxClaimTxBytes) {
+          throw new Error(`Signed BTC payment (${signed.txHex.length / 2} B) exceeds SPV claim limit (${PARAMS.spvMaxClaimTxBytes} B) — consolidate UTXOs first.`);
+        }
         const relay = await postSameOriginRawTx(signed.txHex, signed.txid);
         if (!relay.ok) {
           throw new Error(relay.message || `Broadcast failed (HTTP ${relay.status})`);
@@ -7765,6 +7847,7 @@
         } else {
           fw.pendingChangeUtxo = null;
         }
+        savePersistedSpvPaidRecord(order, signed.txid);
         spvOrderWatchState.set(order.id, {
           status: 'mempool',
           txid: signed.txid,
@@ -7792,9 +7875,9 @@
             if (norm.length === 64 && HEX64_RE.test(norm)) tapInternalKey = E.hexToBytes(norm);
             else if (norm.length === 66 && (norm.startsWith('02') || norm.startsWith('03'))) tapInternalKey = E.hexToBytes(norm.slice(2));
           }
-          return { address: addr, scriptPubKey: spk, redeemScript: null, tapInternalKey, inputVsize: 58, changeOutVsize: 43 };
+          return { address: addr, scriptPubKey: spk, redeemScript: null, tapInternalKey, inputVsize: 58, inputRawBytes: 108, changeOutVsize: 43 };
         }
-        return { address: addr, scriptPubKey: spk, redeemScript: null, tapInternalKey: null, inputVsize: 68, changeOutVsize: 31 };
+        return { address: addr, scriptPubKey: spk, redeemScript: null, tapInternalKey: null, inputVsize: 68, inputRawBytes: 149, changeOutVsize: 31 };
       } catch {
         const p2sh = E.decodeP2shAddress(addr, net);
         if (!pubkeyHex || typeof E.p2shP2wpkhRedeemScriptFromPubkey !== 'function') {
@@ -7804,7 +7887,7 @@
         if (E.bytesToHex(info.scriptPubKey) !== E.bytesToHex(p2sh.scriptPubKey)) {
           throw new Error('Xverse payment public key does not match P2SH address');
         }
-        return { address: addr, scriptPubKey: p2sh.scriptPubKey, redeemScript: info.redeemScript, tapInternalKey: null, inputVsize: 91, changeOutVsize: 32 };
+        return { address: addr, scriptPubKey: p2sh.scriptPubKey, redeemScript: info.redeemScript, tapInternalKey: null, inputVsize: 91, inputRawBytes: 174, changeOutVsize: 32 };
       }
     }
 
@@ -7819,8 +7902,13 @@
         showMsg('action-msg', 'Reserve this sell order on-chain first before sending BTC.', 'err-b');
         return;
       }
-      if (activeBtcHeight() >= order.reserveExpiryBtcHeight) {
-        showMsg('action-msg', `Reservation window expired at BTC #${order.reserveExpiryBtcHeight} — re-reserve before paying.`, 'err-b');
+      const existingPay = getPersistedSpvPaidRecord(order) || (spvOrderWatchState.get(order.id)?.txid ? { txid: spvOrderWatchState.get(order.id).txid } : null);
+      if (existingPay?.txid) {
+        showMsg('action-msg', `Payment already sent for this reservation (${shortId(existingPay.txid)}) — wait for auto-claim instead of double-paying.`, 'err-b');
+        return;
+      }
+      if (!isSpvPayWindowSafe(order, activeBtcHeight())) {
+        showMsg('action-msg', `Too close to reservation deadline BTC #${order.reserveExpiryBtcHeight} (${SPV_UI_PAY_SAFETY_MARGIN}-block safety margin) — wait for expiry and re-reserve before paying.`, 'err-b');
         return;
       }
       if (!xverseState.connected) {
@@ -7847,35 +7935,24 @@
           throw new Error(`Switch Xverse to Signet before paying (live network: ${liveNet || 'unverified'}).`);
         }
 
-        const candidates = [];
-        if (xverseState.paymentAddress) {
-          candidates.push({ addr: xverseState.paymentAddress, pk: xverseState.paymentPubkey });
+        // NEVER fall back to xverseState.ordinalsAddress — protects inscription UTXOs from being spent as BTC payment!
+        if (!xverseState.paymentAddress) {
+          throw new Error('Xverse did not provide a Signet payment address (ordinals address is never spent for BTC payments).');
         }
-        if (xverseState.ordinalsAddress && xverseState.ordinalsAddress !== xverseState.paymentAddress) {
-          candidates.push({ addr: xverseState.ordinalsAddress, pk: xverseState.ordinalsPubkey });
-        }
-        if (!candidates.length) throw new Error('Xverse did not provide a Signet address.');
-
-        let chosenSpec = null;
-        let chosenSel = null;
-        let lastBalanceMsg = 'No spendable Signet UTXOs found in Xverse.';
+        const chosenSpec = resolveWalletPsbtInputSpec(xverseState.paymentAddress, xverseState.paymentPubkey, 'signet');
         const feeRate = Math.max(1, Math.min(50, Math.round(Number(signetMinerState.feeRate) || 2)));
-        for (const cand of candidates) {
-          let spec;
-          try { spec = resolveWalletPsbtInputSpec(cand.addr, cand.pk, 'signet'); } catch { continue; }
-          const utxos = await fetchValidatedAddressUtxos(spec.address);
-          const sel = selectUtxosForSpvPayment(utxos, order.btcSats, feeRate, {
-            inputVsize: spec.inputVsize,
-            changeOutVsize: spec.changeOutVsize,
-          });
-          if (sel.inputs) {
-            chosenSpec = spec;
-            chosenSel = sel;
-            break;
+        const utxos = await fetchValidatedAddressUtxos(chosenSpec.address);
+        const chosenSel = selectUtxosForSpvPayment(utxos, order.btcSats, feeRate, {
+          inputVsize: chosenSpec.inputVsize,
+          inputRawBytes: chosenSpec.inputRawBytes,
+          changeOutVsize: chosenSpec.changeOutVsize,
+        });
+        if (!chosenSel.inputs) {
+          if (chosenSel.tooManyInputs) {
+            throw new Error(`Xverse payment address has too many small UTXOs to fit inside the ${PARAMS.spvMaxClaimTxBytes}-byte SPV claim limit — consolidate UTXOs or use Fuel Wallet.`);
           }
-          lastBalanceMsg = `Insufficient Xverse balance on ${shortId(spec.address)} (need ~${sel.neededSats.toLocaleString()} sats, have ${sel.availableSats.toLocaleString()} sats).`;
+          throw new Error(`Insufficient Xverse balance on payment address ${shortId(chosenSpec.address)} (need ~${chosenSel.neededSats.toLocaleString()} sats, have ${chosenSel.availableSats.toLocaleString()} sats).`);
         }
-        if (!chosenSpec || !chosenSel) throw new Error(lastBalanceMsg);
 
         const sellerSpk = E.addressToScriptPubKey(order.btcAddress, 'signet');
         const opReturnSpk = E.encodeSpvOpReturnScript(order.reservationId);
@@ -7906,6 +7983,7 @@
         const txid = typeof signRes.result?.txid === 'string' && HEX64_RE.test(signRes.result.txid.toLowerCase())
           ? signRes.result.txid.toLowerCase()
           : null;
+        if (txid) savePersistedSpvPaidRecord(order, txid);
         spvOrderWatchState.set(order.id, {
           status: 'mempool',
           txid,
@@ -7926,7 +8004,35 @@
       }
     }
 
-    async function checkAndClaimSpvOrder(order, { quiet = false } = {}) {
+    function matchSpvPaymentTxJson(tx, order, sellerSpkHex, expectedOpRetHex) {
+      const txid = typeof tx?.txid === 'string' ? tx.txid.trim().toLowerCase() : '';
+      if (!HEX64_RE.test(txid) || !Array.isArray(tx.vout)) return null;
+      let payVout = -1;
+      let eyeZeroTagCount = 0;
+      let exactTagOk = false;
+      for (let i = 0; i < tx.vout.length; i++) {
+        const out = tx.vout[i];
+        const spk = typeof out?.scriptpubkey === 'string' ? out.scriptpubkey.toLowerCase() : '';
+        if (spk.startsWith(E.SPV_OP_RETURN_PREFIX_HEX)) {
+          eyeZeroTagCount++;
+          if (spk === expectedOpRetHex && Number(out?.value ?? -1) === 0) exactTagOk = true;
+        }
+        if (payVout < 0 && spk === sellerSpkHex && Number.isSafeInteger(out?.value) && BigInt(out.value) >= order.btcSats) {
+          payVout = i;
+        }
+      }
+      if (eyeZeroTagCount !== 1 || !exactTagOk || payVout < 0) return null;
+      if (tx.status?.confirmed && Number.isInteger(tx.status.block_height)) {
+        const bh = tx.status.block_height;
+        if (bh > order.reservedBtcHeight && bh <= order.reserveExpiryBtcHeight) {
+          return { confirmed: true, txid, payVout, btcBlockHeight: bh };
+        }
+        return null;
+      }
+      return { confirmed: false, txid, payVout, btcBlockHeight: null };
+    }
+
+    async function checkAndClaimSpvOrder(order, { quiet = false, manualTxid = null } = {}) {
       const s = activeState();
       const spvNet = activeSpvNetwork();
       if (!s || !order || order.reservedBy !== activePersona.pk || !order.reservationId) return false;
@@ -7935,50 +8041,50 @@
 
       const sellerSpkHex = E.bytesToHex(E.addressToScriptPubKey(order.btcAddress, spvNet));
       const expectedOpRetHex = E.bytesToHex(E.encodeSpvOpReturnScript(order.reservationId));
-      const r = await fetch(esploraUrl(`/address/${order.btcAddress}/txs`), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-      if (!r.ok) {
-        if (!quiet) showMsg('action-msg', `Could not check seller BTC payments (HTTP ${r.status}).`, 'err-b');
-        return false;
-      }
-      const txs = await r.json();
-      if (!Array.isArray(txs)) return false;
 
       let matchedConf = null;
       let matchedMempool = null;
-      for (const tx of txs) {
-        const txid = typeof tx?.txid === 'string' ? tx.txid.trim().toLowerCase() : '';
-        if (!HEX64_RE.test(txid) || !Array.isArray(tx.vout)) continue;
-        let payVout = -1;
-        let hasTag = false;
-        for (let i = 0; i < tx.vout.length; i++) {
-          const out = tx.vout[i];
-          const spk = typeof out?.scriptpubkey === 'string' ? out.scriptpubkey.toLowerCase() : '';
-          if (spk === expectedOpRetHex && Number(out?.value ?? -1) === 0) {
-            hasTag = true;
-          }
-          if (payVout < 0 && spk === sellerSpkHex && Number.isSafeInteger(out?.value) && BigInt(out.value) >= order.btcSats) {
-            payVout = i;
-          }
+
+      // 1. Direct /api/tx/<txid> lookup FIRST (immune to seller flooding /address/<seller>/txs page 1!)
+      const knownTxid = (typeof manualTxid === 'string' && HEX64_RE.test(manualTxid.trim().toLowerCase()))
+        ? manualTxid.trim().toLowerCase()
+        : (getPersistedSpvPaidRecord(order)?.txid || spvOrderWatchState.get(order.id)?.txid || null);
+      if (knownTxid) {
+        const txRes = await fetch(esploraUrl(`/tx/${knownTxid}`), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+        if (txRes.ok) {
+          const txJson = await txRes.json();
+          const m = matchSpvPaymentTxJson(txJson, order, sellerSpkHex, expectedOpRetHex);
+          if (m?.confirmed) matchedConf = m;
+          else if (m) matchedMempool = m;
         }
-        if (!hasTag || payVout < 0) continue;
-        if (tx.status?.confirmed && Number.isInteger(tx.status.block_height)) {
-          const bh = tx.status.block_height;
-          if (bh > order.reservedBtcHeight && bh <= order.reserveExpiryBtcHeight) {
-            matchedConf = { txid, payVout, btcBlockHeight: bh };
-            break;
+      }
+
+      // 2. Fallback scan of /address/<seller>/txs if direct tx lookup did not yet find a confirmed tx
+      if (!matchedConf && !matchedMempool) {
+        const r = await fetch(esploraUrl(`/address/${order.btcAddress}/txs`), { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+        if (!r.ok) {
+          if (!quiet) showMsg('action-msg', `Could not check seller BTC payments (HTTP ${r.status}).`, 'err-b');
+          return false;
+        }
+        const txs = await r.json();
+        if (Array.isArray(txs)) {
+          for (const tx of txs) {
+            const m = matchSpvPaymentTxJson(tx, order, sellerSpkHex, expectedOpRetHex);
+            if (!m) continue;
+            if (m.confirmed) { matchedConf = m; break; }
+            if (!matchedMempool) matchedMempool = m;
           }
-        } else if (!matchedMempool) {
-          matchedMempool = { txid, payVout };
         }
       }
 
       if (!matchedConf) {
         if (matchedMempool) {
+          savePersistedSpvPaidRecord(order, matchedMempool.txid);
           spvOrderWatchState.set(order.id, {
             status: 'mempool',
             txid: matchedMempool.txid,
             btcHeight: null,
-            msg: `Seen in Signet mempool (${shortId(matchedMempool.txid)}) — waiting for 1 BTC confirmation...`,
+            msg: `Seen in Signet mempool (${shortId(matchedMempool.txid)}) — waiting for ${PARAMS.spvConfirmations} BTC confirmation...`,
             checkedAt: Date.now(),
           });
           if (!quiet) showMsg('action-msg', `Payment ${shortId(matchedMempool.txid)} is in Signet mempool — waiting for confirmation.`, 'ok-b');
@@ -7989,14 +8095,14 @@
         return false;
       }
 
-      // Ensure local ordBtcHeight knows about this confirmed block
+      savePersistedSpvPaidRecord(order, matchedConf.txid);
       if (matchedConf.btcBlockHeight > ordBtcHeight) {
         try {
           const liveH = Number(await fetchJson('/r/blockheight'));
           if (Number.isInteger(liveH) && liveH > ordBtcHeight) ordBtcHeight = liveH;
         } catch {}
       }
-      const needConfs = PARAMS.spvConfirmations ?? 1;
+      const needConfs = PARAMS.spvConfirmations;
       const confs = Math.max(0, activeBtcHeight() - matchedConf.btcBlockHeight + 1);
       if (confs < needConfs) {
         spvOrderWatchState.set(order.id, {
@@ -8010,9 +8116,12 @@
         return false;
       }
 
-      const bhHash = await ensureBtcBlockHash(matchedConf.btcBlockHeight);
+      const bhHash = await ensureBtcBlockHash(matchedConf.btcBlockHeight, { forceFresh: true });
       if (!bhHash) {
-        if (!quiet) showMsg('action-msg', `Failed to fetch Bitcoin blockhash at #${matchedConf.btcBlockHeight}.`, 'err-b');
+        const msg = `Failed to fetch Bitcoin blockhash at #${matchedConf.btcBlockHeight}.`;
+        spvOrderWatchState.set(order.id, { status: 'error', txid: matchedConf.txid, btcHeight: matchedConf.btcBlockHeight, msg, checkedAt: Date.now() });
+        if (!quiet) showMsg('action-msg', msg, 'err-b');
+        renderAll();
         return false;
       }
       const rawBlockHex = await fetchJson(`/r/block/${bhHash}`, MAX_RAW_BLOCK_BYTES);
@@ -8031,6 +8140,8 @@
         rawTxHex: proof.rawTxHex,
         txIndex: proof.txIndex,
         siblings: proof.siblings,
+        coinbaseRawTxHex: proof.coinbaseRawTxHex,
+        coinbaseSiblings: proof.coinbaseSiblings,
         payVout: matchedConf.payVout,
         nonce,
         fee: feeForNonce(activePersona.pk, nonce),
@@ -8058,7 +8169,19 @@
       spvAutoPollBusy = true;
       try {
         for (const o of myOrders) {
-          try { await checkAndClaimSpvOrder(o, { quiet: true }); } catch {}
+          try {
+            await checkAndClaimSpvOrder(o, { quiet: true });
+          } catch (err) {
+            const prev = spvOrderWatchState.get(o.id);
+            spvOrderWatchState.set(o.id, {
+              status: 'error',
+              txid: prev?.txid ?? getPersistedSpvPaidRecord(o)?.txid ?? null,
+              btcHeight: prev?.btcHeight ?? null,
+              msg: `Auto-claim check error: ${err?.message || err}`,
+              checkedAt: Date.now(),
+            });
+            scheduleRender();
+          }
         }
       } finally {
         spvAutoPollBusy = false;
@@ -8080,12 +8203,11 @@
         if (!amtParsed.ok) return { ok: false, quote: q, rate, i0Amount: 0n, btcSats: 0n, error: amtParsed.error };
         const i0Amount = dir === 'buy_i0' ? (amtParsed.value * UNIT) / rate : amtParsed.value;
         const btcSats = (i0Amount * rate) / UNIT;
-        const minSats = PARAMS.spvMinSats ?? 1000n;
         if (i0Amount <= 0n || btcSats <= 0n) {
           return { ok: false, quote: q, rate, i0Amount, btcSats, error: 'Amount too small for quote rate' };
         }
-        if (btcSats < minSats) {
-          return { ok: false, quote: q, rate, i0Amount, btcSats, error: `Minimum BTC swap total is ${Number(minSats).toLocaleString()} sats` };
+        if (btcSats < HTLC_MIN_SATS) {
+          return { ok: false, quote: q, rate, i0Amount, btcSats, error: `Minimum BTC swap total is ${Number(HTLC_MIN_SATS).toLocaleString()} sats` };
         }
         if (i0Amount < minI0 || i0Amount > maxI0) {
           return {
@@ -8174,7 +8296,7 @@
           }
           const xBtn = $('swap-spv-use-xverse');
           const fBtn = $('swap-spv-use-fuel');
-          if (xBtn) xBtn.hidden = !(xverseState.connected && (isValidSegwitForNet(xverseState.ordinalsAddress, spvNet) || isValidSegwitForNet(xverseState.paymentAddress, spvNet)));
+          if (xBtn) xBtn.hidden = !(xverseState.connected && isValidSegwitForNet(xverseState.paymentAddress, spvNet));
           if (fBtn) fBtn.hidden = !(spvNet === 'signet' && fuelWalletState.address && isValidSegwitForNet(fuelWalletState.address, spvNet));
         }
       }
@@ -8251,7 +8373,7 @@
         lastDisplayedMarketMatch = null;
         // LIMIT ORDER mode — Sell I0 posts a trustless On-Chain Offline SPV Sell Order; Buy I0 posts an HTLC Limit Buy quote.
         const isBuy = activeSwapDir === 'buy_i0';
-        const minSats = PARAMS.spvMinSats ?? 1000n;
+        const minSats = isBuy ? HTLC_MIN_SATS : PARAMS.spvMinSats;
         const spvNet = activeSpvNetwork();
         const sellerBtcAddr = ($('swap-spv-btc-addr')?.value || '').trim();
         const sellerAddrValid = isBuy || isValidSegwitForNet(sellerBtcAddr, spvNet);
@@ -8312,15 +8434,17 @@
           const isMine = o.seller === activePersona.pk;
           const locked = isSpvOrderLocked(o, curBtcH);
           const reservedByMe = Boolean(o.reservedBy === activePersona.pk && o.reservationId);
-          const payWindowOpen = Boolean(reservedByMe && Number.isInteger(o.reserveExpiryBtcHeight) && curBtcH < o.reserveExpiryBtcHeight);
-          const graceEnd = Number.isInteger(o.reserveExpiryBtcHeight) ? o.reserveExpiryBtcHeight + (PARAMS.spvConfirmations ?? 1) + 2 : null;
+          const payWindowSafe = reservedByMe && isSpvPayWindowSafe(o, curBtcH);
+          const graceEnd = spvOrderGraceEndHeight(o);
           const pendRes = hasPendingSpvReserve(o.id);
           const pendClaim = hasPendingSpvClaim(o.id);
           const watch = spvOrderWatchState.get(o.id) || null;
+          const paidRec = reservedByMe ? getPersistedSpvPaidRecord(o) : null;
+          const knownPayTxid = paidRec?.txid || watch?.txid || null;
           const statusTag = pendClaim
             ? el('span', { class: 'tag ok' }, 'SPV CLAIM QUEUED')
             : reservedByMe
-              ? el('span', { class: 'tag cyan' }, payWindowOpen ? `RESERVED BY YOU (UNTIL BTC #${o.reserveExpiryBtcHeight})` : `RESERVATION EXPIRED (GRACE #${graceEnd})`)
+              ? el('span', { class: 'tag cyan' }, knownPayTxid ? `PAYMENT SENT (${shortId(knownPayTxid)})` : payWindowSafe ? `RESERVED BY YOU (PAY BEFORE BTC #${o.reserveExpiryBtcHeight - SPV_UI_PAY_SAFETY_MARGIN + 1})` : `TOO CLOSE / EXPIRED (GRACE #${graceEnd})`)
               : locked
                 ? el('span', { class: 'tag warn' }, `RESERVED BY ${shortId(o.reservedBy)} (UNTIL #${graceEnd})`)
                 : pendRes
@@ -8356,7 +8480,9 @@
               btnRow.appendChild(el('span', { class: 'warn num', style: 'font-size:10.5px' }, `Locked by buyer until BTC #${graceEnd} (seller can stay offline).`));
             }
           } else if (reservedByMe && !pendClaim) {
-            if (payWindowOpen && canFundEscrow && spvNet === 'signet') {
+            if (knownPayTxid) {
+              btnRow.appendChild(el('span', { class: 'tag cyan num', style: 'font-size:10.5px' }, `PAID (${shortId(knownPayTxid)}) · AUTO-CLAIMING`));
+            } else if (payWindowSafe && canFundEscrow && spvNet === 'signet') {
               btnRow.appendChild(el('button', {
                 class: 'btn-pri cyan-f',
                 style: 'height:26px;font-size:10.5px',
@@ -8371,7 +8497,9 @@
                   onclick: () => paySpvOrderWithFuelWallet(o),
                 }, `2. PAY ${Number(o.btcSats).toLocaleString()} SATS (FUEL 1-CLICK)`));
               }
-            } else if (payWindowOpen && !canFundEscrow) {
+            } else if (!payWindowSafe) {
+              btnRow.appendChild(el('span', { class: 'warn num', style: 'font-size:10.5px' }, `Too close to deadline BTC #${o.reserveExpiryBtcHeight} — wait for grace #${graceEnd} & re-reserve before paying.`));
+            } else if (!canFundEscrow) {
               btnRow.appendChild(el('span', { class: 'dim num', style: 'font-size:10.5px' }, '1-click Signet payment activates once active-block proof is verified.'));
             }
             if (canFundEscrow && spvNet === 'signet') {
@@ -8385,7 +8513,7 @@
                 },
               }, 'CHECK PAYMENT & CLAIM I0'));
             }
-            card.appendChild(el('div', { class: 'dim num', style: 'font-size:10px' }, `OP_RETURN tag: ${E.bytesToHex(E.encodeSpvOpReturnScript(o.reservationId))} · auto-claims in 0 clicks after ${PARAMS.spvConfirmations ?? 1} BTC conf`));
+            card.appendChild(el('div', { class: 'dim num', style: 'font-size:10px' }, `OP_RETURN tag: ${E.bytesToHex(E.encodeSpvOpReturnScript(o.reservationId))} · auto-claims in 0 clicks after ${PARAMS.spvConfirmations} BTC conf`));
           } else if (!locked && !pendRes) {
             btnRow.appendChild(el('button', {
               class: 'btn-pri ok-f',
@@ -9507,9 +9635,7 @@
     if ($('swap-spv-use-xverse')) {
       $('swap-spv-use-xverse').onclick = () => {
         const spvNet = activeSpvNetwork();
-        const addr = isValidSegwitForNet(xverseState.ordinalsAddress, spvNet)
-          ? xverseState.ordinalsAddress.trim()
-          : (isValidSegwitForNet(xverseState.paymentAddress, spvNet) ? xverseState.paymentAddress.trim() : '');
+        const addr = isValidSegwitForNet(xverseState.paymentAddress, spvNet) ? xverseState.paymentAddress.trim() : '';
         if (addr && $('swap-spv-btc-addr')) {
           $('swap-spv-btc-addr').value = addr;
           renderAll();
@@ -9538,7 +9664,7 @@
           const rateParsed = parsePositiveIntRate($('swap-limit-rate').value);
           if (!rateParsed.ok) throw new Error(rateParsed.error);
           const rate = rateParsed.value;
-          const minSats = PARAMS.spvMinSats ?? 1000n;
+          const minSats = activeSwapDir === 'buy_i0' ? HTLC_MIN_SATS : PARAMS.spvMinSats;
           const i0Size = activeSwapDir === 'buy_i0' ? (amt * UNIT) / rate : amt;
           const satsTotal = (i0Size * rate) / UNIT;
           if (i0Size <= 0n || satsTotal < minSats) {

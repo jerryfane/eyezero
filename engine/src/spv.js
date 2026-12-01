@@ -105,21 +105,8 @@ function readStrictVarInt(bytes, state) {
   return Number(v);
 }
 
-// Strict parser for a single raw Bitcoin transaction (legacy or BIP-144 SegWit/Taproot).
-// Computes canonical non-witness txid and extracts all outputs with exact BigInt satoshi values.
-export function parseBitcoinTx(rawTxHex, { maxBytes = 4096 } = {}) {
-  if (typeof rawTxHex !== 'string' || rawTxHex.length < 120 || rawTxHex.length % 2 !== 0) {
-    throw new Error('Malformed raw Bitcoin transaction hex');
-  }
-  if (rawTxHex.length > maxBytes * 2) {
-    throw new Error(`Raw Bitcoin transaction exceeds max size (${rawTxHex.length / 2} > ${maxBytes} B)`);
-  }
-  if (!SPV_EVEN_HEX_RE.test(rawTxHex)) {
-    throw new Error('Raw Bitcoin transaction must be valid hex');
-  }
-  const bytes = hexToBytes(rawTxHex);
-  const st = { pos: 0 };
-
+function parseBitcoinTxAt(bytes, st, { collectOutputs = true, maxVinVout = 1000 } = {}) {
+  const txStart = st.pos;
   if (st.pos + 4 > bytes.length) throw new Error('Unexpected EOF reading tx version');
   const versionEnd = (st.pos += 4);
 
@@ -134,9 +121,25 @@ export function parseBitcoinTx(rawTxHex, { maxBytes = 4096 } = {}) {
 
   const bodyStart = st.pos;
   const vinCount = readStrictVarInt(bytes, st);
-  if (vinCount < 1 || vinCount > 1000) throw new Error(`Invalid Bitcoin tx vinCount: ${vinCount}`);
+  if (vinCount < 1 || vinCount > maxVinVout) throw new Error(`Invalid Bitcoin tx vinCount: ${vinCount}`);
+  let isCoinbase = vinCount === 1;
   for (let i = 0; i < vinCount; i++) {
     if (st.pos + 36 > bytes.length) throw new Error('Unexpected EOF reading tx input outpoint');
+    if (i === 0 && isCoinbase) {
+      for (let b = 0; b < 32; b++) {
+        if (bytes[st.pos + b] !== 0x00) { isCoinbase = false; break; }
+      }
+      if (
+        isCoinbase && (
+          bytes[st.pos + 32] !== 0xff ||
+          bytes[st.pos + 33] !== 0xff ||
+          bytes[st.pos + 34] !== 0xff ||
+          bytes[st.pos + 35] !== 0xff
+        )
+      ) {
+        isCoinbase = false;
+      }
+    }
     st.pos += 36;
     const scriptLen = readStrictVarInt(bytes, st);
     if (st.pos + scriptLen + 4 > bytes.length) throw new Error('Unexpected EOF reading tx input scriptSig/sequence');
@@ -144,24 +147,28 @@ export function parseBitcoinTx(rawTxHex, { maxBytes = 4096 } = {}) {
   }
 
   const voutCount = readStrictVarInt(bytes, st);
-  if (voutCount < 1 || voutCount > 1000) throw new Error(`Invalid Bitcoin tx voutCount: ${voutCount}`);
-  const outputs = [];
+  if (voutCount < 1 || voutCount > maxVinVout) throw new Error(`Invalid Bitcoin tx voutCount: ${voutCount}`);
+  const outputs = collectOutputs ? [] : null;
   for (let vout = 0; vout < voutCount; vout++) {
     if (st.pos + 8 > bytes.length) throw new Error('Unexpected EOF reading tx output value');
     let valueSats = 0n;
-    for (let b = 0; b < 8; b++) valueSats |= BigInt(bytes[st.pos + b]) << BigInt(8 * b);
+    if (collectOutputs) {
+      for (let b = 0; b < 8; b++) valueSats |= BigInt(bytes[st.pos + b]) << BigInt(8 * b);
+      if (valueSats > SPV_MAX_BTC_SATS) throw new Error(`Output[${vout}] value exceeds 21M BTC`);
+    }
     st.pos += 8;
-    if (valueSats > SPV_MAX_BTC_SATS) throw new Error(`Output[${vout}] value exceeds 21M BTC`);
     const pkLen = readStrictVarInt(bytes, st);
     if (st.pos + pkLen > bytes.length) throw new Error('Unexpected EOF reading tx output scriptPubKey');
-    const scriptPubKey = bytes.slice(st.pos, st.pos + pkLen);
+    if (collectOutputs) {
+      const scriptPubKey = bytes.slice(st.pos, st.pos + pkLen);
+      outputs.push({
+        vout,
+        valueSats,
+        scriptPubKey,
+        scriptPubKeyHex: bytesToHex(scriptPubKey),
+      });
+    }
     st.pos += pkLen;
-    outputs.push({
-      vout,
-      valueSats,
-      scriptPubKey,
-      scriptPubKeyHex: bytesToHex(scriptPubKey),
-    });
   }
   const bodyEnd = st.pos;
 
@@ -169,7 +176,7 @@ export function parseBitcoinTx(rawTxHex, { maxBytes = 4096 } = {}) {
     let anyNonEmptyWitness = false;
     for (let i = 0; i < vinCount; i++) {
       const itemCount = readStrictVarInt(bytes, st);
-      if (itemCount > 1000) throw new Error(`Excessive witness stack items: ${itemCount}`);
+      if (itemCount > maxVinVout) throw new Error(`Excessive witness stack items: ${itemCount}`);
       if (itemCount > 0) anyNonEmptyWitness = true;
       for (let k = 0; k < itemCount; k++) {
         const itemLen = readStrictVarInt(bytes, st);
@@ -182,22 +189,50 @@ export function parseBitcoinTx(rawTxHex, { maxBytes = 4096 } = {}) {
     }
   }
 
-  if (st.pos + 4 !== bytes.length) {
-    throw new Error(`Bitcoin tx has unexpected trailing/missing bytes (${bytes.length - st.pos} remaining for 4-byte locktime)`);
-  }
+  if (st.pos + 4 > bytes.length) throw new Error('Unexpected EOF reading tx locktime');
   const lockStart = st.pos;
   st.pos += 4;
+  const txEnd = st.pos;
 
   const txForId = segwit
     ? concatBytes(
-        bytes.subarray(0, versionEnd),
+        bytes.subarray(txStart, versionEnd),
         bytes.subarray(bodyStart, bodyEnd),
-        bytes.subarray(lockStart, st.pos),
+        bytes.subarray(lockStart, txEnd),
       )
-    : bytes;
+    : bytes.subarray(txStart, txEnd);
   const txHashInternal = spvSha256d(txForId);
   const txid = bytesToHex(spvRev32(txHashInternal));
-  return { txid, txHashInternal, outputs };
+  return {
+    txid,
+    txHashInternal,
+    outputs,
+    isCoinbase,
+    start: txStart,
+    end: txEnd,
+    byteLen: txEnd - txStart,
+  };
+}
+
+// Strict parser for a single raw Bitcoin transaction (legacy or BIP-144 SegWit/Taproot).
+// Computes canonical non-witness txid and extracts all outputs with exact BigInt satoshi values.
+export function parseBitcoinTx(rawTxHex, { maxBytes = 4096 } = {}) {
+  if (typeof rawTxHex !== 'string' || rawTxHex.length < 120 || rawTxHex.length % 2 !== 0) {
+    throw new Error('Malformed raw Bitcoin transaction hex');
+  }
+  if (rawTxHex.length > maxBytes * 2) {
+    throw new Error(`Raw Bitcoin transaction exceeds max size (${rawTxHex.length / 2} > ${maxBytes} B)`);
+  }
+  if (!SPV_EVEN_HEX_RE.test(rawTxHex)) {
+    throw new Error('Raw Bitcoin transaction must be valid hex');
+  }
+  const bytes = hexToBytes(rawTxHex);
+  const st = { pos: 0 };
+  const parsed = parseBitcoinTxAt(bytes, st, { collectOutputs: true, maxVinVout: 1000 });
+  if (st.pos !== bytes.length) {
+    throw new Error(`Bitcoin tx has unexpected trailing bytes (${bytes.length - st.pos} unparsed)`);
+  }
+  return parsed;
 }
 
 // Verify a Bitcoin Merkle inclusion proof from display-order txid up to the 32-byte internal-order header Merkle root.
@@ -251,14 +286,19 @@ export function verifyBitcoinMerkleProof({
 
 // End-to-end cryptographic verification of a Bitcoin SPV direct payment for an EyeZero reserved sell order:
 //   1. Verifies 80-byte rawHeaderHex hashes to verified active-chain expectedBlockHash.
-//   2. Strictly parses rawTxHex and verifies its Merkle proof into the header's Merkle root.
-//   3. Verifies outputs[payVout] pays >= minSats to expectedBtcAddress (network-checked).
-//   4. Verifies an OP_RETURN output commits to exact `6a124930<expectedReservationId>`.
+//   2. Verifies coinbase tx (txIndex=0, isCoinbase, byteLen!=64) at the exact same Merkle depth to bind tree depth
+//      against the 64-byte leaf-as-internal-node SPV weakness.
+//   3. Strictly parses rawTxHex (non-coinbase, txIndex>=1, byteLen!=64) and verifies its Merkle proof into the header.
+//   4. Verifies outputs[payVout] pays >= minSats to expectedBtcAddress (network-checked).
+//   5. Verifies strictly ONE EyeZero OP_RETURN tag output (0-sat, prefix 6a124930) matching expectedReservationId,
+//      making multi-order replay impossible without unbounded state.
 export function verifyBitcoinSpvPayment({
   rawHeaderHex,
   rawTxHex,
   txIndex,
   siblings,
+  coinbaseRawTxHex,
+  coinbaseSiblings,
   payVout,
   expectedBlockHash,
   expectedBtcAddress,
@@ -280,13 +320,45 @@ export function verifyBitcoinSpvPayment({
   if (computedBlockHash !== wantHash) {
     throw new Error(`SPV block header hash (${computedBlockHash}) does not match active Bitcoin block (${wantHash})`);
   }
+  const expectedMerkleRootInternal = headerBytes.subarray(36, 68);
+
+  if (!Number.isInteger(txIndex) || txIndex < 1) {
+    throw new Error(`SPV payment txIndex must be >= 1 (cannot be coinbase), got ${txIndex}`);
+  }
+  if (!Array.isArray(siblings) || siblings.length < 1) {
+    throw new Error('SPV payment Merkle proof requires depth >= 1');
+  }
+  if (!Array.isArray(coinbaseSiblings) || coinbaseSiblings.length !== siblings.length) {
+    throw new Error('SPV coinbase Merkle proof depth must match payment tx Merkle proof depth');
+  }
+
+  const coinbase = parseBitcoinTx(coinbaseRawTxHex, { maxBytes: maxTxBytes });
+  if (!coinbase.isCoinbase) {
+    throw new Error('SPV coinbaseRawTxHex is not a valid Bitcoin coinbase transaction');
+  }
+  if (coinbase.byteLen === 64) {
+    throw new Error('SPV rejects 64-byte coinbase transactions');
+  }
+  verifyBitcoinMerkleProof({
+    txid: coinbase.txid,
+    txIndex: 0,
+    siblings: coinbaseSiblings,
+    expectedMerkleRootInternal,
+    maxProofBranches,
+  });
 
   const parsed = parseBitcoinTx(rawTxHex, { maxBytes: maxTxBytes });
+  if (parsed.isCoinbase) {
+    throw new Error('SPV payment tx cannot be a coinbase transaction');
+  }
+  if (parsed.byteLen === 64) {
+    throw new Error('SPV rejects 64-byte payment transactions');
+  }
   verifyBitcoinMerkleProof({
     txid: parsed.txid,
     txIndex,
     siblings,
-    expectedMerkleRootInternal: headerBytes.subarray(36, 68),
+    expectedMerkleRootInternal,
     maxProofBranches,
   });
 
@@ -304,9 +376,13 @@ export function verifyBitcoinSpvPayment({
   }
 
   const wantOpReturnHex = bytesToHex(encodeSpvOpReturnScript(expectedReservationId));
-  const hasTag = parsed.outputs.some((o) => o.scriptPubKeyHex === wantOpReturnHex);
-  if (!hasTag) {
-    throw new Error(`Bitcoin payment tx ${parsed.txid} is missing required OP_RETURN commitment for reservation ${expectedReservationId}`);
+  const eyeZeroTagOutputs = parsed.outputs.filter((o) => o.scriptPubKeyHex.startsWith(SPV_OP_RETURN_PREFIX_HEX));
+  if (
+    eyeZeroTagOutputs.length !== 1 ||
+    eyeZeroTagOutputs[0].scriptPubKeyHex !== wantOpReturnHex ||
+    eyeZeroTagOutputs[0].valueSats !== 0n
+  ) {
+    throw new Error(`Bitcoin payment tx ${parsed.txid} must contain strictly one 0-sat OP_RETURN commitment for reservation ${expectedReservationId}`);
   }
 
   return {
@@ -317,7 +393,26 @@ export function verifyBitcoinSpvPayment({
   };
 }
 
-// Extract a verified SPV proof ({ blockHash, rawHeaderHex, rawTxHex, txIndex, siblings, txid })
+function buildMerkleBranch(merkleLeaves, targetIdx) {
+  const siblings = [];
+  let level = merkleLeaves;
+  let idx = targetIdx;
+  while (level.length > 1) {
+    const sibIdx = idx % 2 === 0 ? Math.min(idx + 1, level.length - 1) : idx - 1;
+    siblings.push(bytesToHex(spvRev32(level[sibIdx])));
+    const next = [];
+    for (let i = 0; i < level.length; i += 2) {
+      const left = level[i];
+      const right = i + 1 < level.length ? level[i + 1] : left;
+      next.push(spvSha256d(concatBytes(left, right)));
+    }
+    level = next;
+    idx >>= 1;
+  }
+  return siblings;
+}
+
+// Extract a verified SPV proof ({ blockHash, rawHeaderHex, rawTxHex, txIndex, siblings, coinbaseRawTxHex, coinbaseSiblings, txid })
 // directly from a raw Bitcoin block hex (as served by /r/block/<hash> on stock ord and signet-gateway).
 export function buildBitcoinMerkleProofFromRawBlock(rawBlockHex, targetTxid) {
   if (typeof rawBlockHex !== 'string' || rawBlockHex.length < 162 || rawBlockHex.length % 2 !== 0) {
@@ -339,66 +434,17 @@ export function buildBitcoinMerkleProofFromRawBlock(rawBlockHex, targetTxid) {
   const merkleLeaves = [];
   let foundIdx = -1;
   let foundRawTxHex = null;
+  let coinbaseRawTxHex = null;
 
   for (let t = 0; t < txCount; t++) {
-    const txStart = st.pos;
-    if (st.pos + 4 > bytes.length) throw new Error('Unexpected EOF reading block tx version');
-    const versionEnd = (st.pos += 4);
-
-    let segwit = false;
-    if (st.pos + 2 <= bytes.length && bytes[st.pos] === 0x00 && bytes[st.pos + 1] === 0x01) {
-      segwit = true;
-      st.pos += 2;
+    const parsed = parseBitcoinTxAt(bytes, st, { collectOutputs: false, maxVinVout: 100_000 });
+    merkleLeaves.push(parsed.txHashInternal);
+    if (t === 0) {
+      coinbaseRawTxHex = bytesToHex(bytes.subarray(parsed.start, parsed.end));
     }
-
-    const bodyStart = st.pos;
-    const vinCount = readStrictVarInt(bytes, st);
-    if (vinCount < 1) throw new Error('Block tx has zero inputs');
-    for (let i = 0; i < vinCount; i++) {
-      if (st.pos + 36 > bytes.length) throw new Error('Unexpected EOF reading block tx vin');
-      st.pos += 36;
-      const scriptLen = readStrictVarInt(bytes, st);
-      if (st.pos + scriptLen + 4 > bytes.length) throw new Error('Unexpected EOF reading block tx scriptSig');
-      st.pos += scriptLen + 4;
-    }
-
-    const voutCount = readStrictVarInt(bytes, st);
-    for (let o = 0; o < voutCount; o++) {
-      if (st.pos + 8 > bytes.length) throw new Error('Unexpected EOF reading block tx vout');
-      st.pos += 8;
-      const pkLen = readStrictVarInt(bytes, st);
-      if (st.pos + pkLen > bytes.length) throw new Error('Unexpected EOF reading block tx scriptPubKey');
-      st.pos += pkLen;
-    }
-    const bodyEnd = st.pos;
-
-    if (segwit) {
-      for (let i = 0; i < vinCount; i++) {
-        const itemCount = readStrictVarInt(bytes, st);
-        for (let k = 0; k < itemCount; k++) {
-          const itemLen = readStrictVarInt(bytes, st);
-          if (st.pos + itemLen > bytes.length) throw new Error('Unexpected EOF reading block tx witness');
-          st.pos += itemLen;
-        }
-      }
-    }
-
-    if (st.pos + 4 > bytes.length) throw new Error('Unexpected EOF reading block tx locktime');
-    const lockStart = st.pos;
-    st.pos += 4;
-
-    const txForId = segwit
-      ? concatBytes(
-          bytes.subarray(txStart, versionEnd),
-          bytes.subarray(bodyStart, bodyEnd),
-          bytes.subarray(lockStart, st.pos),
-        )
-      : bytes.subarray(txStart, st.pos);
-    const leafInternal = spvSha256d(txForId);
-    merkleLeaves.push(leafInternal);
-    if (foundIdx < 0 && bytesToHex(spvRev32(leafInternal)) === wantTxid) {
+    if (foundIdx < 0 && parsed.txid === wantTxid) {
       foundIdx = t;
-      foundRawTxHex = bytesToHex(bytes.subarray(txStart, st.pos));
+      foundRawTxHex = bytesToHex(bytes.subarray(parsed.start, parsed.end));
     }
   }
 
@@ -409,27 +455,21 @@ export function buildBitcoinMerkleProofFromRawBlock(rawBlockHex, targetTxid) {
     throw new Error(`Transaction ${wantTxid} not found in Bitcoin block ${blockHash}`);
   }
 
-  const siblings = [];
-  let level = merkleLeaves;
-  let idx = foundIdx;
-  while (level.length > 1) {
-    const sibIdx = idx % 2 === 0 ? Math.min(idx + 1, level.length - 1) : idx - 1;
-    siblings.push(bytesToHex(spvRev32(level[sibIdx])));
-    const next = [];
-    for (let i = 0; i < level.length; i += 2) {
-      const left = level[i];
-      const right = i + 1 < level.length ? level[i + 1] : left;
-      next.push(spvSha256d(concatBytes(left, right)));
-    }
-    level = next;
-    idx >>= 1;
-  }
+  const siblings = buildMerkleBranch(merkleLeaves, foundIdx);
+  const coinbaseSiblings = buildMerkleBranch(merkleLeaves, 0);
+  const expectedMerkleRootInternal = headerBytes.subarray(36, 68);
 
   verifyBitcoinMerkleProof({
     txid: wantTxid,
     txIndex: foundIdx,
     siblings,
-    expectedMerkleRootInternal: headerBytes.subarray(36, 68),
+    expectedMerkleRootInternal,
+  });
+  verifyBitcoinMerkleProof({
+    txid: bytesToHex(spvRev32(merkleLeaves[0])),
+    txIndex: 0,
+    siblings: coinbaseSiblings,
+    expectedMerkleRootInternal,
   });
 
   return {
@@ -438,6 +478,8 @@ export function buildBitcoinMerkleProofFromRawBlock(rawBlockHex, targetTxid) {
     rawTxHex: foundRawTxHex,
     txIndex: foundIdx,
     siblings,
+    coinbaseRawTxHex,
+    coinbaseSiblings,
     txid: wantTxid,
   };
 }

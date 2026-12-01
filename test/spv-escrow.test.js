@@ -46,12 +46,30 @@ function revBytes(bytes) {
   return out;
 }
 
-function buildDummyLegacyTx(tagByte) {
-  // Minimal valid legacy tx: v2, 1 input, 1 output (5000 sats OP_TRUE)
+function buildDummyCoinbaseTx(heightSeed = 1) {
+  // Valid non-64-byte synthetic coinbase tx: prevTxid=00..00, prevVout=0xffffffff, BIP-34-like scriptSig
+  const scriptSig = new Uint8Array([0x03, heightSeed & 0xff, (heightSeed >> 8) & 0xff, 0x01, 0x49, 0x30, 0x2d, 0x63, 0x62]);
   return concatBytes(
     u32LE(2),
     new Uint8Array([1]),
-    new Uint8Array(32).fill(tagByte),
+    new Uint8Array(32).fill(0x00),
+    u32LE(0xffffffff),
+    encodeVarInt(scriptSig.length),
+    scriptSig,
+    u32LE(0xffffffff),
+    new Uint8Array([1]),
+    new Uint8Array([0x00, 0xf2, 0x05, 0x2a, 0x01, 0x00, 0x00, 0x00]), // 50 BTC
+    new Uint8Array([22, 0x00, 0x14, ...new Uint8Array(20).fill(0x42)]),
+    u32LE(0),
+  );
+}
+
+function buildDummyLegacyTx(tagByte) {
+  // Minimal valid non-coinbase legacy tx: v2, 1 input, 1 output (5000 sats OP_TRUE)
+  return concatBytes(
+    u32LE(2),
+    new Uint8Array([1]),
+    new Uint8Array(32).fill(tagByte || 0x11),
     u32LE(0),
     new Uint8Array([0]),
     u32LE(0xffffffff),
@@ -62,7 +80,8 @@ function buildDummyLegacyTx(tagByte) {
   );
 }
 
-function buildSyntheticRawBitcoinBlock(rawTxBytesList, nonceVal = 7) {
+function buildSyntheticRawBitcoinBlock(nonCoinbaseTxBytesList, nonceVal = 7) {
+  const rawTxBytesList = [buildDummyCoinbaseTx(nonceVal), ...nonCoinbaseTxBytesList];
   const txidsLE = rawTxBytesList.map((raw) => {
     const parsed = E.parseBitcoinTx(E.bytesToHex(raw));
     return revBytes(E.hexToBytes(parsed.txid));
@@ -146,7 +165,8 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
     checkpointInterval: 4,
     spvNetwork: 'signet',
     spvMinSats: 1_000n,
-    spvReserveBtcBlocks: 6,
+    spvReserveBtcBlocks: 12,
+    spvClaimGraceBtcBlocks: 12,
     spvReservePowBits: 4,
     spvConfirmations: 1,
   });
@@ -245,8 +265,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
     // Extract Merkle proof directly from the raw Bitcoin block (identical to browser /r/block/<hash> flow!)
     const proof = E.buildBitcoinMerkleProofFromRawBlock(rawBlockHex, payTx.txid);
     assert.equal(proof.blockHash, payBlockHash);
-    assert.equal(proof.txIndex, 1);
+    assert.equal(proof.txIndex, 2);
     assert.equal(proof.siblings.length, 2);
+    assert.equal(proof.coinbaseSiblings.length, 2);
 
     // Block 5 (btcRef.h = 105): Buyer submits ORDER_SPV_CLAIM -> receives 25 I0 trustlessly while Seller is offline!
     const claimTx = E.signTx(state.chainId, {
@@ -258,6 +279,8 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       rawTxHex: proof.rawTxHex,
       txIndex: proof.txIndex,
       siblings: proof.siblings,
+      coinbaseRawTxHex: proof.coinbaseRawTxHex,
+      coinbaseSiblings: proof.coinbaseSiblings,
       payVout: 0,
       nonce: 2,
       fee: '0',
@@ -273,9 +296,8 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
     ({ state } = mineBlock(state, miner.pk, [claimTx], 106, hashMap, params));
     assert.equal(E.getBalance(state, buyer.pk, 0), sellAmountI0);
     assert.equal(state.sellOrders.has(expectedOrderId), false);
-    assert.equal(state.claimedBtcOutpoints.has(`${payTx.txid}:0`), true);
 
-    // Mine up to Block 8 (checkpoint) and verify claimedBtcOutpoints round-trips through checkpoint!
+    // Mine up to Block 8 (checkpoint) and verify post-claim checkpoint round-trips cleanly with zero state bloat!
     ({ state } = mineBlock(state, miner.pk, [], 107, hashMap, params));
     ({ state } = mineBlock(state, miner.pk, [], 108, hashMap, params));
     const { block: cpBlk2, state: cpState2 } = mineBlock(state, miner.pk, [], 109, hashMap, params);
@@ -286,14 +308,16 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       expectedStateRoot: cpBlk2.stateRoot,
     });
     assert.equal(restoredAfterClaim.sellOrders.size, 0);
-    assert.equal(restoredAfterClaim.claimedBtcOutpoints.has(`${payTx.txid}:0`), true);
     assert.equal(E.getBalance(restoredAfterClaim, buyer.pk, 0), sellAmountI0);
     E.assertStateConservation(cpState2, params);
   });
 
   it('rejects SPV hijacks, underpayments, wrong network/address, CVE-2012-2459 forgery, replay, premature cancel, and anti-spam violations', () => {
-    const seller = makeDeterministicKey('spv-sec-seller');
-    const buyer1 = makeDeterministicKey('spv-sec-buyer-1');
+    const kA = makeDeterministicKey('spv-sec-party-a');
+    const kB = makeDeterministicKey('spv-sec-party-b');
+    // Guarantee seller.pk < buyer1.pk so the P1 cancel-vs-claim race test strictly exercises the lower-seller-pubkey attack!
+    const [seller, buyer1] = kA.pk < kB.pk ? [kA, kB] : [kB, kA];
+    assert.ok(seller.pk < buyer1.pk, 'Test setup requires seller.pk < buyer1.pk');
     const buyer2 = makeDeterministicKey('spv-sec-buyer-2');
     const miner = makeDeterministicKey('spv-sec-miner');
     const sellerBtc = E.deriveP2trAddress(seller.skBytes, 'signet');
@@ -378,7 +402,7 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
     }, buyer1.sk);
     assert.throws(() => mineBlock(state, miner.pk, [badPowRes], 204, hashMap, secParams), /PoW/i);
 
-    // Valid reserve by buyer1 at btcRef.h = 203 (expiry = 209, grace end = 209 + 2 + 2 = 213)
+    // Valid reserve by buyer1 at btcRef.h = 203 (expiry = 215, grace end = 215 + 2 + 12 = 229)
     const pow1 = E.grindReservePowNonce(state.chainId, buyer1.pk, 1, order1Id, secParams.spvReservePowBits);
     const res1 = E.signTx(state.chainId, {
       type: 'ORDER_RESERVE',
@@ -391,7 +415,8 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
     ({ state } = mineBlock(state, miner.pk, [res1], 204, hashMap, secParams));
     const rOrder1 = state.sellOrders.get(order1Id);
     assert.equal(rOrder1.reservedBtcHeight, 203);
-    assert.equal(rOrder1.reserveExpiryBtcHeight, 209);
+    assert.equal(rOrder1.reserveExpiryBtcHeight, 215);
+    assert.equal(E.sellOrderLockUntilBtcHeight(rOrder1, secParams), 229);
 
     // 4. Reject buyer1 reserving a 2nd concurrent order (max 1 active reservation per buyer)
     const pow1b = E.grindReservePowNonce(state.chainId, buyer1.pk, 2, order2Id, secParams.spvReservePowBits);
@@ -405,7 +430,7 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
     }, buyer1.sk);
     assert.throws(() => mineBlock(state, miner.pk, [res1b], 205, hashMap, secParams), /active SPV reservations|active reservation/i);
 
-    // 5. Reject seller ORDER_CANCEL during active reservation AND during settlement grace window (btcRef.h = 212 < 213)
+    // 5. Reject seller ORDER_CANCEL during active reservation AND during full 12-block settlement grace window (btcRef.h = 228 < 229)
     const cancelEarly = E.signTx(state.chainId, {
       type: 'ORDER_CANCEL',
       from: seller.pk,
@@ -414,7 +439,7 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       fee: '0',
     }, seller.sk);
     assert.throws(() => mineBlock(state, miner.pk, [cancelEarly], 205, hashMap, secParams), /actively reserved/i);
-    assert.throws(() => mineBlock(state, miner.pk, [cancelEarly], 213, hashMap, secParams), /actively reserved/i);
+    assert.throws(() => mineBlock(state, miner.pk, [cancelEarly], 229, hashMap, secParams), /actively reserved/i);
 
     // 6. Reject hijack payment (missing OP_RETURN / wrong reservationId)
     const noTagPay = E.buildAndSignP2trKeyPathTx({
@@ -434,6 +459,8 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       rawTxHex: noTagProof.rawTxHex,
       txIndex: noTagProof.txIndex,
       siblings: noTagProof.siblings,
+      coinbaseRawTxHex: noTagProof.coinbaseRawTxHex,
+      coinbaseSiblings: noTagProof.coinbaseSiblings,
       payVout: 0,
       nonce: 2,
       fee: '0',
@@ -462,13 +489,15 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       rawTxHex: underProof.rawTxHex,
       txIndex: underProof.txIndex,
       siblings: underProof.siblings,
+      coinbaseRawTxHex: underProof.coinbaseRawTxHex,
+      coinbaseSiblings: underProof.coinbaseSiblings,
       payVout: 0,
       nonce: 2,
       fee: '0',
     }, buyer1.sk);
     assert.throws(() => mineBlock(state, miner.pk, [underClaim], 207, hashMap, secParams), /below required/i);
 
-    // 8. Valid payment at BTC #205: reject insufficient confirmations (btcRef.h=205 -> 1 conf < 2), reject CVE-2012-2459 duplicate-right-sibling forgery, then succeed at btcRef.h=206!
+    // 8. Valid payment at BTC #205: reject insufficient confirmations, reject CVE-2012-2459, reject bogus coinbase depth proof, and verify ORDER_SPV_CLAIM beats ORDER_CANCEL even when seller.pk < buyer.pk!
     const goodPay = E.buildAndSignP2trKeyPathTx({
       privKey: buyer1.skBytes,
       inputs: [{ txid: '14'.repeat(32), vout: 0, value: 30_000 }],
@@ -492,6 +521,84 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       }),
       /CVE-2012-2459|duplicate/i,
     );
+    // Test 64-byte depth-binding defense: mismatched coinbase proof depth or non-coinbase tx rejected!
+    assert.throws(
+      () => E.verifyBitcoinSpvPayment({
+        rawHeaderHex: goodProof.rawHeaderHex,
+        rawTxHex: goodProof.rawTxHex,
+        txIndex: goodProof.txIndex,
+        siblings: goodProof.siblings,
+        coinbaseRawTxHex: goodProof.rawTxHex, // non-coinbase passed as coinbase!
+        coinbaseSiblings: goodProof.coinbaseSiblings,
+        payVout: 0,
+        expectedBlockHash: goodBlk.blockHash,
+        expectedBtcAddress: sellerBtc.address,
+        expectedNetwork: 'signet',
+        minSats: 10_000n,
+        expectedReservationId: rOrder1.reservationId,
+      }),
+      /not a valid Bitcoin coinbase/i,
+    );
+    assert.throws(
+      () => E.verifyBitcoinSpvPayment({
+        rawHeaderHex: goodProof.rawHeaderHex,
+        rawTxHex: goodProof.rawTxHex,
+        txIndex: goodProof.txIndex,
+        siblings: goodProof.siblings,
+        coinbaseRawTxHex: goodProof.coinbaseRawTxHex,
+        coinbaseSiblings: [], // mismatched depth!
+        payVout: 0,
+        expectedBlockHash: goodBlk.blockHash,
+        expectedBtcAddress: sellerBtc.address,
+        expectedNetwork: 'signet',
+        minSats: 10_000n,
+        expectedReservationId: rOrder1.reservationId,
+      }),
+      /depth must match/i,
+    );
+    // Test strictly-1 EyeZero OP_RETURN tag rule (prevents multi-order replay without unbounded state!)
+    const multiTagRawTx = concatBytes(
+      u32LE(2),
+      new Uint8Array([1]),
+      new Uint8Array(32).fill(0x55),
+      u32LE(0),
+      new Uint8Array([0]),
+      u32LE(0xffffffff),
+      new Uint8Array([3]),
+      // out 0: seller payment
+      new Uint8Array([0x10, 0x27, 0, 0, 0, 0, 0, 0]),
+      encodeVarInt(sellerBtc.scriptPubKey.length),
+      sellerBtc.scriptPubKey,
+      // out 1: valid tag for rOrder1
+      new Uint8Array(8),
+      encodeVarInt(20),
+      E.encodeSpvOpReturnScript(rOrder1.reservationId),
+      // out 2: second EyeZero tag trying to double-claim a second order
+      new Uint8Array(8),
+      encodeVarInt(20),
+      E.encodeSpvOpReturnScript('ff'.repeat(16)),
+      u32LE(0),
+    );
+    const multiTagBlk = buildSyntheticRawBitcoinBlock([multiTagRawTx], 14);
+    const multiTagParsed = E.parseBitcoinTx(E.bytesToHex(multiTagRawTx));
+    const multiTagProof = E.buildBitcoinMerkleProofFromRawBlock(multiTagBlk.rawBlockHex, multiTagParsed.txid);
+    assert.throws(
+      () => E.verifyBitcoinSpvPayment({
+        rawHeaderHex: multiTagProof.rawHeaderHex,
+        rawTxHex: multiTagProof.rawTxHex,
+        txIndex: multiTagProof.txIndex,
+        siblings: multiTagProof.siblings,
+        coinbaseRawTxHex: multiTagProof.coinbaseRawTxHex,
+        coinbaseSiblings: multiTagProof.coinbaseSiblings,
+        payVout: 0,
+        expectedBlockHash: multiTagBlk.blockHash,
+        expectedBtcAddress: sellerBtc.address,
+        expectedNetwork: 'signet',
+        minSats: 10_000n,
+        expectedReservationId: rOrder1.reservationId,
+      }),
+      /strictly one 0-sat OP_RETURN/i,
+    );
 
     const goodClaim = E.signTx(state.chainId, {
       type: 'ORDER_SPV_CLAIM',
@@ -502,16 +609,33 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       rawTxHex: goodProof.rawTxHex,
       txIndex: goodProof.txIndex,
       siblings: goodProof.siblings,
+      coinbaseRawTxHex: goodProof.coinbaseRawTxHex,
+      coinbaseSiblings: goodProof.coinbaseSiblings,
       payVout: 0,
       nonce: 2,
       fee: '0',
     }, buyer1.sk);
     // Too few confirmations: btcRef.h = 205 -> only 1 conf, needs 2
     assert.throws(() => mineBlock(state, miner.pk, [goodClaim], 206, hashMap, secParams), /confirmation/i);
+
+    // P1 regression: even AFTER grace expires (btcRef=229) and even if seller.pk < buyer1.pk,
+    // previewPending/resolvePendingMempool MUST drain ORDER_SPV_CLAIM ahead of competing ORDER_CANCEL!
+    const raceCancel = E.signTx(state.chainId, {
+      type: 'ORDER_CANCEL',
+      from: seller.pk,
+      orderId: order1Id,
+      nonce: 3,
+      fee: '0',
+    }, seller.sk);
+    const raceRes = E.previewPending(state, [raceCancel, goodClaim], 229, secParams, {
+      getBlockHash: (h) => hashMap.get(h) ?? null,
+    });
+    assert.deepEqual(raceRes.accepted.map((t) => t.type), ['ORDER_SPV_CLAIM'], 'Valid ORDER_SPV_CLAIM must always beat competing ORDER_CANCEL regardless of pubkey sort order');
+    assert.equal(E.getBalance(raceRes.projectedState, buyer1.pk, 0), 10n * UNIT);
+
     // At btcHeight=207 (btcRef.h=206 -> 2 confs >= 2): succeeds!
     ({ state } = mineBlock(state, miner.pk, [goodClaim], 207, hashMap, secParams));
     assert.equal(E.getBalance(state, buyer1.pk, 0), 10n * UNIT);
-    assert.equal(state.claimedBtcOutpoints.has(`${goodPay.txid}:0`), true);
 
     // 9. Seller cancels unreserved order2 cleanly and gets exact I0 refunded
     const cancelOrder2 = E.signTx(state.chainId, {
@@ -548,7 +672,7 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       fee: '0',
     }, buyer2.sk);
     ({ state } = mineBlock(state, miner.pk, [res2], 210, hashMap, secParams));
-    // reservedBtcHeight=209, expiry=215, graceEnd=215+2+2=219; cancel at btcRef.h=219 (btcHeight=220) succeeds!
+    // reservedBtcHeight=209, expiry=221, graceEnd=221+2+12=235; cancel at btcRef.h=235 (btcHeight=236) succeeds!
     const cancelOrder3 = E.signTx(state.chainId, {
       type: 'ORDER_CANCEL',
       from: seller.pk,
@@ -556,7 +680,8 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       nonce: 5,
       fee: '0',
     }, seller.sk);
-    ({ state } = mineBlock(state, miner.pk, [cancelOrder3], 220, hashMap, secParams));
+    assert.throws(() => mineBlock(state, miner.pk, [cancelOrder3], 235, hashMap, secParams), /actively reserved/i);
+    ({ state } = mineBlock(state, miner.pk, [cancelOrder3], 236, hashMap, secParams));
     assert.equal(state.sellOrders.has(order3Id), false);
   });
 
@@ -715,12 +840,12 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
         }
       } else if (action === 1) {
         // Reserve an unreserved order by a random non-seller buyer (including 0-I0 users[2]/users[3]!)
-        const unreserved = openOrders.filter((o) => !o.reservedBy || curRefH >= o.reserveExpiryBtcHeight + params.spvConfirmations + 2);
+        const unreserved = openOrders.filter((o) => !E.isSellOrderLockedByReservation(o, curRefH, params));
         if (unreserved.length > 0) {
           const target = unreserved[randInt(0, unreserved.length - 1)];
           const candidates = users.filter((u) => {
             if (u.pk === target.seller) return false;
-            return !openOrders.some((o) => o.reservedBy === u.pk && curRefH < o.reserveExpiryBtcHeight + params.spvConfirmations + 2);
+            return !openOrders.some((o) => o.reservedBy === u.pk && E.isSellOrderLockedByReservation(o, curRefH, params));
           });
           if (candidates.length > 0) {
             const buyer = candidates[randInt(0, candidates.length - 1)];
@@ -752,7 +877,7 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
               { amount: 4_400n, scriptPubKey: buyer.btc.scriptPubKey },
             ],
           });
-          const payBlock = buildSyntheticRawBitcoinBlock([buildDummyLegacyTx(step & 0xff), E.hexToBytes(payTx.txHex)], step + 100);
+          const payBlock = buildSyntheticRawBitcoinBlock([buildDummyLegacyTx((step & 0xff) || 1), E.hexToBytes(payTx.txHex)], step + 100);
           hashMap.set(curRefH, payBlock.blockHash);
           const proof = E.buildBitcoinMerkleProofFromRawBlock(payBlock.rawBlockHex, payTx.txid);
           const nonce = (state.accounts.get(buyer.pk)?.nonce ?? 0) + 1;
@@ -765,6 +890,8 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
             rawTxHex: proof.rawTxHex,
             txIndex: proof.txIndex,
             siblings: proof.siblings,
+            coinbaseRawTxHex: proof.coinbaseRawTxHex,
+            coinbaseSiblings: proof.coinbaseSiblings,
             payVout: 0,
             nonce,
             fee: '0',
@@ -773,7 +900,7 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
         }
       } else {
         // Cancel an unlocked order
-        const cancellable = openOrders.filter((o) => !o.reservedBy || curRefH >= o.reserveExpiryBtcHeight + params.spvConfirmations + 2);
+        const cancellable = openOrders.filter((o) => !E.isSellOrderLockedByReservation(o, curRefH, params));
         if (cancellable.length > 0) {
           const target = cancellable[randInt(0, cancellable.length - 1)];
           const seller = users.find((u) => u.pk === target.seller);

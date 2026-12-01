@@ -668,6 +668,29 @@ export function computeTaprootKeyPathSighash({ version = 2, lockTime = 0, inputs
  * Build and sign a standard BIP-341 Taproot key-path transaction spending 1..N P2TR UTXOs
  * controlled by `privKey` to 1..M outputs.
  */
+function normalizeBtcTxOutputs(outputs) {
+  let totalOut = 0n;
+  let opReturnCount = 0;
+  const normOutputs = outputs.map((out, idx) => {
+    const amount = BigInt(out?.amount ?? out?.value);
+    const spk = out?.scriptPubKey instanceof Uint8Array
+      ? out.scriptPubKey
+      : (typeof out?.scriptPubKeyHex === 'string' ? hexToBytes(out.scriptPubKeyHex) : null);
+    if (!spk || spk.length < 2) throw new Error(`Invalid output[${idx}] scriptPubKey`);
+    const isOpReturn = spk[0] === 0x6a && spk.length <= 83;
+    if (isOpReturn) {
+      if (amount !== 0n) throw new Error(`OP_RETURN output[${idx}] must have amount 0n, got ${amount}`);
+      opReturnCount++;
+      if (opReturnCount > 1) throw new Error('At most one OP_RETURN output is allowed per transaction');
+    } else if (amount < 330n || amount > MAX_BTC_SATS) {
+      throw new Error(`Output[${idx}] amount below Taproot dust or out of range: ${amount}`);
+    }
+    totalOut += amount;
+    return { amount, scriptPubKey: spk };
+  });
+  return { normOutputs, totalOut };
+}
+
 export function buildAndSignP2trKeyPathTx({
   privKey,
   inputs,
@@ -708,25 +731,7 @@ export function buildAndSignP2trKeyPathTx({
     };
   });
 
-  let totalOut = 0n;
-  let opReturnCount = 0;
-  const normOutputs = outputs.map((out, idx) => {
-    const amount = BigInt(out?.amount ?? out?.value);
-    const spk = out?.scriptPubKey instanceof Uint8Array
-      ? out.scriptPubKey
-      : (typeof out?.scriptPubKeyHex === 'string' ? hexToBytes(out.scriptPubKeyHex) : null);
-    if (!spk || spk.length < 2) throw new Error(`Invalid output[${idx}] scriptPubKey`);
-    const isOpReturn = spk[0] === 0x6a && spk.length <= 83;
-    if (isOpReturn) {
-      if (amount !== 0n) throw new Error(`OP_RETURN output[${idx}] must have amount 0n, got ${amount}`);
-      opReturnCount++;
-      if (opReturnCount > 1) throw new Error('At most one OP_RETURN output is allowed per transaction');
-    } else if (amount < 330n || amount > MAX_BTC_SATS) {
-      throw new Error(`Output[${idx}] amount below Taproot dust or out of range: ${amount}`);
-    }
-    totalOut += amount;
-    return { amount, scriptPubKey: spk };
-  });
+  const { normOutputs, totalOut } = normalizeBtcTxOutputs(outputs);
 
   if (totalOut >= totalIn) {
     throw new Error(`Outputs (${totalOut} sats) must be strictly less than inputs (${totalIn} sats) to pay fee`);
@@ -851,25 +856,7 @@ export function buildUnsignedPsbtBase64({
     };
   });
 
-  let totalOut = 0n;
-  let opReturnCount = 0;
-  const normOutputs = outputs.map((out, idx) => {
-    const amount = BigInt(out?.amount ?? out?.value);
-    const spk = out?.scriptPubKey instanceof Uint8Array
-      ? out.scriptPubKey
-      : (typeof out?.scriptPubKeyHex === 'string' ? hexToBytes(out.scriptPubKeyHex) : null);
-    if (!spk || spk.length < 2) throw new Error(`Invalid PSBT output[${idx}] scriptPubKey`);
-    const isOpReturn = spk[0] === 0x6a && spk.length <= 83;
-    if (isOpReturn) {
-      if (amount !== 0n) throw new Error(`PSBT OP_RETURN output[${idx}] must have amount 0n`);
-      opReturnCount++;
-      if (opReturnCount > 1) throw new Error('At most one OP_RETURN output allowed in PSBT');
-    } else if (amount < 330n || amount > MAX_BTC_SATS) {
-      throw new Error(`PSBT output[${idx}] amount out of range: ${amount}`);
-    }
-    totalOut += amount;
-    return { amount, scriptPubKey: spk };
-  });
+  const { normOutputs, totalOut } = normalizeBtcTxOutputs(outputs);
   if (totalOut >= totalIn) {
     throw new Error(`PSBT outputs (${totalOut} sats) must be strictly less than inputs (${totalIn} sats)`);
   }

@@ -72,14 +72,15 @@ export const V1_MAINNET_PARAMS = Object.freeze({
   // Trustless Bitcoin SPV Direct-Pay Sell Order Escrow parameters.
   spvNetwork: 'mainnet',
   spvMinSats: 1_000n,
-  spvReserveBtcBlocks: 6,
-  spvReservePowBits: 12,
+  spvReserveBtcBlocks: 12,
+  spvClaimGraceBtcBlocks: 12,
+  spvReservePowBits: 16,
   spvConfirmations: 2,
   spvMaxClaimTxBytes: 4096,
   spvMaxProofBranches: 24,
   spvMaxOpenOrdersPerSeller: 16,
   spvMaxActiveReservationsPerBuyer: 1,
-  spvMaxZeroFeeReservesPerBlock: 16,
+  spvMaxZeroFeeReservesPerBlock: 4,
 });
 
 export const V1_SIGNET_PARAMS = Object.freeze({
@@ -88,6 +89,7 @@ export const V1_SIGNET_PARAMS = Object.freeze({
   retargetInterval: 18,
   checkpointInterval: 24,
   spvNetwork: 'signet',
+  spvReservePowBits: 12,
   spvConfirmations: 1,
 });
 

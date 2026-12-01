@@ -3732,23 +3732,42 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const extractFn = (name) => {
       const start = html.indexOf(`function ${name}(`);
       assert.ok(start >= 0, `Missing function ${name} in ui/index.html`);
+      let parenDepth = 0;
+      let bodyStart = -1;
+      for (let i = html.indexOf('(', start); i < html.length; i++) {
+        if (html[i] === '(') parenDepth++;
+        else if (html[i] === ')') {
+          parenDepth--;
+          if (parenDepth === 0) { bodyStart = html.indexOf('{', i); break; }
+        }
+      }
+      assert.ok(bodyStart > start, `Missing body for ${name}`);
       let depth = 0;
-      let started = false;
-      for (let i = start; i < html.length; i++) {
-        if (html[i] === '{') { depth++; started = true; }
+      for (let i = bodyStart; i < html.length; i++) {
+        if (html[i] === '{') depth++;
         else if (html[i] === '}') {
           depth--;
-          if (started && depth === 0) return html.slice(start, i + 1);
+          if (depth === 0) return html.slice(start, i + 1);
         }
       }
       throw new Error(`Unterminated function ${name}`);
     };
     const snippet = [
+      'const HTLC_MIN_SATS = 1_000n;',
+      'const SPV_UI_PAY_SAFETY_MARGIN = 2;',
+      'const SPV_MAX_PAY_INPUTS = 20;',
+      'const SIGNET_MIN_FUEL_CHANGE_SATS = 600n;',
+      'const HEX64_RE = /^[0-9a-f]{64}$/;',
       extractFn('validatePendingTxAdmission'),
+      extractFn('isValidSegwitForNet'),
+      extractFn('defaultSellerSpvBtcAddress'),
       extractFn('isSpvOrderLocked'),
+      extractFn('isSpvPayWindowSafe'),
+      extractFn('selectUtxosForSpvPayment'),
+      extractFn('matchSpvPaymentTxJson'),
       extractFn('findOpenTakerBuyFill'),
       extractFn('resolveMarketSwapQuote'),
-      'globalThis.__spvUi = { validatePendingTxAdmission, isSpvOrderLocked, findOpenTakerBuyFill, resolveMarketSwapQuote };',
+      'globalThis.__spvUi = { validatePendingTxAdmission, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, resolveMarketSwapQuote };',
     ].join('\n\n');
 
     const genesisId = `${'55'.repeat(32)}i0`;
@@ -3757,6 +3776,8 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const makerPk = E.getPublicKeyHex(makerSk);
     const buyerSk = '22'.repeat(32);
     const buyerPk = E.getPublicKeyHex(buyerSk);
+    const ordOnlyAddr = E.deriveP2trAddress(new Uint8Array(32).fill(7), 'signet').address;
+    const fuelAddr = E.deriveP2trAddress(new Uint8Array(32).fill(8), 'signet').address;
 
     const swapQuotesById = new Map();
     const swapFillsById = new Map();
@@ -3781,6 +3802,9 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       swapFillsById,
       activePersona: { pk: buyerPk, sk: buyerSk },
       selectedSwapQuoteId: null,
+      xverseState: { connected: true, ordinalsAddress: ordOnlyAddr, paymentAddress: '2N9s8z4v7L1g2y3x4w5v6u7t8s9r0q1p2o3' },
+      fuelWalletState: { address: fuelAddr },
+      activeSpvNetwork: () => 'signet',
       activeState: () => state,
       activeBtcHeight: () => 333105,
       $: () => ({ value: 'signet' }),
@@ -3804,7 +3828,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     }, buyerSk);
     assert.equal(ui.validatePendingTxAdmission(xferTx).ok, false, '0-I0 TRANSFER must still be rejected');
 
-    // 2. resolveMarketSwapQuote enforces 1,000-sat dust floor
+    // 2. resolveMarketSwapQuote enforces 1,000-sat dust floor (via HTLC_MIN_SATS)
     const dustRes = ui.resolveMarketSwapQuote('buy_i0', { ok: true, value: 500n }, 'signet');
     assert.equal(dustRes.ok, false);
     assert.match(dustRes.error, /1,000 sats/);
@@ -3830,9 +3854,31 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     swapFillsById.set(`signet:${buyerPk}:${fill.id}`, fill);
     assert.equal(ui.findOpenTakerBuyFill(buyerPk, makerPk, quote.id, 'signet')?.id, 'fill_dup_1');
 
-    // 4. isSpvOrderLocked enforces reserveExpiryBtcHeight + spvConfirmations + 2 settlement grace window
-    const fakeOrder = { reservedBy: buyerPk, reserveExpiryBtcHeight: 333110 };
-    assert.equal(ui.isSpvOrderLocked(fakeOrder, 333112), true, 'Locked inside grace window (333112 < 333113)');
-    assert.equal(ui.isSpvOrderLocked(fakeOrder, 333113), false, 'Unlocked once grace window expires (333113 >= 333113)');
+    // 4. isSpvOrderLocked delegates directly to engine (1 + 12 = +13 blocks on Signet)
+    const fakeOrder = { reservedBy: buyerPk, reservationId: 'aa'.repeat(16), reservedBtcHeight: 333098, reserveExpiryBtcHeight: 333110, btcSats: 5000n };
+    assert.equal(ui.isSpvOrderLocked(fakeOrder, 333122), true, 'Locked inside 12-block settlement grace window (333122 < 333123)');
+    assert.equal(ui.isSpvOrderLocked(fakeOrder, 333123), false, 'Unlocked once grace window expires (333123 >= 333123)');
+
+    // 5. P2 UI safety guards: 2-block pay safety margin, 20-input / 4096-byte cap, no ordinalsAddress auto-fill, strictly-1 OP_RETURN tag
+    assert.equal(ui.isSpvPayWindowSafe(fakeOrder, 333108), true, 'Safe with 2 blocks left');
+    assert.equal(ui.isSpvPayWindowSafe(fakeOrder, 333109), false, 'Unsafe with only 1 block left');
+    assert.equal(ui.defaultSellerSpvBtcAddress('signet'), fuelAddr, 'Must never auto-fill Xverse ordinalsAddress');
+    const manySmallUtxos = Array.from({ length: 25 }, (_, i) => ({ txid: E.sha256Hex(`u${i}`), vout: 0, value: 600 }));
+    const tooManyRes = ui.selectUtxosForSpvPayment(manySmallUtxos, 14_000n, 2);
+    assert.equal(tooManyRes.inputs, null);
+    assert.equal(tooManyRes.tooManyInputs, true, 'Must cap UTXO count against 4096-byte SPV claim limit');
+    const sellerSpkHex = E.bytesToHex(E.addressToScriptPubKey(fuelAddr, 'signet'));
+    const tag1 = E.bytesToHex(E.encodeSpvOpReturnScript('aa'.repeat(16)));
+    const tag2 = E.bytesToHex(E.encodeSpvOpReturnScript('bb'.repeat(16)));
+    const dupTagTx = {
+      txid: 'cc'.repeat(32),
+      status: { confirmed: true, block_height: 333105 },
+      vout: [
+        { scriptpubkey: sellerSpkHex, value: 5000 },
+        { scriptpubkey: tag1, value: 0 },
+        { scriptpubkey: tag2, value: 0 },
+      ],
+    };
+    assert.equal(ui.matchSpvPaymentTxJson(dupTagTx, fakeOrder, sellerSpkHex, tag1), null, 'Must reject tx with >1 EyeZero OP_RETURN tag');
   });
 });

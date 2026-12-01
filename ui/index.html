@@ -539,7 +539,7 @@
             <span class="dim" style="font-size:10px;letter-spacing:0.04em">BALANCE</span>
             <button class="rail-pod-val" id="bal-pill" title="Open Wallet">0.00 I0</button>
           </div>
-          <div class="dim num" id="bal-pend-sub" style="font-size:9.5px;text-align:right;margin-top:-2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" hidden></div>
+          <div class="dim num" id="bal-pend-sub" style="font-size:9.5px;text-align:right;margin-top:-2px;white-space:normal;overflow-wrap:anywhere;line-height:1.25" hidden></div>
           <div class="rail-pod-row">
             <button class="rail-pod-btn" id="xverse-pill" title="Connect Xverse Bitcoin Wallet (Signet)" style="color:var(--ink-2)">
               <span class="dot"></span>Connect Xverse
@@ -1234,7 +1234,7 @@
     let verifiedGenesisDoc = null;
     const UNIT = E.UNIT;
     const MAX_MEMPOOL_SLOTS = 200;
-    const MAX_SEEN_SIGS = 1000;
+    const MAX_VERIFIED_SIGS = 1000;
     const MAX_SYNC_DEPTH = 500_000;
     const MAX_ORD_BODY_BYTES = 512 * 1024;
     const MAX_RAW_BLOCK_BYTES = 9 * 1024 * 1024;
@@ -1888,7 +1888,6 @@
     const sessionHtlcSecrets = new Map();
 
     const pendingBySlot = new Map();
-    const seenTxSigs = new Set();
     const verifiedSigs = new Set();
     const swapQuotesById = new Map();
     const swapFillsById = new Map();
@@ -1900,7 +1899,8 @@
     let projectionDirty = true;
     let renderScheduled = false;
 
-    const queuedHintIds = new Set();
+    const queuedLiveHintIds = new Set();
+    const queuedHistoryHintIds = new Set();
     const retryHints = new Map();
 
     const activeState = () => (simActive ? simState : ordState);
@@ -1981,11 +1981,36 @@
       setTimeout(() => { renderScheduled = false; renderAll(); }, 60);
     }
 
+    function computePreClearState(s, projectedState, accepted) {
+      if (!s || !Array.isArray(accepted) || !accepted.some((tx) => tx.type === 'SELL')) {
+        return projectedState;
+      }
+      const syntheticSigs = new Set(verifiedSigs);
+      const preClearTxs = accepted.map((tx) => {
+        if (tx.type === 'SELL') {
+          const sub = { type: 'CANCEL', from: tx.from, nonce: tx.nonce, fee: tx.fee ?? '0', sig: tx.sig };
+          syntheticSigs.add(`${E.bytesToHex(E.txDigest(s.chainId, sub))}:${sub.sig}`);
+          return sub;
+        }
+        if (tx.type === 'BUY' && tx.minTokOut && tx.minTokOut !== '0') {
+          const sub = { ...tx, minTokOut: '0' };
+          syntheticSigs.add(`${E.bytesToHex(E.txDigest(s.chainId, sub))}:${sub.sig}`);
+          return sub;
+        }
+        return tx;
+      });
+      const preParams = preClearTxs.length > (PARAMS.maxZeroFeeCancelsPerBlock ?? 0)
+        ? { ...PARAMS, maxZeroFeeCancelsPerBlock: preClearTxs.length }
+        : PARAMS;
+      return E.previewPending(s, preClearTxs, activeBtcHeight() + 1, preParams, { verifiedSigs: syntheticSigs }).projectedState;
+    }
+
     function getProjected() {
       const s = activeState();
       if (!projectionDirty && cachedProjection) return cachedProjection;
       const list = [...pendingBySlot.values()].map((entry) => entry.tx);
-      cachedProjection = E.previewPending(s, list, activeBtcHeight() + 1, PARAMS, { verifiedSigs });
+      const res = E.previewPending(s, list, activeBtcHeight() + 1, PARAMS, { verifiedSigs });
+      cachedProjection = { ...res, preClearState: computePreClearState(s, res.projectedState, res.accepted) };
       projectionDirty = false;
       return cachedProjection;
     }
@@ -2011,7 +2036,10 @@
     function validatePendingTxAdmission(rawTx) {
       const s = activeState();
       if (!s || !rawTx || typeof rawTx.sig !== 'string') return { ok: false, reason: 'Invalid transaction payload' };
-      if (seenTxSigs.has(rawTx.sig)) return { ok: false, reason: 'Duplicate transaction signature' };
+      if (typeof rawTx.from === 'string' && Number.isInteger(rawTx.nonce)) {
+        const curSlot = pendingBySlot.get(`${rawTx.from}:${rawTx.nonce}`);
+        if (curSlot && curSlot.tx.sig === rawTx.sig) return { ok: false, reason: 'Duplicate transaction signature' };
+      }
       let tx;
       try { tx = E.canonicalizeTx(rawTx); } catch { return { ok: false, reason: 'Transaction failed canonical validation' }; }
       if (!Number.isInteger(tx.nonce) || tx.nonce < 1) return { ok: false, reason: 'Invalid nonce' };
@@ -2032,6 +2060,7 @@
       try { fee = BigInt(tx.fee ?? '0'); if (fee < 0n) return { ok: false, reason: 'Negative fee' }; } catch { return { ok: false, reason: 'Invalid fee' }; }
       const slot = `${tx.from}:${tx.nonce}`;
       const existing = pendingBySlot.get(slot);
+      if (existing && existing.tx.sig === tx.sig) return { ok: false, reason: 'Duplicate transaction signature' };
       if (existing && (fee < existing.fee || (fee === existing.fee && tx.sig >= existing.tx.sig))) {
         return { ok: false, reason: 'Replacement fee too low for pending nonce' };
       }
@@ -2047,10 +2076,8 @@
     }
 
     function commitPendingTx(adm) {
-      seenTxSigs.add(adm.tx.sig);
       verifiedSigs.add(adm.cacheKey);
-      if (seenTxSigs.size > MAX_SEEN_SIGS) seenTxSigs.delete(seenTxSigs.values().next().value);
-      if (verifiedSigs.size > MAX_SEEN_SIGS) verifiedSigs.delete(verifiedSigs.values().next().value);
+      if (verifiedSigs.size > MAX_VERIFIED_SIGS) verifiedSigs.delete(verifiedSigs.values().next().value);
       insertSlotWithEviction(pendingBySlot, adm);
       invalidateProjection();
     }
@@ -2059,6 +2086,7 @@
       const adm = validatePendingTxAdmission(rawTx);
       if (!adm.ok) return false;
       commitPendingTx(adm);
+      recordRecentEntmootTx(adm.tx);
       return true;
     }
 
@@ -2083,8 +2111,9 @@
         throw new Error(rej?.reason || 'Order rejected by projected batch execution');
       }
       commitPendingTx(adm);
+      recordRecentEntmootTx(adm.tx);
       if (typeof onLocalCommit === 'function') onLocalCommit(adm);
-      cachedProjection = trial;
+      cachedProjection = { ...trial, preClearState: computePreClearState(s, trial.projectedState, trial.accepted) };
       projectionDirty = false;
       renderAll();
       if (entmootNet && entmootNet.connected) {
@@ -2147,9 +2176,13 @@
       return true;
     }
 
+    function isSwapFillMessage(raw) {
+      return Boolean(raw && typeof raw === 'object' && (raw.kind === 'SWAP_FILL' || typeof raw.quoteId === 'string'));
+    }
+
     function ingestSwapMessage(raw) {
       if (!raw || typeof raw !== 'object') return false;
-      if (raw.kind === 'SWAP_FILL' || typeof raw.quoteId === 'string') return ingestSwapFill(raw);
+      if (isSwapFillMessage(raw)) return ingestSwapFill(raw);
       return ingestSwapQuote(raw);
     }
 
@@ -2456,18 +2489,27 @@
       }
     }
 
-    function enqueueTipHint(tipId) {
+    function enqueueTipHint(tipId, { source = 'live' } = {}) {
       if (!genesisIdPinned || !E.isValidBlockInscriptionId(tipId)) return Promise.resolve('inconclusive');
-      if (ordState && (tipId === ordTipId || ordVerifiedBlocks.some((b) => b.block.id === tipId))) {
+      if (ordState && tipId === ordTipId && (DEMO_MODE || ordConfirmationVerified)) {
         setTipHintDecision(tipId, 'adopted');
         return Promise.resolve('adopted');
       }
-      if (queuedHintIds.size >= MAX_PENDING_HINTS && !queuedHintIds.has(tipId)) {
-        const oldest = queuedHintIds.values().next().value;
-        if (oldest !== undefined) queuedHintIds.delete(oldest);
+      if (source === 'history') {
+        if (!queuedLiveHintIds.has(tipId) && !queuedHistoryHintIds.has(tipId)) {
+          if (queuedHistoryHintIds.size >= MAX_PENDING_HINTS) return drainHintQueue().then(() => tipHintDecisions.get(tipId) || 'inconclusive');
+          setTipHintDecision(tipId, 'inconclusive');
+          queuedHistoryHintIds.add(tipId);
+        }
+      } else {
+        queuedHistoryHintIds.delete(tipId);
+        if (queuedLiveHintIds.size >= MAX_PENDING_HINTS && !queuedLiveHintIds.has(tipId)) {
+          const oldest = queuedLiveHintIds.values().next().value;
+          if (oldest !== undefined) queuedLiveHintIds.delete(oldest);
+        }
+        setTipHintDecision(tipId, 'inconclusive');
+        queuedLiveHintIds.add(tipId);
       }
-      setTipHintDecision(tipId, 'inconclusive');
-      queuedHintIds.add(tipId);
       return drainHintQueue().then(() => tipHintDecisions.get(tipId) || 'inconclusive');
     }
 
@@ -2511,13 +2553,15 @@
       if (hintDrainPromise) return hintDrainPromise;
       hintDrainPromise = (async () => {
         try {
-        while (queuedHintIds.size > 0) {
-          const tipId = queuedHintIds.values().next().value;
-          queuedHintIds.delete(tipId);
+        while (queuedLiveHintIds.size > 0 || queuedHistoryHintIds.size > 0) {
+          const fromLive = queuedLiveHintIds.size > 0;
+          const activeQueue = fromLive ? queuedLiveHintIds : queuedHistoryHintIds;
+          const tipId = activeQueue.values().next().value;
+          activeQueue.delete(tipId);
           setTipHintDecision(tipId, 'inconclusive');
           await withChainAdoptLock(async () => {
             try {
-              if (ordState && (tipId === ordTipId || ordVerifiedBlocks.some((b) => b.block.id === tipId))) {
+              if (ordState && tipId === ordTipId && (DEMO_MODE || ordConfirmationVerified)) {
                 setTipHintDecision(tipId, 'adopted');
                 retryHints.delete(tipId);
                 return;
@@ -2548,6 +2592,14 @@
                 return;
               }
               if (verdict === 'cand') {
+                const prevVerifiedBlocks = ordVerifiedBlocks;
+                const candBlockIds = new Set(candidate.blocks.map((b) => b.block.id));
+                const detachedTxs = [];
+                for (const b of prevVerifiedBlocks) {
+                  if (!candBlockIds.has(b.block.id) && Array.isArray(b.block?.txs)) {
+                    for (const tx of b.block.txs) detachedTxs.push(tx);
+                  }
+                }
                 ordState = candidate.state;
                 ordBootState = candidate.bootState;
                 ordVerifiedBlocks = candidate.blocks;
@@ -2562,6 +2614,7 @@
                 simActive = false;
                 ordBtcHeight = Math.max(ordBtcHeight, ordState.tipBtcHeight);
                 pruneConfirmedMempool(ordState);
+                for (const tx of detachedTxs) ingestPendingTx(tx);
                 reingestRecentEntmootTxs();
                 invalidateProjection();
                 updateSyncPill();
@@ -2584,7 +2637,7 @@
         }
         } finally {
           hintDrainPromise = null;
-          if (queuedHintIds.size > 0) drainHintQueue();
+          if (queuedLiveHintIds.size > 0 || queuedHistoryHintIds.size > 0) drainHintQueue();
         }
       })();
       return hintDrainPromise;
@@ -2596,10 +2649,11 @@
     }, 15_000);
 
     const MAX_PRE_SYNC_BUFFER = 200;
+    const MAX_PRE_SYNC_GENESIS_BUCKETS = 16;
     const MAX_RECENT_ENTMOOT_TXS = 64;
     const preSyncTxs = [];
     const preSyncSwaps = [];
-    const preSyncTipHints = [];
+    const preSyncTipHintsByGenesis = new Map();
     const recentEntmootTxs = new Map();
 
     function recordRecentEntmootTx(rawTx) {
@@ -2617,12 +2671,12 @@
       if (!s || recentEntmootTxs.size === 0) return false;
       let changed = false;
       for (const [sig, rawTx] of [...recentEntmootTxs.entries()]) {
-        if (seenTxSigs.has(sig)) continue;
-        const curNonce = s.accounts.get(rawTx?.from)?.nonce ?? 0;
-        if (Number.isInteger(rawTx?.nonce) && rawTx.nonce <= curNonce) {
-          recentEntmootTxs.delete(sig);
-          continue;
+        if (typeof rawTx?.from === 'string' && Number.isInteger(rawTx?.nonce)) {
+          const curSlot = pendingBySlot.get(`${rawTx.from}:${rawTx.nonce}`);
+          if (curSlot && curSlot.tx.sig === sig) continue;
         }
+        const curNonce = s.accounts.get(rawTx?.from)?.nonce ?? 0;
+        if (Number.isInteger(rawTx?.nonce) && rawTx.nonce <= curNonce) continue;
         if (ingestPendingTx(rawTx)) changed = true;
       }
       return changed;
@@ -2632,7 +2686,7 @@
       let changed = false;
       const fills = [];
       for (const msg of msgs) {
-        if (msg && typeof msg === 'object' && (msg.kind === 'SWAP_FILL' || typeof msg.quoteId === 'string')) {
+        if (isSwapFillMessage(msg)) {
           fills.push(msg);
         } else if (ingestSwapMessage(msg)) {
           changed = true;
@@ -2645,12 +2699,16 @@
     }
 
     function handleIncomingTx(rawTx) {
-      recordRecentEntmootTx(rawTx);
       if (!ordState) {
         if (preSyncTxs.length < MAX_PRE_SYNC_BUFFER) preSyncTxs.push(rawTx);
         return false;
       }
-      return ingestPendingTx(rawTx);
+      let tx;
+      try { tx = E.canonicalizeTx(rawTx); } catch { return false; }
+      if (!Number.isInteger(tx.nonce) || tx.nonce < 1) return false;
+      if (!E.verifyTxSignature(ordState.chainId, tx)) return false;
+      recordRecentEntmootTx(tx);
+      return ingestPendingTx(tx);
     }
 
     function handleIncomingSwap(rawMsg) {
@@ -2661,128 +2719,354 @@
       return ingestSwapMessage(rawMsg);
     }
 
-    function handleIncomingTipHint(tipId, hintGenesisId = null) {
+    function bufferPreSyncTipHint(tipId, hintGenesisId = null, source = 'live') {
+      const knownGenesis = genesisIdPinned || (BOOT.genesisId && E.isValidBlockInscriptionId(BOOT.genesisId) ? BOOT.genesisId : null);
+      if (hintGenesisId && knownGenesis && hintGenesisId !== knownGenesis) return;
+      const bucketKey = hintGenesisId || '';
+      let bucket = preSyncTipHintsByGenesis.get(bucketKey);
+      if (!bucket) {
+        if (bucketKey && bucketKey !== knownGenesis && preSyncTipHintsByGenesis.size >= MAX_PRE_SYNC_GENESIS_BUCKETS) return;
+        bucket = [];
+        preSyncTipHintsByGenesis.set(bucketKey, bucket);
+      }
+      const existingIdx = bucket.findIndex((h) => h.id === tipId);
+      if (source === 'history') {
+        if (existingIdx >= 0 || bucket.length >= MAX_PENDING_HINTS) return;
+        bucket.push({ id: tipId, g: hintGenesisId, source: 'history' });
+        return;
+      }
+      if (existingIdx >= 0) bucket.splice(existingIdx, 1);
+      bucket.unshift({ id: tipId, g: hintGenesisId, source: 'live' });
+      if (bucket.length > MAX_PENDING_HINTS) bucket.pop();
+    }
+
+    function handleIncomingTipHint(tipId, hintGenesisId = null, { source = 'live' } = {}) {
       if (!E.isValidBlockInscriptionId(tipId)) return;
       if (hintGenesisId && genesisIdPinned && hintGenesisId !== genesisIdPinned) return;
       if (!genesisIdPinned || !ordState) {
-        if (preSyncTipHints.length < MAX_PRE_SYNC_BUFFER && !preSyncTipHints.includes(tipId)) {
-          preSyncTipHints.push(tipId);
-        }
+        bufferPreSyncTipHint(tipId, hintGenesisId, source);
         return;
       }
-      enqueueTipHint(tipId);
+      enqueueTipHint(tipId, { source });
     }
 
     function flushPreSyncEntmootBuffers() {
       let changed = false;
       while (preSyncTxs.length > 0) {
-        if (ingestPendingTx(preSyncTxs.shift())) changed = true;
+        if (handleIncomingTx(preSyncTxs.shift())) changed = true;
       }
       if (reingestRecentEntmootTxs()) changed = true;
       if (preSyncSwaps.length > 0) {
         if (ingestSwapBatch(preSyncSwaps.splice(0, preSyncSwaps.length))) changed = true;
       }
-      if (preSyncTipHints.length > 0) {
-        for (const hintId of preSyncTipHints.splice(0, preSyncTipHints.length).slice(0, MAX_PENDING_HINTS)) {
-          enqueueTipHint(hintId);
+      if (preSyncTipHintsByGenesis.size > 0) {
+        const eligible = [];
+        if (genesisIdPinned && preSyncTipHintsByGenesis.has(genesisIdPinned)) {
+          eligible.push(...preSyncTipHintsByGenesis.get(genesisIdPinned));
+        }
+        if (preSyncTipHintsByGenesis.has('')) {
+          eligible.push(...preSyncTipHintsByGenesis.get(''));
+        }
+        preSyncTipHintsByGenesis.clear();
+        for (const entry of eligible) {
+          if (entry.g && genesisIdPinned && entry.g !== genesisIdPinned) continue;
+          enqueueTipHint(entry.id, { source: entry.source });
         }
       }
       return changed;
     }
 
+    const ENTMOOT_KEY_SLOT_COUNT = 8;
+    const ENTMOOT_KEY_HEX_RE = /^[0-9a-f]{64}$/i;
     let entmootDefaultAddr = null;
+    let entmootSlotLease = null;
+    let entmootConnectLockTail = Promise.resolve();
+
+    function withEntmootConnectLock(fn) {
+      const next = entmootConnectLockTail.then(fn, fn);
+      entmootConnectLockTail = next.then(() => {}, () => {});
+      return next;
+    }
+
+    function entmootGroupStorageTag(groupId) {
+      const cleaned = String(groupId || 'default').replace(/[^A-Za-z0-9]/g, '');
+      return (cleaned || 'default').slice(0, 16);
+    }
+
+    function tryAcquireWebLock(lockName) {
+      const locks = globalThis.navigator?.locks;
+      if (!locks || typeof locks.request !== 'function') return Promise.resolve(null);
+      return new Promise((resolve) => {
+        let settled = false;
+        try {
+          locks.request(lockName, { ifAvailable: true }, (lock) => {
+            if (!lock) {
+              if (!settled) { settled = true; resolve(null); }
+              return;
+            }
+            return new Promise((releaseLock) => {
+              if (!settled) {
+                settled = true;
+                resolve({ release: () => releaseLock() });
+              } else {
+                releaseLock();
+              }
+            });
+          }).catch(() => {
+            if (!settled) { settled = true; resolve(null); }
+          });
+        } catch {
+          if (!settled) { settled = true; resolve(null); }
+        }
+      });
+    }
+
+    function releaseEntmootSlotLease() {
+      const prev = entmootSlotLease;
+      entmootSlotLease = null;
+      if (prev && typeof prev.release === 'function') {
+        try { prev.release(); } catch {}
+      }
+    }
+
+    function readValidEntmootKeyHex(storage, key) {
+      if (!storage || !key) return null;
+      try {
+        const raw = storage.getItem(key);
+        if (typeof raw === 'string' && ENTMOOT_KEY_HEX_RE.test(raw.trim())) {
+          return raw.trim().toLowerCase();
+        }
+      } catch {}
+      return null;
+    }
+
+    function writeEntmootKeyHex(storage, key, hex) {
+      if (!storage || !key) return false;
+      try {
+        storage.setItem(key, hex);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function readPreferredEntmootSlot(net, tag) {
+      try {
+        const raw = globalThis.sessionStorage?.getItem(`eyezero:v1:net:${net}:entmootSlot:${tag}`);
+        const n = raw !== null && raw !== undefined ? Number(raw) : NaN;
+        return Number.isInteger(n) && n >= 0 && n < ENTMOOT_KEY_SLOT_COUNT ? n : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function writePreferredEntmootSlot(net, tag, slot) {
+      try {
+        globalThis.sessionStorage?.setItem(`eyezero:v1:net:${net}:entmootSlot:${tag}`, String(slot));
+      } catch {}
+    }
+
+    function generateEntmootKeyHex() {
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      return E.bytesToHex(bytes);
+    }
+
+    // Reuse one persisted non-financial Entmoot transport keypair per exclusively locked browser tab slot
+    // so page reloads reconnect as the same already-joined member (0 extra invite uses), multiple open tabs
+    // never kick each other off via entmoot-lite's BroadcastChannel guard, and unlocked environments fall back
+    // to an ephemeral key instead of risking same-key contention with opener-created tabs.
+    async function acquireEntmootTransportIdentity(groupId) {
+      const gid = String(groupId || '');
+      if (entmootSlotLease && entmootSlotLease.groupId === gid) return entmootSlotLease;
+      releaseEntmootSlotLease();
+
+      const tag = entmootGroupStorageTag(gid);
+      const net = storageScopeNet();
+      if (!isInEmbeddedFrame() && net) {
+        const localSt = (() => { try { return globalThis.localStorage || null; } catch { return null; } })();
+        if (localSt && globalThis.navigator?.locks?.request) {
+          const prefSlot = readPreferredEntmootSlot(net, tag);
+          const candidateSlots = [];
+          if (prefSlot !== null) candidateSlots.push(prefSlot);
+          for (let s = 0; s < ENTMOOT_KEY_SLOT_COUNT; s++) {
+            if (s !== prefSlot) candidateSlots.push(s);
+          }
+          for (const slot of candidateSlots) {
+            const lockName = `eyezero:v1:net:${net}:entmootLock:${tag}:${slot}`;
+            const lock = await tryAcquireWebLock(lockName);
+            if (!lock) continue;
+            const storageKeyName = `eyezero:v1:net:${net}:entmootKey:${tag}:${slot}`;
+            const existing = readValidEntmootKeyHex(localSt, storageKeyName);
+            const keyHex = existing || generateEntmootKeyHex();
+            if (!existing) writeEntmootKeyHex(localSt, storageKeyName, keyHex);
+            writePreferredEntmootSlot(net, tag, slot);
+            entmootSlotLease = {
+              groupId: gid,
+              slot,
+              storage: localSt,
+              storageKey: storageKeyName,
+              keyHex,
+              isExisting: Boolean(existing),
+              release: lock.release,
+            };
+            return entmootSlotLease;
+          }
+        }
+      }
+
+      entmootSlotLease = {
+        groupId: gid,
+        slot: 'ephemeral',
+        storage: null,
+        storageKey: null,
+        keyHex: generateEntmootKeyHex(),
+        isExisting: false,
+        release: null,
+      };
+      return entmootSlotLease;
+    }
+
+    function rotateEntmootSlotKey(lease) {
+      if (!lease) return generateEntmootKeyHex();
+      const freshHex = generateEntmootKeyHex();
+      if (lease.storage && lease.storageKey) writeEntmootKeyHex(lease.storage, lease.storageKey, freshHex);
+      lease.keyHex = freshHex;
+      lease.isExisting = false;
+      return freshHex;
+    }
 
     async function connectEntmoot() {
-      if (BOOT.entmootConfigPath === null) {
-        setPill('net-pill', 'warn', 'Entmoot offline (no config)');
-        return { ok: true, skipped: true };
-      }
-      try {
-        const cfg = await fetchJson(BOOT.entmootConfigPath || '/content/local:entmoot-config.json');
-        entmootDefaultAddr = cfg.addr || null;
-        const targetAddr = userSettings.customEntmootAddr || cfg.addr;
-        const keyBytes = new Uint8Array(32);
-        crypto.getRandomValues(keyBytes);
-        // Dial the replacement connection FIRST so a failed override never drops an existing live P2P session!
-        const prevNet = entmootNet;
-        const net = await entmootJoin({
-          addr: targetAddr, groupId: cfg.groupId, key: keyBytes, invite: cfg.invite,
-          timeout: 12_000, onerror: (err) => console.warn('entmoot-lite:', err?.message || err),
-        });
-        entmootNet = net;
-        if (prevNet && prevNet !== net && typeof prevNet.close === 'function') {
-          try { prevNet.close(); } catch {}
+      return withEntmootConnectLock(async () => {
+        if (BOOT.entmootConfigPath === null) {
+          setPill('net-pill', 'warn', 'Entmoot offline (no config)');
+          return { ok: true, skipped: true };
         }
-        setPill('net-pill', 'ok', 'Entmoot P2P live');
-
-        net.on('i0-tx', (msg) => {
-          try { if (typeof msg.text === 'string' && msg.text.length <= 8192 && handleIncomingTx(JSON.parse(msg.text))) scheduleRender(); } catch {}
-        });
-        net.on('i0-blk', (msg) => {
-          try {
-            if (typeof msg.text !== 'string' || msg.text.length > 1024) return;
-            const hint = JSON.parse(msg.text);
-            if (hint && typeof hint.id === 'string') {
-              handleIncomingTipHint(hint.id, typeof hint.g === 'string' ? hint.g : null);
+        try {
+          const cfg = await fetchJson(BOOT.entmootConfigPath || '/content/local:entmoot-config.json');
+          entmootDefaultAddr = cfg.addr || null;
+          const targetAddr = userSettings.customEntmootAddr || cfg.addr;
+          const lease = await acquireEntmootTransportIdentity(cfg.groupId);
+          // Dial the replacement connection FIRST so a failed override never drops an existing live P2P session!
+          const prevNet = entmootNet;
+          let thisNet = null;
+          let fatalNetErr = null;
+          const onNetError = (err) => {
+            console.warn('entmoot-lite:', err?.message || err);
+            if (err?.code === 'replaced' || err?.fatal) {
+              if (!thisNet || entmootNet === thisNet) fatalNetErr = err;
+              if (thisNet && entmootNet === thisNet) {
+                setPill('net-pill', 'warn', err?.code === 'replaced' ? 'Entmoot offline (replaced)' : 'Entmoot offline (local)');
+                const pillEl = $('net-pill');
+                if (pillEl) pillEl.title = err?.message || String(err);
+              }
             }
-          } catch {}
-        });
-        net.on('i0-swap', (msg) => {
-          try { if (typeof msg.text === 'string' && msg.text.length <= 2048 && handleIncomingSwap(JSON.parse(msg.text))) scheduleRender(); } catch {}
-        });
+          };
+          const dialWithKey = (keyHex) => entmootJoin({
+            addr: targetAddr, groupId: cfg.groupId, key: E.hexToBytes(keyHex), invite: cfg.invite,
+            timeout: 12_000, onerror: onNetError,
+          });
+          let net;
+          try {
+            net = await dialWithKey(lease.keyHex);
+          } catch (firstErr) {
+            // Only rotate a stored key when the roster explicitly rejected this identity (banned/removed),
+            // never on generic invite exhaustion or network timeouts that would lose a valid member key.
+            if (lease.isExisting && cfg.invite && /banned|removed|no longer a member/i.test(firstErr?.message || '')) {
+              const freshHex = rotateEntmootSlotKey(lease);
+              net = await dialWithKey(freshHex);
+            } else {
+              throw firstErr;
+            }
+          }
+          thisNet = net;
+          entmootNet = net;
+          if (prevNet && prevNet !== net && typeof prevNet.close === 'function') {
+            try { prevNet.close(); } catch {}
+          }
+          setPill('net-pill', 'ok', 'Entmoot P2P live');
+          const netPill = $('net-pill');
+          if (netPill) netPill.title = `Entmoot P2P live (slot ${lease.slot})`;
 
-        const [blkHistRes, txHistRes, swHistRes] = await Promise.allSettled([
-          net.history('i0-blk', 32),
-          net.history('i0-tx', 40),
-          net.history('i0-swap', 40),
-        ]);
-        if (blkHistRes.status === 'fulfilled') {
-          // Process newest block hints first so fresh chain tips are never crowded out by older genesis history.
-          const seenHints = new Set();
-          for (const msg of [...blkHistRes.value].reverse()) {
-            if (seenHints.size >= MAX_PENDING_HINTS) break;
+          net.on('i0-tx', (msg) => {
+            try { if (typeof msg.text === 'string' && msg.text.length <= 8192 && handleIncomingTx(JSON.parse(msg.text))) scheduleRender(); } catch {}
+          });
+          net.on('i0-blk', (msg) => {
             try {
-              if (typeof msg.text === 'string' && msg.text.length <= 1024) {
-                const hint = JSON.parse(msg.text);
-                if (hint && typeof hint.id === 'string' && !seenHints.has(hint.id)) {
-                  if (typeof hint.g === 'string' && genesisIdPinned && hint.g !== genesisIdPinned) continue;
-                  seenHints.add(hint.id);
-                  handleIncomingTipHint(hint.id, typeof hint.g === 'string' ? hint.g : null);
+              if (typeof msg.text !== 'string' || msg.text.length > 1024) return;
+              const hint = JSON.parse(msg.text);
+              if (hint && typeof hint.id === 'string') {
+                handleIncomingTipHint(hint.id, typeof hint.g === 'string' ? hint.g : null, { source: 'live' });
+              }
+            } catch {}
+          });
+          net.on('i0-swap', (msg) => {
+            try { if (typeof msg.text === 'string' && msg.text.length <= 2048 && handleIncomingSwap(JSON.parse(msg.text))) scheduleRender(); } catch {}
+          });
+
+          const [blkHistRes, txHistRes, swHistRes] = await Promise.allSettled([
+            net.history('i0-blk', 32),
+            net.history('i0-tx', 40),
+            net.history('i0-swap', 40),
+          ]);
+          if (blkHistRes.status === 'fulfilled') {
+            // Process newest block hints first so fresh chain tips are never crowded out by older genesis history.
+            const seenHints = new Set();
+            for (const msg of [...blkHistRes.value].reverse()) {
+              if (seenHints.size >= MAX_PENDING_HINTS) break;
+              try {
+                if (typeof msg.text === 'string' && msg.text.length <= 1024) {
+                  const hint = JSON.parse(msg.text);
+                  if (hint && typeof hint.id === 'string' && !seenHints.has(hint.id)) {
+                    if (typeof hint.g === 'string' && genesisIdPinned && hint.g !== genesisIdPinned) continue;
+                    seenHints.add(hint.id);
+                    handleIncomingTipHint(hint.id, typeof hint.g === 'string' ? hint.g : null, { source: 'history' });
+                  }
                 }
-              }
-            } catch {}
+              } catch {}
+            }
           }
-        }
-        let loaded = 0;
-        if (txHistRes.status === 'fulfilled') {
-          for (const msg of txHistRes.value) {
-            try { if (typeof msg.text === 'string' && msg.text.length <= 8192 && handleIncomingTx(JSON.parse(msg.text))) loaded++; } catch {}
+          let loaded = 0;
+          if (txHistRes.status === 'fulfilled') {
+            for (const msg of txHistRes.value) {
+              try { if (typeof msg.text === 'string' && msg.text.length <= 8192 && handleIncomingTx(JSON.parse(msg.text))) loaded++; } catch {}
+            }
           }
-        }
-        if (swHistRes.status === 'fulfilled') {
-          const parsedSwaps = [];
-          for (const msg of swHistRes.value) {
-            try {
-              if (typeof msg.text === 'string' && msg.text.length <= 2048) {
-                parsedSwaps.push(JSON.parse(msg.text));
-              }
-            } catch {}
+          if (swHistRes.status === 'fulfilled') {
+            const parsedSwaps = [];
+            for (const msg of swHistRes.value) {
+              try {
+                if (typeof msg.text === 'string' && msg.text.length <= 2048) {
+                  parsedSwaps.push(JSON.parse(msg.text));
+                }
+              } catch {}
+            }
+            if (!ordState) {
+              for (const sw of parsedSwaps) handleIncomingSwap(sw);
+            } else if (ingestSwapBatch(parsedSwaps)) {
+              loaded++;
+            }
           }
-          if (!ordState) {
-            for (const sw of parsedSwaps) handleIncomingSwap(sw);
-          } else if (ingestSwapBatch(parsedSwaps)) {
-            loaded++;
+          if (loaded > 0) renderAll();
+          if (fatalNetErr || !net.connected || entmootNet !== net) {
+            const msg = fatalNetErr?.message || 'Entmoot disconnected during history sync';
+            if (entmootNet === net) {
+              setPill('net-pill', 'warn', fatalNetErr?.code === 'replaced' ? 'Entmoot offline (replaced)' : 'Entmoot offline (local)');
+              if (netPill) netPill.title = msg;
+            }
+            return { ok: false, error: msg };
           }
+          return { ok: true };
+        } catch (err) {
+          if (!entmootNet?.connected) {
+            setPill('net-pill', 'warn', 'Entmoot offline (local)');
+            const netPill = $('net-pill');
+            if (netPill) netPill.title = err?.message || String(err);
+          }
+          console.warn('Entmoot connect unavailable, running local mempool:', err?.message || err);
+          return { ok: false, error: err?.message || String(err) };
         }
-        if (loaded > 0) renderAll();
-        return { ok: true };
-      } catch (err) {
-        if (!entmootNet?.connected) {
-          setPill('net-pill', 'warn', 'Entmoot offline (local)');
-        }
-        console.warn('Entmoot connect unavailable, running local mempool:', err?.message || err);
-        return { ok: false, error: err?.message || String(err) };
-      }
+      });
     }
 
     async function syncFromOrd() {
@@ -6950,28 +7234,17 @@
       renderChartHoverOverlay(chartHoverIdx);
     }
 
-    function getConfirmedSpendableBalance(s, accepted, pk, tokenId) {
-      if (!s || !pk) return 0n;
+    // Phase 1 SELL debits tokens before Phase 2 BUY credits newly bought tokens, so SELL availability
+    // stays bounded by confirmed token balance minus outgoing pending token reservations.
+    function getConfirmedSpendableTokenBalance(s, accepted, pk, tokenId) {
+      if (!s || !pk || !tokenId || tokenId === 0) return 0n;
       let avail = E.getBalance(s, pk, tokenId);
       for (const tx of accepted) {
-        if (tx.from !== pk) continue;
-        if (tokenId === 0) {
-          try { avail -= BigInt(tx.fee || '0'); } catch {}
-          if (tx.type === 'BUY') {
-            try { avail -= BigInt(tx.i0In || '0'); } catch {}
-          } else if (tx.type === 'LAUNCH') {
-            try { avail -= BigInt(PARAMS.launchFee || 0n) + BigInt(tx.initialBuy || '0'); } catch {}
-          } else if (tx.type === 'HTLC_LOCK') {
-            try { avail -= BigInt(tx.amount || '0'); } catch {}
-          } else if (tx.type === 'TRANSFER' && (tx.tokenId === 0 || tx.tokenId === '0')) {
-            try { avail -= BigInt(tx.amount || '0'); } catch {}
-          }
-        } else {
-          if (tx.type === 'SELL' && tx.tokenId === tokenId) {
-            try { avail -= BigInt(tx.tokIn || '0'); } catch {}
-          } else if (tx.type === 'TRANSFER' && tx.tokenId === tokenId) {
-            try { avail -= BigInt(tx.amount || '0'); } catch {}
-          }
+        if (tx.from !== pk || tx.tokenId !== tokenId) continue;
+        if (tx.type === 'SELL') {
+          avail -= BigInt(tx.tokIn);
+        } else if (tx.type === 'TRANSFER' && tx.to !== pk) {
+          avail -= BigInt(tx.amount);
         }
       }
       return avail > 0n ? avail : 0n;
@@ -6979,11 +7252,11 @@
 
     function renderQuotes(projectedState) {
       const s = activeState();
-      const { accepted } = getProjected();
+      const { preClearState, accepted } = getProjected();
       const tok = projectedState.tokens.get(selectedTokenId);
       const isPendingLaunch = Boolean(tok && s && !s.tokens.has(tok.id));
-      const availI0 = getConfirmedSpendableBalance(s, accepted, activePersona.pk, 0);
-      const availTok = tok && !isPendingLaunch ? getConfirmedSpendableBalance(s, accepted, activePersona.pk, tok.id) : 0n;
+      const availI0 = E.getBalance(preClearState, activePersona.pk, 0);
+      const availTok = tok && !isPendingLaunch ? getConfirmedSpendableTokenBalance(s, accepted, activePersona.pk, tok.id) : 0n;
       const projTok = tok ? E.getBalance(projectedState, activePersona.pk, tok.id) : 0n;
       const pendingBuyTok = projTok > availTok ? projTok - availTok : 0n;
       $('buy-avail').textContent = `AVAIL: ${formatBaseUnitsExact(availI0)} I0`;
@@ -7011,7 +7284,7 @@
           el('div', { class: 'kv' }, el('span', null, `${fs.totalPct}% FEE (${fs.label})`), el('span', null, `${fmtI0(q.fee)} I0`)),
         ];
         if (isPendingLaunch) rows.push(el('div', { class: 'mag', style: 'font-size:10.5px;margin-top:2px' }, `Same-block launch buy: clears at uniform Block #${(s?.height ?? 0) + 1} price (0% MEV).`));
-        if (i0In > availI0) rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, `Exceeds confirmed spendable I0 (${formatBaseUnitsExact(availI0)} I0)`));
+        if (i0In > availI0) rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, `Exceeds available I0 (${formatBaseUnitsExact(availI0)} I0)`));
         $('buy-quote').replaceChildren(el('div', { class: 'kv-list' }, ...rows));
       } else {
         $('buy-quote').replaceChildren(el('div', { class: buyParsed.empty ? 'dim' : 'bad' }, buyParsed.empty ? 'Enter an I0 amount to preview uniform batch fill.' : buyParsed.error));
@@ -7681,7 +7954,16 @@
         }
       }
       const mobBal = $('mob-bal-pill');
-      if (mobBal) mobBal.textContent = `${fmtI0(myProjI0)} I0`;
+      if (mobBal) {
+        if (myProjI0 !== myI0) {
+          const delta = myProjI0 - myI0;
+          mobBal.textContent = `${fmtI0(myProjI0)} I0 (PEND)`;
+          mobBal.title = `CONF ${fmtI0(myI0)} · ${delta >= 0n ? '+' : ''}${fmtI0(delta)} PEND`;
+        } else {
+          mobBal.textContent = `${fmtI0(myProjI0)} I0`;
+          mobBal.title = '';
+        }
+      }
       renderXverseUi();
       const pendingLaunchCount = [...projectedState.tokens.keys()].filter((id) => !s.tokens.has(id)).length;
       $('nav-tok-count').textContent = String(s.tokens.size + pendingLaunchCount);
@@ -8274,8 +8556,8 @@
       btn.onclick = () => {
         const s = activeState();
         if (!s) return;
-        const { projectedState, accepted } = getProjected();
-        const avail = getConfirmedSpendableBalance(s, accepted, activePersona.pk, 0);
+        const { projectedState, preClearState } = getProjected();
+        const avail = E.getBalance(preClearState, activePersona.pk, 0);
         $('buy-amount').value = formatBaseUnitsExact((avail * BigInt(btn.dataset.buyPct)) / 100n);
         renderQuotes(projectedState);
       };
@@ -8285,7 +8567,7 @@
         const s = activeState();
         if (!s || !selectedTokenId) return;
         const { projectedState, accepted } = getProjected();
-        const avail = s.tokens.has(selectedTokenId) ? getConfirmedSpendableBalance(s, accepted, activePersona.pk, selectedTokenId) : 0n;
+        const avail = s.tokens.has(selectedTokenId) ? getConfirmedSpendableTokenBalance(s, accepted, activePersona.pk, selectedTokenId) : 0n;
         $('sell-amount').value = formatBaseUnitsExact((avail * BigInt(btn.dataset.sellPct)) / 100n);
         renderQuotes(projectedState);
       };
@@ -8321,9 +8603,9 @@
       try {
         const s = activeState();
         const i0In = parseDecimalToBaseUnits($('buy-amount').value);
-        const { projectedState, accepted } = getProjected();
-        const availI0 = getConfirmedSpendableBalance(s, accepted, activePersona.pk, 0);
-        if (i0In > availI0) throw new Error(`Insufficient confirmed spendable I0 (${formatBaseUnitsExact(availI0)} I0 available)`);
+        const { projectedState, preClearState } = getProjected();
+        const availI0 = E.getBalance(preClearState, activePersona.pk, 0);
+        if (i0In > availI0) throw new Error(`Insufficient pre-clearing I0 balance (${formatBaseUnitsExact(availI0)} I0 available)`);
         const tok = projectedState.tokens.get(selectedTokenId);
         if (!tok) throw new Error('Select a token first');
         const q = computeBuyQuote(tok, i0In, $('buy-slip').value);
@@ -8347,7 +8629,7 @@
         const { projectedState, accepted } = getProjected();
         const tok = projectedState.tokens.get(selectedTokenId);
         if (!tok) throw new Error('Select a token first');
-        const availTok = getConfirmedSpendableBalance(s, accepted, activePersona.pk, tok.id);
+        const availTok = getConfirmedSpendableTokenBalance(s, accepted, activePersona.pk, tok.id);
         if (tokIn > availTok) {
           const projTok = E.getBalance(projectedState, activePersona.pk, tok.id);
           const pendingBuy = projTok > availTok ? projTok - availTok : 0n;

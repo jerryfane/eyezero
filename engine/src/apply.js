@@ -173,6 +173,9 @@ export function canonicalizeTx(tx) {
     case 'ORDER_RESERVE':
       out.orderId = tx.orderId;
       out.powNonce = tx.powNonce;
+      out.expectedAmountI0 = String(tx.expectedAmountI0);
+      out.expectedBtcSats = String(tx.expectedBtcSats);
+      out.expectedBtcAddress = tx.expectedBtcAddress;
       break;
     case 'ORDER_SPV_CLAIM':
       out.orderId = tx.orderId;
@@ -807,6 +810,18 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         }
         const order = next.sellOrders.get(tx.orderId);
         if (!order) throw new Error(`Unknown or closed sell order ${tx.orderId}`);
+        const expectedAmountI0 = parseAmount(tx.expectedAmountI0, 'expectedAmountI0');
+        const expectedBtcSats = parseAmount(tx.expectedBtcSats, 'expectedBtcSats');
+        if (typeof tx.expectedBtcAddress !== 'string' || tx.expectedBtcAddress !== tx.expectedBtcAddress.toLowerCase()) {
+          throw new Error('ORDER_RESERVE expectedBtcAddress must be a canonical lowercase Bech32/Bech32m address');
+        }
+        if (
+          order.amountI0 !== expectedAmountI0
+          || order.btcSats !== expectedBtcSats
+          || order.btcAddress !== tx.expectedBtcAddress
+        ) {
+          throw new Error(`ORDER_RESERVE terms mismatch for sell order ${tx.orderId}`);
+        }
         if (tx.from === order.seller) throw new Error('Seller cannot reserve their own sell order');
         if (isSellOrderLockedByReservation(order, btcHeight, params)) {
           throw new Error(`Sell order ${tx.orderId} is already reserved`);

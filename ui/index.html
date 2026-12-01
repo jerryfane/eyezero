@@ -7661,13 +7661,6 @@
       return false;
     }
 
-    function hasPendingSpvReserve(orderId) {
-      for (const entry of pendingBySlot.values()) {
-        if (entry?.tx?.type === 'ORDER_RESERVE' && entry.tx.orderId === orderId) return true;
-      }
-      return false;
-    }
-
     function findOpenTakerBuyFill(takerPk, makerPk, quoteId, net) {
       const now = Math.floor(Date.now() / 1000);
       for (const f of swapFillsById.values()) {
@@ -7700,6 +7693,9 @@
           type: 'ORDER_RESERVE',
           from: activePersona.pk,
           orderId: order.id,
+          expectedAmountI0: order.amountI0.toString(),
+          expectedBtcSats: order.btcSats.toString(),
+          expectedBtcAddress: order.btcAddress,
           powNonce,
           nonce,
           fee: feeForNonce(activePersona.pk, nonce),
@@ -8430,25 +8426,46 @@
         const spvNet = activeSpvNetwork();
         const curBtcH = activeBtcHeight();
         const confirmedOrders = s.sellOrders ? [...s.sellOrders.values()] : [];
-        const pendingCreates = [];
-        for (const entry of pendingBySlot.values()) {
-          if (entry?.tx?.type === 'ORDER_SELL_I0') {
-            const oid = E.computeSellOrderId(s.chainId, entry.tx.from, entry.tx.nonce);
-            if (!s.sellOrders?.has(oid)) pendingCreates.push({ tx: entry.tx, orderId: oid });
-          }
-        }
-        spvOrdersCntEl.textContent = `${confirmedOrders.length} LIVE${pendingCreates.length ? ` · ${pendingCreates.length} PEND` : ''}`;
+        const pendingOrders = projectedState?.sellOrders
+          ? [...projectedState.sellOrders.values()].filter((o) => !s.sellOrders?.has(o.id))
+          : [];
+        spvOrdersCntEl.textContent = `${confirmedOrders.length} LIVE${pendingOrders.length ? ` · ${pendingOrders.length} PEND` : ''}`;
+        const buildSpvOrderCard = (order, { pending, statusTag, btnRow, extraNodes = [] }) => {
+          const sellerName = PERSONAS.find((p) => p.pk === order.seller)?.name.split(' ')[0] ?? shortId(order.seller);
+          const rateSatsPerI0 = order.amountI0 > 0n ? (order.btcSats * UNIT) / order.amountI0 : 0n;
+          const card = el('div', {
+            class: 'field',
+            style: 'display:flex;flex-direction:column;gap:6px',
+            ...(pending ? { 'data-spv-pending-order-id': order.id } : { 'data-spv-order-id': order.id }),
+          },
+            el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap', class: 'num' },
+              el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' },
+                el('strong', { class: 'ok' }, `${fmtI0(order.amountI0)} I0`),
+                el('span', { class: 'mut' }, 'for'),
+                el('strong', { class: 'cyan' }, `${Number(order.btcSats).toLocaleString()} sats`),
+                el('span', { class: 'dim' }, `(@ ${Number(rateSatsPerI0).toLocaleString()} sats/I0)`),
+              ),
+              statusTag,
+            ),
+            el('div', { class: 'dim num', style: 'font-size:10.5px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap' },
+              el('span', null, `Seller: ${sellerName} · BTC Payout: ${shortId(order.btcAddress)}`),
+              el('span', null, `Order ${shortId(order.id)}`),
+            ),
+          );
+          for (const node of extraNodes) card.appendChild(node);
+          if (btnRow.childNodes.length) card.appendChild(btnRow);
+          return card;
+        };
         const cards = [];
         for (const o of confirmedOrders) {
-          const sellerName = PERSONAS.find((p) => p.pk === o.seller)?.name.split(' ')[0] ?? shortId(o.seller);
-          const rateSatsPerI0 = o.amountI0 > 0n ? (o.btcSats * UNIT) / o.amountI0 : 0n;
+          const projO = projectedState?.sellOrders?.get(o.id) || null;
           const isMine = o.seller === activePersona.pk;
           const locked = isSpvOrderLocked(o, curBtcH);
           const reservedByMe = Boolean(o.reservedBy === activePersona.pk && o.reservationId);
           const payWindowSafe = reservedByMe && isSpvPayWindowSafe(o, curBtcH);
           const graceEnd = spvOrderGraceEndHeight(o);
-          const pendRes = hasPendingSpvReserve(o.id);
-          const pendClaim = hasPendingSpvClaim(o.id);
+          const pendResBy = (projO && projO.reservationId && projO.reservationId !== o.reservationId) ? projO.reservedBy : null;
+          const pendClaim = Boolean(projectedState && !projO && hasPendingSpvClaim(o.id));
           const watch = getSpvWatchState(o);
           const paidRec = reservedByMe ? getPersistedSpvPaidRecord(o) : null;
           const knownPayTxid = paidRec?.txid || watch?.txid || null;
@@ -8458,27 +8475,14 @@
               ? el('span', { class: 'tag cyan' }, knownPayTxid ? `PAYMENT SENT (${shortId(knownPayTxid)})` : payWindowSafe ? `RESERVED BY YOU (PAY BEFORE BTC #${o.reserveExpiryBtcHeight - SPV_UI_PAY_SAFETY_MARGIN + 1})` : `TOO CLOSE / EXPIRED (GRACE #${graceEnd})`)
               : locked
                 ? el('span', { class: 'tag warn' }, `RESERVED BY ${shortId(o.reservedBy)} (UNTIL #${graceEnd})`)
-                : pendRes
-                  ? el('span', { class: 'tag warn' }, 'RESERVE QUEUED (1 BLK)')
-                  : el('span', { class: 'tag ok' }, 'OPEN · 0-I0 READY');
-
-          const card = el('div', { class: 'field', style: 'display:flex;flex-direction:column;gap:6px', 'data-spv-order-id': o.id },
-            el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap', class: 'num' },
-              el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' },
-                el('strong', { class: 'ok' }, `${fmtI0(o.amountI0)} I0`),
-                el('span', { class: 'mut' }, 'for'),
-                el('strong', { class: 'cyan' }, `${Number(o.btcSats).toLocaleString()} sats`),
-                el('span', { class: 'dim' }, `(@ ${Number(rateSatsPerI0).toLocaleString()} sats/I0)`),
-              ),
-              statusTag,
-            ),
-            el('div', { class: 'dim num', style: 'font-size:10.5px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap' },
-              el('span', null, `Seller: ${sellerName} · BTC Payout: ${shortId(o.btcAddress)}`),
-              el('span', null, `Order ${shortId(o.id)}`),
-            ),
-          );
+                : pendResBy === activePersona.pk
+                  ? el('span', { class: 'tag cyan' }, 'RESERVED BY YOU (1 BLK)')
+                  : pendResBy
+                    ? el('span', { class: 'tag warn' }, `RESERVE QUEUED (${shortId(pendResBy)})`)
+                    : el('span', { class: 'tag ok' }, 'OPEN · 0-I0 READY');
 
           const btnRow = el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center' });
+          const extraNodes = [];
           if (isMine) {
             if (!locked) {
               btnRow.appendChild(el('button', {
@@ -8524,72 +8528,49 @@
                 },
               }, 'CHECK PAYMENT & CLAIM I0'));
             }
-            card.appendChild(el('div', { class: 'dim num', style: 'font-size:10px' }, `OP_RETURN tag: ${E.bytesToHex(E.encodeSpvOpReturnScript(o.reservationId))} · auto-claims in 0 clicks after ${PARAMS.spvConfirmations} BTC conf`));
-          } else if (!locked && !pendRes) {
+            extraNodes.push(el('div', { class: 'dim num', style: 'font-size:10px' }, `OP_RETURN tag: ${E.bytesToHex(E.encodeSpvOpReturnScript(o.reservationId))} · auto-claims in 0 clicks after ${PARAMS.spvConfirmations} BTC conf`));
+          } else if (!locked && !pendResBy) {
             btnRow.appendChild(el('button', {
               class: 'btn-pri ok-f',
               style: 'height:26px;font-size:10.5px',
               disabled: spvActionInFlight,
               onclick: () => reserveSpvSellOrder(o),
             }, `1. RESERVE ${fmtI0(o.amountI0)} I0 (0 I0 NEEDED)`));
-          } else if (pendRes) {
+          } else if (pendResBy) {
             btnRow.appendChild(el('span', { class: 'warn num', style: 'font-size:10.5px' }, 'Reservation queued — waiting for 1 EyeZero block to unlock BTC payment...'));
           }
 
-          if (btnRow.childNodes.length) card.appendChild(btnRow);
           if (watch?.msg) {
-            card.appendChild(el('div', { class: `${watch.status === 'claimed' ? 'ok' : 'cyan'} num`, style: 'font-size:10.5px' }, watch.msg));
+            extraNodes.push(el('div', { class: `${watch.status === 'claimed' ? 'ok' : 'cyan'} num`, style: 'font-size:10.5px' }, watch.msg));
           }
-          cards.push(card);
+          cards.push(buildSpvOrderCard(o, { pending: false, statusTag, btnRow, extraNodes }));
         }
-        for (const pc of pendingCreates) {
-          const projOrder = projectedState?.sellOrders?.get(pc.orderId) || null;
-          if (!projOrder) continue;
-          const pAmountI0 = BigInt(pc.tx.amountI0);
-          const pBtcSats = BigInt(pc.tx.btcSats);
-          const pRate = pAmountI0 > 0n ? (pBtcSats * UNIT) / pAmountI0 : 0n;
-          const pSellerName = PERSONAS.find((p) => p.pk === pc.tx.from)?.name.split(' ')[0] ?? shortId(pc.tx.from);
-          const pIsMine = pc.tx.from === activePersona.pk;
-          const pReservedByMe = projOrder.reservedBy === activePersona.pk;
-          const pPendRes = hasPendingSpvReserve(pc.orderId);
+        for (const projOrder of pendingOrders) {
+          const pIsMine = projOrder.seller === activePersona.pk;
+          const pReservedBy = projOrder.reservedBy || null;
+          const pReservedByMe = pReservedBy === activePersona.pk;
           const pStatusTag = pReservedByMe
             ? el('span', { class: 'tag cyan' }, 'RESERVED BY YOU (SAME BLK)')
-            : projOrder.reservedBy
-              ? el('span', { class: 'tag warn' }, `RESERVE QUEUED (${shortId(projOrder.reservedBy)})`)
+            : pReservedBy
+              ? el('span', { class: 'tag warn' }, `RESERVE QUEUED (${shortId(pReservedBy)})`)
               : el('span', { class: 'tag warn' }, 'PENDING · SAME-BLK RESERVE READY');
 
-          const pCard = el('div', { class: 'field', style: 'display:flex;flex-direction:column;gap:6px', 'data-spv-pending-order-id': pc.orderId },
-            el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap', class: 'num' },
-              el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap' },
-                el('strong', { class: 'ok' }, `${fmtI0(pAmountI0)} I0`),
-                el('span', { class: 'mut' }, 'for'),
-                el('strong', { class: 'cyan' }, `${Number(pBtcSats).toLocaleString()} sats`),
-                el('span', { class: 'dim' }, `(@ ${Number(pRate).toLocaleString()} sats/I0)`),
-              ),
-              pStatusTag,
-            ),
-            el('div', { class: 'dim num', style: 'font-size:10.5px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap' },
-              el('span', null, `Seller: ${pSellerName} · BTC Payout: ${shortId(pc.tx.btcAddress)}`),
-              el('span', null, `Order ${shortId(pc.orderId)}`),
-            ),
-          );
           const pBtnRow = el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center' });
           if (pIsMine) {
-            pBtnRow.appendChild(el('span', { class: 'dim num', style: 'font-size:10.5px' }, projOrder.reservedBy ? 'Confirming with buyer reservation in the same EyeZero block.' : 'Waiting for 1 EyeZero block — buyers can already queue a same-block reservation!'));
+            pBtnRow.appendChild(el('span', { class: 'dim num', style: 'font-size:10.5px' }, pReservedBy ? 'Confirming with buyer reservation in the same EyeZero block.' : 'Waiting for 1 EyeZero block — buyers can already queue a same-block reservation!'));
           } else if (pReservedByMe) {
             pBtnRow.appendChild(el('span', { class: 'cyan num', style: 'font-size:10.5px' }, 'Your reservation lands in the same EyeZero block as this sell order — 2. PAY unlocks once confirmed!'));
-          } else if (!projOrder.reservedBy && !pPendRes) {
+          } else if (!pReservedBy) {
             pBtnRow.appendChild(el('button', {
               class: 'btn-pri ok-f',
               style: 'height:26px;font-size:10.5px',
               disabled: spvActionInFlight,
-              onclick: () => reserveSpvSellOrder({ id: pc.orderId, amountI0: pAmountI0, btcSats: pBtcSats }),
-            }, `1. RESERVE ${fmtI0(pAmountI0)} I0 NOW (SAME BLK · 0 I0)`));
-          } else if (pPendRes) {
+              onclick: () => reserveSpvSellOrder(projOrder),
+            }, `1. RESERVE ${fmtI0(projOrder.amountI0)} I0 NOW (SAME BLK · 0 I0)`));
+          } else {
             pBtnRow.appendChild(el('span', { class: 'warn num', style: 'font-size:10.5px' }, 'Reservation queued for same EyeZero block...'));
           }
-          if (pBtnRow.childNodes.length) pCard.appendChild(pBtnRow);
-          cards.push(pCard);
+          cards.push(buildSpvOrderCard(projOrder, { pending: true, statusTag: pStatusTag, btnRow: pBtnRow }));
         }
         spvOrdersListEl.replaceChildren(...(cards.length
           ? cards

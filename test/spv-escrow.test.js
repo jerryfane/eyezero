@@ -218,6 +218,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: buyer.pk,
       orderId: order.id,
+      expectedAmountI0: order.amountI0.toString(),
+      expectedBtcSats: order.btcSats.toString(),
+      expectedBtcAddress: order.btcAddress,
       powNonce,
       nonce: 1,
       fee: '0',
@@ -381,6 +384,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: seller.pk,
       orderId: order1Id,
+      expectedAmountI0: (10n * UNIT).toString(),
+      expectedBtcSats: '10000',
+      expectedBtcAddress: sellerBtc.address,
       powNonce: selfPow,
       nonce: 3,
       fee: '0',
@@ -396,6 +402,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: buyer1.pk,
       orderId: order1Id,
+      expectedAmountI0: (10n * UNIT).toString(),
+      expectedBtcSats: '10000',
+      expectedBtcAddress: sellerBtc.address,
       powNonce: badPowNonce,
       nonce: 1,
       fee: '0',
@@ -408,6 +417,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: buyer1.pk,
       orderId: order1Id,
+      expectedAmountI0: (10n * UNIT).toString(),
+      expectedBtcSats: '10000',
+      expectedBtcAddress: sellerBtc.address,
       powNonce: pow1,
       nonce: 1,
       fee: '0',
@@ -424,6 +436,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: buyer1.pk,
       orderId: order2Id,
+      expectedAmountI0: (10n * UNIT).toString(),
+      expectedBtcSats: '10000',
+      expectedBtcAddress: sellerBtc.address,
       powNonce: pow1b,
       nonce: 2,
       fee: '0',
@@ -667,6 +682,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
       type: 'ORDER_RESERVE',
       from: buyer2.pk,
       orderId: order3Id,
+      expectedAmountI0: (5n * UNIT).toString(),
+      expectedBtcSats: '5000',
+      expectedBtcAddress: sellerBtc.address,
       powNonce: pow2,
       nonce: 1,
       fee: '0',
@@ -683,6 +701,83 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
     assert.throws(() => mineBlock(state, miner.pk, [cancelOrder3], 235, hashMap, secParams), /actively reserved/i);
     ({ state } = mineBlock(state, miner.pk, [cancelOrder3], 236, hashMap, secParams));
     assert.equal(state.sellOrders.has(order3Id), false);
+
+    // 10. Same-block RBF sell replacement with modified economic terms MUST reject the buyer's prior ORDER_RESERVE,
+    //     while a benign fee-only RBF bump with identical terms MUST still accept it!
+    const order4Id = E.computeSellOrderId(state.chainId, seller.pk, 6);
+    const sellOrig = E.signTx(state.chainId, {
+      type: 'ORDER_SELL_I0',
+      from: seller.pk,
+      amountI0: (4n * UNIT).toString(),
+      btcSats: '1000',
+      btcAddress: sellerBtc.address,
+      nonce: 6,
+      fee: '10',
+    }, seller.sk);
+    const sellRepriced = E.signTx(state.chainId, {
+      type: 'ORDER_SELL_I0',
+      from: seller.pk,
+      amountI0: (4n * UNIT).toString(),
+      btcSats: '9000',
+      btcAddress: sellerBtc.address,
+      nonce: 6,
+      fee: '50',
+    }, seller.sk);
+    const sellOtherAmt = E.signTx(state.chainId, {
+      type: 'ORDER_SELL_I0',
+      from: seller.pk,
+      amountI0: (2n * UNIT).toString(),
+      btcSats: '1000',
+      btcAddress: sellerBtc.address,
+      nonce: 6,
+      fee: '50',
+    }, seller.sk);
+    const sellOtherAddr = E.signTx(state.chainId, {
+      type: 'ORDER_SELL_I0',
+      from: seller.pk,
+      amountI0: (4n * UNIT).toString(),
+      btcSats: '1000',
+      btcAddress: buyerBtc.address,
+      nonce: 6,
+      fee: '50',
+    }, seller.sk);
+    const sellFeeBumpOnly = E.signTx(state.chainId, {
+      type: 'ORDER_SELL_I0',
+      from: seller.pk,
+      amountI0: (4n * UNIT).toString(),
+      btcSats: '1000',
+      btcAddress: sellerBtc.address,
+      nonce: 6,
+      fee: '50',
+    }, seller.sk);
+    const pow4 = E.grindReservePowNonce(state.chainId, buyer2.pk, 2, order4Id, secParams.spvReservePowBits);
+    const res4OrigTerms = E.signTx(state.chainId, {
+      type: 'ORDER_RESERVE',
+      from: buyer2.pk,
+      orderId: order4Id,
+      expectedAmountI0: (4n * UNIT).toString(),
+      expectedBtcSats: '1000',
+      expectedBtcAddress: sellerBtc.address,
+      powNonce: pow4,
+      nonce: 2,
+      fee: '0',
+    }, buyer2.sk);
+    // Preview/miner selection drops buyer2's reservation when seller replaces 1,000 sats -> 9,000 sats
+    const rbfPrev = E.previewPending(state, [sellOrig, res4OrigTerms, sellRepriced], 236, secParams);
+    assert.deepEqual(rbfPrev.accepted.map((t) => t.type), ['ORDER_SELL_I0']);
+    assert.equal(rbfPrev.projectedState.sellOrders.get(order4Id)?.btcSats, 9000n);
+    assert.equal(rbfPrev.projectedState.sellOrders.get(order4Id)?.reservedBy, null);
+    // Direct applyBlock rejects mismatched price, amount, or payout address
+    assert.throws(() => mineBlock(state, miner.pk, [sellRepriced, res4OrigTerms], 237, hashMap, secParams), /terms mismatch/i);
+    assert.throws(() => mineBlock(state, miner.pk, [sellOtherAmt, res4OrigTerms], 237, hashMap, secParams), /terms mismatch/i);
+    assert.throws(() => mineBlock(state, miner.pk, [sellOtherAddr, res4OrigTerms], 237, hashMap, secParams), /terms mismatch/i);
+    // Benign fee-only RBF bump keeping exact economic terms still settles together in 1 EyeZero block
+    const feeBumpPrev = E.previewPending(state, [sellOrig, res4OrigTerms, sellFeeBumpOnly], 236, secParams);
+    assert.deepEqual(feeBumpPrev.accepted.map((t) => t.type), ['ORDER_SELL_I0', 'ORDER_RESERVE']);
+    assert.equal(feeBumpPrev.projectedState.sellOrders.get(order4Id)?.reservedBy, buyer2.pk);
+    ({ state } = mineBlock(state, miner.pk, [sellFeeBumpOnly, res4OrigTerms], 237, hashMap, secParams));
+    assert.equal(state.sellOrders.get(order4Id)?.reservedBy, buyer2.pk);
+    assert.equal(state.sellOrders.get(order4Id)?.btcSats, 1000n);
   });
 
   it('verifies pure-JS RIPEMD-160 vectors, P2SH-P2WPKH derivation, and BIP-174 buildUnsignedPsbtBase64', () => {
@@ -855,6 +950,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
               type: 'ORDER_RESERVE',
               from: buyer.pk,
               orderId: target.id,
+              expectedAmountI0: target.amountI0.toString(),
+              expectedBtcSats: target.btcSats.toString(),
+              expectedBtcAddress: target.btcAddress,
               powNonce,
               nonce,
               fee: '0',

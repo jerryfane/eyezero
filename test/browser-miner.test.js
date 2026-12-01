@@ -3162,12 +3162,12 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
   it('adopts newest Entmoot tip hints past old genesis history, re-ingests pending txs after tip advance, and computes confirmed-only spendable sell balance', async () => {
     const uiHtml = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
 
-    // 1. Exercise real production getConfirmedSpendableBalance extracted from ui/index.html
-    const fnStart = uiHtml.indexOf('    function getConfirmedSpendableBalance(');
+    // 1. Exercise real production getConfirmedSpendableTokenBalance extracted from ui/index.html
+    const fnStart = uiHtml.indexOf('    function getConfirmedSpendableTokenBalance(');
     const fnEnd = uiHtml.indexOf('    function renderQuotes(', fnStart);
-    assert(fnStart > 0 && fnEnd > fnStart, 'Could not locate getConfirmedSpendableBalance in ui/index.html');
+    assert(fnStart > 0 && fnEnd > fnStart, 'Could not locate getConfirmedSpendableTokenBalance in ui/index.html');
     const balCtx = { E, BigInt, PARAMS: E.V1_SIGNET_PARAMS };
-    runInNewContext(uiHtml.slice(fnStart, fnEnd) + '\n;this.fn = getConfirmedSpendableBalance;', balCtx);
+    runInNewContext(uiHtml.slice(fnStart, fnEnd) + '\n;this.fn = getConfirmedSpendableTokenBalance;', balCtx);
 
     const genesisId = `${'88'.repeat(32)}i0`;
     const userSk = '13'.repeat(32);
@@ -3191,7 +3191,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const proj = E.previewPending(s1, [buyTx], 333266, fastParams);
     assert(E.getBalance(proj.projectedState, userPk, eye0Id) > 0n, 'Projected state shows pending bought EYE0');
     assert.equal(balCtx.fn(s1, proj.accepted, userPk, eye0Id), 0n, 'Unconfirmed BUY outputs must NOT count as sellable token balance');
-    assert.equal(balCtx.fn(s1, proj.accepted, userPk, 0), 970n * E.UNIT, 'Confirmed spendable I0 must reflect 30 I0 pending buy debit');
+    assert.equal(E.getBalance(proj.projectedState, userPk, 0), 970n * E.UNIT, 'Projected BUY I0 must reflect 30 I0 pending buy debit');
 
     // 2. Exercise real production Entmoot tip-hint queue + connectEntmoot + recentEntmootTxs re-ingestion against 21 stale v1 hints + v2 Block #1/#2!
     const hintStart = uiHtml.indexOf('    const MAX_PENDING_HINTS =');
@@ -3224,7 +3224,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       PARAMS: E.V1_SIGNET_PARAMS,
       userSettings: { customEntmootAddr: '' },
       MAX_MEMPOOL_SLOTS: 64,
-      MAX_SEEN_SIGS: 256,
+      MAX_VERIFIED_SIGS: 256,
       genesisIdPinned: genesisId,
       ordState: s0,
       ordBootState: s0,
@@ -3244,8 +3244,11 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       hintDrainPromise: null,
       tipHintDecisions: new Map(),
       pendingBySlot: new Map(),
-      seenTxSigs: new Set(),
       verifiedSigs: new Set(),
+      $: () => null,
+      isInEmbeddedFrame: () => false,
+      storageScopeNet: () => 'signet',
+      isSwapFillMessage: (raw) => Boolean(raw && typeof raw === 'object' && (raw.kind === 'SWAP_FILL' || typeof raw.quoteId === 'string')),
       setTipHintDecision: (id, d) => entCtx.tipHintDecisions.set(id, d),
       activeState: () => entCtx.ordState,
       invalidateProjection: () => {},
@@ -3292,5 +3295,244 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(entCtx.__ent.pendingBySlot.size, 1, 'Pending BUY tx received before BLK #2 adopted must auto-reingest once BLK #2 adopts');
     assert.equal([...entCtx.__ent.pendingBySlot.values()][0].tx.sig, buyTx.sig);
     assert(uiHtml.includes('id="bal-pend-sub"'), 'Sidebar balance pod must include non-truncating pending delta subline');
+  });
+
+  it('persists Entmoot transport keys per tab slot, recovers from Bitcoin reorgs, preserves live cold-sync tips, and re-ingests txs after fork rollback', async () => {
+    const uiHtml = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+    const hintStart = uiHtml.indexOf('    const MAX_PENDING_HINTS =');
+    const hintLineEnd = uiHtml.indexOf('\n', hintStart);
+    const admStart = uiHtml.indexOf('    function validatePendingTxAdmission(');
+    const admEnd = uiHtml.indexOf('    async function broadcastTx(', admStart);
+    const entStart = uiHtml.indexOf('    function enqueueTipHint(');
+    const entEnd = uiHtml.indexOf('    async function syncFromOrd()', entStart);
+    assert(hintStart > 0 && admStart > 0 && entStart > 0 && entEnd > entStart);
+    const snippet = [
+      uiHtml.slice(hintStart, hintLineEnd),
+      uiHtml.slice(admStart, admEnd),
+      uiHtml.slice(entStart, entEnd),
+      'this.__ent = { connectEntmoot, drainHintQueue, enqueueTipHint, handleIncomingTipHint, flushPreSyncEntmootBuffers, pruneConfirmedMempool, reingestRecentEntmootTxs, recordRecentEntmootTx, ingestPendingTx, releaseEntmootSlotLease, pendingBySlot, getOrdState: () => ordState, setOrdState: (s, blocks, tipId) => { ordState = s; ordVerifiedBlocks = blocks; ordTipId = tipId; }, getNetPill: () => netPillState };',
+    ].join('\n');
+
+    function makeStorage() {
+      const m = new Map();
+      return {
+        getItem: (k) => (m.has(k) ? m.get(k) : null),
+        setItem: (k, v) => { m.set(k, String(v)); },
+        removeItem: (k) => { m.delete(k); },
+        _map: m,
+      };
+    }
+
+    function makeLocks() {
+      const held = new Set();
+      return {
+        held,
+        request(name, opts, cb) {
+          if (opts?.ifAvailable && held.has(name)) {
+            return Promise.resolve(cb(null));
+          }
+          held.add(name);
+          return Promise.resolve(cb({ name })).finally(() => held.delete(name));
+        },
+      };
+    }
+
+    function bootEntmootVm({ localStorage, sessionStorage, locks, joinImpl, replayImpl, ordState = null, ordTipId = null, ordVerifiedBlocks = [], genesisIdPinned = null, embedded = false }) {
+      const netPillState = { cls: '', text: '', title: '' };
+      const pillDom = { title: '' };
+      const ctx = {
+        E, BigInt, Number, String, Boolean, JSON, Map, Set, Array, Date, Promise, Error, Math,
+        Uint8Array, RegExp, crypto: globalThis.crypto, console, setInterval: () => 0,
+        BOOT: { network: 'signet', entmootConfigPath: '/cfg.json' },
+        DEMO_MODE: false,
+        PARAMS: E.V1_SIGNET_PARAMS,
+        userSettings: { customEntmootAddr: '' },
+        MAX_MEMPOOL_SLOTS: 64,
+        MAX_VERIFIED_SIGS: 256,
+        genesisIdPinned,
+        ordState,
+        ordBootState: ordState,
+        ordVerifiedBlocks,
+        ordOhlcByToken: new Map(),
+        ordLaunchHeightByToken: new Map(),
+        ordGenesisBtcHeight: 333171,
+        ordConfirmationVerified: true,
+        ordGenesisConfirmationVerified: true,
+        verifiedGenesisDoc: null,
+        ordTipId,
+        ordBtcHeight: 333266,
+        simActive: false,
+        entmootNet: null,
+        queuedHintIds: new Set(),
+        retryHints: new Map(),
+        hintDrainPromise: null,
+        tipHintDecisions: new Map(),
+        pendingBySlot: new Map(),
+        verifiedSigs: new Set(),
+        $: (id) => (id === 'net-pill' ? pillDom : null),
+        isInEmbeddedFrame: () => embedded,
+        storageScopeNet: () => 'signet',
+        isSwapFillMessage: (raw) => Boolean(raw && typeof raw === 'object' && (raw.kind === 'SWAP_FILL' || typeof raw.quoteId === 'string')),
+        setTipHintDecision: (id, d) => ctx.tipHintDecisions.set(id, d),
+        activeState: () => ctx.ordState,
+        invalidateProjection: () => {},
+        updateSyncPill: () => {},
+        renderAll: () => {},
+        scheduleRender: () => {},
+        setPill: (_id, cls, text) => { netPillState.cls = cls; netPillState.text = text; },
+        showMsg: () => {},
+        shortId: (s) => String(s || '').slice(0, 8),
+        ingestSwapMessage: () => false,
+        fetchJson: async () => ({
+          addr: '/ip4/127.0.0.1/udp/47004/webrtc-direct/certhash/uX/p2p/12D3KooW',
+          groupId: 'Qo1HhZj/y951D3YkYY+Dc9CMtWc+2ohxkHXHMCe01ac=',
+          invite: { max_uses: 64 },
+        }),
+        entmootJoin: joinImpl,
+        replayVerifiedChainFromOrd: replayImpl || (async () => { throw new Error('unused'); }),
+        netPillState,
+        pillDom,
+      };
+      ctx.globalThis = { localStorage, sessionStorage, navigator: locks ? { locks } : {} };
+      runInNewContext(snippet, ctx);
+      return ctx;
+    }
+
+    // 1. Persistent multi-tab Entmoot transport keypair:
+    //    - Tab 1 gets slot 0 and persists keyA in localStorage.
+    //    - Tab 2 (while Tab 1 is still open holding slot 0 lock) gets slot 1 with a distinct keyB (no BroadcastChannel kick!).
+    //    - Reloading Tab 1 (lock released on unload) reuses exact keyA from slot 0 (0 extra invite uses!).
+    //    - Explicit roster ban/removal rotates keyA once and retries; generic unauthorized keeps existing member key intact.
+    const sharedLocal = makeStorage();
+    const sharedLocks = makeLocks();
+    const seenJoinKeys = [];
+    const okJoin = async ({ key }) => {
+      seenJoinKeys.push(E.bytesToHex(key));
+      return { connected: true, on: () => {}, history: async () => [], close: () => {} };
+    };
+    const tab1 = bootEntmootVm({ localStorage: sharedLocal, sessionStorage: makeStorage(), locks: sharedLocks, joinImpl: okJoin });
+    assert.equal((await tab1.__ent.connectEntmoot()).ok, true);
+    const keyTab1 = seenJoinKeys[0];
+    assert.equal(keyTab1.length, 64);
+
+    const tab2 = bootEntmootVm({ localStorage: sharedLocal, sessionStorage: makeStorage(), locks: sharedLocks, joinImpl: okJoin });
+    assert.equal((await tab2.__ent.connectEntmoot()).ok, true);
+    const keyTab2 = seenJoinKeys[1];
+    assert.notEqual(keyTab2, keyTab1, 'Second concurrent tab must acquire a distinct slot key so tabs never kick each other');
+
+    // Simulate Tab 1 reload: unload releases slot 0 lock, fresh page re-acquires slot 0 and reuses exact keyTab1!
+    tab1.__ent.releaseEntmootSlotLease();
+    const tab1Reload = bootEntmootVm({ localStorage: sharedLocal, sessionStorage: makeStorage(), locks: sharedLocks, joinImpl: okJoin });
+    assert.equal((await tab1Reload.__ent.connectEntmoot()).ok, true);
+    assert.equal(seenJoinKeys[2], keyTab1, 'Reloaded tab must reuse the exact persisted slot-0 Entmoot key (0 extra invite uses)');
+
+    // Generic unauthorized (e.g. spent invite) must NOT overwrite an already-persisted member key
+    tab1Reload.__ent.releaseEntmootSlotLease();
+    const unauthTab = bootEntmootVm({
+      localStorage: sharedLocal,
+      sessionStorage: makeStorage(),
+      locks: sharedLocks,
+      joinImpl: async () => { throw new Error('/entmoot/membership/1: unauthorized'); },
+    });
+    const unauthRes = await unauthTab.__ent.connectEntmoot();
+    assert.equal(unauthRes.ok, false);
+    assert.equal(unauthTab.pillDom.title, '/entmoot/membership/1: unauthorized');
+    assert.equal(sharedLocal.getItem('eyezero:v1:net:signet:entmootKey:Qo1HhZjy951D3YkY:0'), keyTab1, 'Generic unauthorized must preserve existing member key');
+
+    // Explicit roster removal/ban rotates the slot key once and retries cleanly
+    unauthTab.__ent.releaseEntmootSlotLease();
+    const rotatedKeys = [];
+    const banTab = bootEntmootVm({
+      localStorage: sharedLocal,
+      sessionStorage: makeStorage(),
+      locks: sharedLocks,
+      joinImpl: async ({ key }) => {
+        const hex = E.bytesToHex(key);
+        rotatedKeys.push(hex);
+        if (rotatedKeys.length === 1) throw new Error('no longer a member of this group');
+        return { connected: true, on: () => {}, history: async () => [], close: () => {} };
+      },
+    });
+    assert.equal((await banTab.__ent.connectEntmoot()).ok, true);
+    assert.equal(rotatedKeys.length, 2);
+    assert.equal(rotatedKeys[0], keyTab1);
+    assert.notEqual(rotatedKeys[1], keyTab1, 'Explicit removal must rotate slot key once and reconnect');
+    assert.equal(sharedLocal.getItem('eyezero:v1:net:signet:entmootKey:Qo1HhZjy951D3YkY:0'), rotatedKeys[1]);
+    banTab.__ent.releaseEntmootSlotLease();
+    tab2.__ent.releaseEntmootSlotLease();
+
+    // 2. Bitcoin reorg recovery + fork rollback mempool re-ingestion:
+    const genesisId = `${'88'.repeat(32)}i0`;
+    const userSk = '13'.repeat(32);
+    const userPk = E.getPublicKeyHex(userSk);
+    const fastParams = { ...E.V1_SIGNET_PARAMS, initialTargetBits: 4 };
+    const s0 = E.createGenesisState(genesisId, fastParams, 333171);
+    const btcHash = '00'.repeat(32);
+    const blk1Id = `0000${'11'.repeat(30)}i0`;
+    const btcCtx1 = { btcHeight: 333265, inscriptionNumber: 1, getBlockHash: () => btcHash };
+    const blk1 = E.buildCandidateBlock(s0, { id: blk1Id, miner: userPk, btcRef: { h: 333264, hash: btcHash }, txs: [], grindWork: true }, btcCtx1, fastParams).block;
+    const s1 = E.applyBlock(s0, blk1, btcCtx1, fastParams);
+    const eye0Id = [...s1.tokens.keys()][0];
+    const buyTx = E.signTx(s1.chainId, {
+      type: 'BUY', from: userPk, tokenId: eye0Id,
+      i0In: (10n * E.UNIT).toString(), minTokOut: '0', nonce: 1, fee: '0',
+    }, userSk);
+    const blk2Id = `0000${'22'.repeat(30)}i0`;
+    const btcCtx2 = { btcHeight: 333266, inscriptionNumber: 2, getBlockHash: () => btcHash };
+    const blk2 = E.buildCandidateBlock(s1, { id: blk2Id, miner: userPk, btcRef: { h: 333265, hash: btcHash }, txs: [buyTx], grindWork: true }, btcCtx2, fastParams).block;
+    const s2 = E.applyBlock(s1, blk2, btcCtx2, fastParams);
+
+    // Incumbent is BLK #2 (which confirmed buyTx), then Bitcoin reorgs and orphans BLK #2 while BLK #1 stays valid!
+    const reorgVm = bootEntmootVm({
+      localStorage: makeStorage(),
+      sessionStorage: makeStorage(),
+      locks: null,
+      joinImpl: okJoin,
+      genesisIdPinned: genesisId,
+      ordState: s1,
+      ordTipId: blk1Id,
+      ordVerifiedBlocks: [{ block: { ...blk1, id: blk1Id } }],
+      replayImpl: async (_g, tipId) => {
+        if (tipId === blk1Id) {
+          return { state: s1, bootState: s0, blocks: [{ block: { ...blk1, id: blk1Id } }], ohlcMap: new Map(), launchMap: new Map(), genesisBtcHeight: 333171, confirmationVerified: true, genesisConfirmationVerified: true, tipOrder: { hostOrderResolved: true } };
+        }
+        throw new Error('Orphaned block proof invalid on active Bitcoin chain');
+      },
+    });
+    // Record & ingest buyTx at BLK #1, then advance to BLK #2 (pruning buyTx), then re-announce parent BLK #1 after BLK #2 orphans!
+    assert.equal(reorgVm.__ent.ingestPendingTx(buyTx), true);
+    reorgVm.__ent.setOrdState(s2, [{ block: { ...blk1, id: blk1Id } }, { block: { ...blk2, id: blk2Id } }], blk2Id);
+    reorgVm.__ent.pruneConfirmedMempool(s2);
+    assert.equal(reorgVm.__ent.pendingBySlot.size, 0, 'buyTx pruned once confirmed on BLK #2');
+    const decision = await reorgVm.__ent.enqueueTipHint(blk1Id);
+    assert.equal(decision, 'adopted', 'Parent announcement must recover from orphaned incumbent tip');
+    assert.equal(reorgVm.__ent.getOrdState().tipId, blk1Id, 'Must roll back to still-valid parent BLK #1');
+    assert.equal(reorgVm.__ent.pendingBySlot.size, 1, 'Pruned buyTx must re-ingest cleanly once fork rollback frees its nonce');
+    assert.equal([...reorgVm.__ent.pendingBySlot.values()][0].tx.sig, buyTx.sig);
+
+    // 3. Cold-sync bounded hint buffer must NEVER drop a newer live tip behind 32 history entries:
+    const coldReplayed = [];
+    const liveTipId = `0000${'99'.repeat(30)}i0`;
+    const histIds = Array.from({ length: 32 }, (_, i) => `0000${(i + 1).toString(16).padStart(60, 'b')}i0`);
+    const coldVm = bootEntmootVm({
+      localStorage: makeStorage(),
+      sessionStorage: makeStorage(),
+      locks: null,
+      joinImpl: okJoin,
+      genesisIdPinned: genesisId,
+      ordState: null,
+      ordTipId: null,
+      replayImpl: async (_g, tipId) => {
+        coldReplayed.push(tipId);
+        throw new Error('stop');
+      },
+    });
+    // Buffer 32 history entries first, then 1 live tip before Ord bootstrap finishes
+    for (const hid of histIds) coldVm.__ent.handleIncomingTipHint(hid, genesisId, { source: 'history' });
+    coldVm.__ent.handleIncomingTipHint(liveTipId, genesisId, { source: 'live' });
+    coldVm.__ent.setOrdState(s0, [], genesisId);
+    coldVm.__ent.flushPreSyncEntmootBuffers();
+    await coldVm.__ent.drainHintQueue();
+    assert.equal(coldReplayed[0], liveTipId, 'Live cold-sync tip arriving after 32 history entries must be retained and replayed FIRST');
   });
 });

@@ -390,7 +390,7 @@
     .field {
       background: var(--well); border: 1px solid var(--line-2); border-radius: var(--r-ctrl);
       padding: 8px 10px; box-shadow: inset 0 1px 2px rgba(0,0,0,0.55);
-      transition: border-color 0.1s ease;
+      transition: border-color 0.1s ease; min-width: 0;
     }
     .field:focus-within { border-color: var(--line-3); }
     .field-t { display: flex; justify-content: space-between; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-3); margin-bottom: 4px; gap: 6px; }
@@ -406,8 +406,10 @@
       font-size: 10.5px; color: var(--ink-2);
     }
     .pct-b:hover { border-color: var(--line-3); color: var(--ink-1); }
-    .kv-list { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; }
-    .kv { display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--ink-2); }
+    .kv-list { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; min-width: 0; }
+    .kv { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; color: var(--ink-2); min-width: 0; }
+    .kv > :first-child { flex: 0 1 auto; max-width: 48%; min-width: 0; overflow-wrap: break-word; }
+    .kv > :last-child { flex: 1 1 0%; min-width: 0; overflow-wrap: anywhere; word-break: break-word; text-align: right; }
     .kv strong { color: var(--ink-1); font-weight: 550; }
     .code-box {
       display: block; padding: 7px 9px; border-radius: var(--r-ctrl);
@@ -485,7 +487,7 @@
       .mob-top, .mobile-nav { display: flex; }
       .main { padding: 14px 12px 44px; }
       .page-band { height: auto; min-height: 52px; flex-wrap: wrap; }
-      .cols-3, .cols-2, .split-70-30, .split-62-38, .split-58-42, .split-swap { grid-template-columns: 1fr; }
+      .cols-3, .cols-2, .split-70-30, .split-62-38, .split-58-42, .split-swap { grid-template-columns: minmax(0, 1fr); }
       .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .kpi-c:nth-child(2) { border-right: none; }
       .kpi-c:nth-child(1), .kpi-c:nth-child(2) { border-bottom: 1px solid var(--line-1); }
@@ -877,7 +879,7 @@
                   <div class="art lg" id="launch-art-preview"></div>
                   <div class="dim" style="font-size:11.5px">On-chain SVG or custom inscription preview shown in Trenches.</div>
                 </div>
-                <div class="field num" id="launch-review-box" style="flex:1"></div>
+                <div class="field kv-list num" id="launch-review-box" style="flex:1"></div>
                 <button class="btn-pri full cyan-f" id="submit-launch" style="margin-top:auto">Sign &amp; Broadcast Launch</button>
               </div>
             </section>

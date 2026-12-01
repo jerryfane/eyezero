@@ -3753,14 +3753,19 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       }
       throw new Error(`Unterminated function ${name}`);
     };
+    const extractConst = (name) => {
+      const m = html.match(new RegExp(`const\\s+${name}\\s*=[^;]+;`));
+      assert.ok(m, `Missing const ${name} in ui/index.html`);
+      return m[0];
+    };
     const snippet = [
-      'const HTLC_MIN_SATS = 1_000n;',
-      'const SPV_UI_PAY_SAFETY_MARGIN = 2;',
-      'const SPV_MAX_PAY_INPUTS = 20;',
-      'const SIGNET_MIN_FUEL_CHANGE_SATS = 600n;',
-      'const MAX_MEMPOOL_SLOTS = 256;',
-      'const MAX_VERIFIED_SIGS = 1024;',
-      'const HEX64_RE = /^[0-9a-f]{64}$/;',
+      extractConst('HTLC_MIN_SATS'),
+      extractConst('SPV_UI_PAY_SAFETY_MARGIN'),
+      extractConst('SPV_MAX_PAY_INPUTS'),
+      extractConst('SIGNET_MIN_FUEL_CHANGE_SATS'),
+      extractConst('MAX_MEMPOOL_SLOTS'),
+      extractConst('MAX_VERIFIED_SIGS'),
+      extractConst('HEX64_RE'),
       'const spvOrderWatchState = new Map();',
       'const verifiedSigs = new Set();',
       'const fillDeliveryStatus = new Map();',
@@ -3773,6 +3778,8 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       'let lastDisplayedMarketMatch = null;',
       'function invalidateProjection() { projectionDirty = true; cachedProjection = null; }',
       'function computePreClearState(s, p) { return p; }',
+      'function recordRecentEntmootTx() {}',
+      'async function ensureBtcBlockHash() {}',
       extractFn('getProjected'),
       extractFn('nextNonceFor'),
       extractFn('feeForNonce'),
@@ -3782,19 +3789,21 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       extractFn('validatePendingTxAdmission'),
       extractFn('insertSlotWithEviction'),
       extractFn('commitPendingTx'),
+      extractFn('broadcastTx'),
       extractFn('isValidSegwitForNet'),
       extractFn('defaultSellerSpvBtcAddress'),
       extractFn('spvOrderGraceEndHeight'),
       extractFn('isSpvOrderLocked'),
       extractFn('isSpvPayWindowSafe'),
-      extractFn('hasPendingSpvClaim'),
+      extractFn('isSpvTermBoundReserveActive'),
+      extractFn('hasAcceptedPendingSpvClaim'),
       extractFn('selectUtxosForSpvPayment'),
       extractFn('matchSpvPaymentTxJson'),
       extractFn('findOpenTakerBuyFill'),
       extractFn('reserveSpvSellOrder'),
       extractFn('resolveMarketSwapQuote'),
       extractFn('renderSwapDesk'),
-      'globalThis.__spvUi = { getProjected, invalidateProjection, getSpvWatchState, setSpvWatchState, validatePendingTxAdmission, commitPendingTx, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, reserveSpvSellOrder, resolveMarketSwapQuote, renderSwapDesk };',
+      'globalThis.__spvUi = { getProjected, invalidateProjection, getSpvWatchState, setSpvWatchState, validatePendingTxAdmission, commitPendingTx, broadcastTx, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, isSpvTermBoundReserveActive, hasAcceptedPendingSpvClaim, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, reserveSpvSellOrder, resolveMarketSwapQuote, renderSwapDesk };',
     ].join('\n\n');
 
     const genesisId = `${'55'.repeat(32)}i0`;
@@ -3874,9 +3883,11 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     };
     const pendingBySlot = new Map();
     let curState = state;
+    let curBtcHeightVal = 333105;
+    let lastActionMsg = null;
     const activePersonaObj = { pk: buyerPk, sk: buyerSk };
     const ctx = {
-      E, BigInt, Number, String, Boolean, Map, Set, Array, Date, Math, Error, Object, JSON,
+      E, BigInt, Number, String, Boolean, Map, Set, Array, Date, Math, Error, Object, JSON, console,
       UNIT: E.UNIT,
       PARAMS: E.V1_SIGNET_PARAMS,
       PERSONAS: [],
@@ -3891,7 +3902,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       entmootNet: null,
       activeSpvNetwork: () => 'signet',
       activeState: () => curState,
-      activeBtcHeight: () => 333105,
+      activeBtcHeight: () => curBtcHeightVal,
       isSimulatedView: () => false,
       getKnownBtcHash: () => null,
       getPersistedSpvPaidRecord: () => null,
@@ -3906,16 +3917,10 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       parsePositiveIntRate: () => ({ ok: false, empty: true, error: '' }),
       getLiveQuotesForNet: () => ({ sellI0: [quote], buyI0: [] }),
       getLiveFillsForNet: () => [],
-      showMsg: () => {},
+      showMsg: (_id, text, cls) => { lastActionMsg = { text, cls }; },
       renderAll: () => {
-        const { projectedState } = ctx.__spvUi.getProjected();
-        ctx.__spvUi.renderSwapDesk(curState, projectedState);
-      },
-      broadcastTx: async (tx) => {
-        const adm = ctx.__spvUi.validatePendingTxAdmission(tx);
-        if (!adm.ok) throw new Error(adm.reason);
-        ctx.__spvUi.commitPendingTx(adm);
-        return false;
+        const { projectedState, accepted } = ctx.__spvUi.getProjected();
+        ctx.__spvUi.renderSwapDesk(curState, projectedState, accepted);
       },
     };
     ctx.globalThis = ctx;
@@ -4051,6 +4056,18 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(gapAdm.ok, true);
     ui.commitPendingTx(gapAdm);
 
+    // Pre-activation (< spvTermBoundReserveBtcHeight): pending card must NOT expose same-block Reserve button
+    curBtcHeightVal = E.V1_SIGNET_PARAMS.spvTermBoundReserveBtcHeight - 1;
+    ui.invalidateProjection();
+    ctx.renderAll();
+    const preActCards = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === sbOrderId);
+    assert.equal(preActCards.length, 1);
+    assert.equal(findNodes(preActCards[0], (n) => n.tag === 'button').length, 0, 'Pre-activation pending order must stay confirmed-only');
+    assert.match(collectText(preActCards[0]), /PENDING · WAIT 1 BLK/);
+
+    // Post-activation (>= spvTermBoundReserveBtcHeight): same-block term-bound Reserve is live
+    curBtcHeightVal = E.V1_SIGNET_PARAMS.spvTermBoundReserveBtcHeight;
+    ui.invalidateProjection();
     ctx.renderAll();
     assert.equal(getDom('swap-spv-orders-cnt').textContent, '0 LIVE · 1 PEND');
     const pendingCardBefore = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === sbOrderId);
@@ -4058,12 +4075,15 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const reserveBtnsBefore = findNodes(pendingCardBefore[0], (n) => n.tag === 'button' && collectText(n).includes('NOW (SAME BLK · 0 I0)'));
     assert.equal(reserveBtnsBefore.length, 1, 'Dropped/unexecutable reserve must NOT hide the pending Reserve button');
 
-    // Click the actual rendered Reserve button
+    // Click the actual rendered Reserve button (through real production broadcastTx!)
+    lastActionMsg = null;
     await reserveBtnsBefore[0].onclick();
+    assert.equal(lastActionMsg?.cls, 'ok-b', `First 0-I0 Reserve must succeed via production broadcastTx (got ${JSON.stringify(lastActionMsg)})`);
     const afterProj = ui.getProjected();
     const myReserves = [...pendingBySlot.values()].filter((e) => e.tx.type === 'ORDER_RESERVE' && e.tx.from === sameBlkBuyer.pk);
     assert.equal(myReserves.length, 1, 'Clicking Reserve must publish exactly one ORDER_RESERVE');
     assert.equal(myReserves[0].tx.orderId, sbOrderId);
+    assert.equal(myReserves[0].tx.fee, '0');
     assert.equal(myReserves[0].tx.expectedAmountI0, (10n * E.UNIT).toString());
     assert.equal(myReserves[0].tx.expectedBtcSats, '1000');
     assert.equal(myReserves[0].tx.expectedBtcAddress, fuelAddr);
@@ -4090,9 +4110,29 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const pendingCardRepriced = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === sbOrderId);
     assert.equal(pendingCardRepriced.length, 1);
     assert.match(collectText(pendingCardRepriced[0]), /9,000 sats/);
-    assert.equal(findNodes(pendingCardRepriced[0], (n) => n.tag === 'button' && collectText(n).includes('NOW (SAME BLK · 0 I0)')).length, 1);
+    const reserveBtnsRepriced = findNodes(pendingCardRepriced[0], (n) => n.tag === 'button' && collectText(n).includes('NOW (SAME BLK · 0 I0)'));
+    assert.equal(reserveBtnsRepriced.length, 1);
+
+    // 0-I0 buyer clicks the restored Reserve button after repricing: production broadcastTx MUST replace the stale 0-fee reserve at fee='0'!
+    lastActionMsg = null;
+    await reserveBtnsRepriced[0].onclick();
+    assert.equal(lastActionMsg?.cls, 'ok-b', `0-I0 retry after reprice must succeed via production broadcastTx (got ${JSON.stringify(lastActionMsg)})`);
+    const retryReserves = [...pendingBySlot.values()].filter((e) => e.tx.type === 'ORDER_RESERVE' && e.tx.from === sameBlkBuyer.pk);
+    assert.equal(retryReserves.length, 1);
+    assert.equal(retryReserves[0].tx.fee, '0', '0-I0 retry must remain fee=0');
+    assert.equal(retryReserves[0].tx.expectedBtcSats, '9000');
+    const retryProj = ui.getProjected();
+    assert.deepEqual(retryProj.accepted.map((t) => t.type), ['ORDER_SELL_I0', 'ORDER_RESERVE']);
+    assert.equal(retryProj.projectedState.sellOrders.get(sbOrderId)?.reservedBy, sameBlkBuyer.pk);
+    // Replaying the stale 1,000-sat reserve over gossip must NEVER overwrite the live 9,000-sat reserve regardless of sig order
+    assert.equal(ui.validatePendingTxAdmission(myReserves[0].tx).ok, false, 'Stale incompatible 0-fee reserve must never displace live 0-fee reserve');
+    const pendingCardRetried = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === sbOrderId);
+    assert.equal(findNodes(pendingCardRetried[0], (n) => n.tag === 'button').length, 0);
+    assert.match(collectText(pendingCardRetried[0]), /RESERVED BY YOU \(SAME BLK\)/);
 
     // Same-block create + cancel removes order from projection AND from pending count
+    // (First remove buyer's active reservation so seller's same-block cancel executes cleanly)
+    pendingBySlot.delete(`${sameBlkBuyer.pk}:1`);
     const sbCancelTx = E.signTx(fundedState.chainId, {
       type: 'ORDER_CANCEL', from: sameBlkSeller.pk, orderId: sbOrderId, nonce: 2, fee: '0',
     }, sameBlkSeller.sk);
@@ -4102,5 +4142,58 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     ctx.renderAll();
     assert.equal(getDom('swap-spv-orders-cnt').textContent, '0 LIVE', 'Pending count must match projected pending cards (0 after same-block create+cancel)');
     assert.equal(findNodes(getDom('swap-spv-orders-list'), (n) => Boolean(n.attrs?.['data-spv-pending-order-id'])).length, 0);
+
+    // 8. Confirmed reserved order: a nonce-gapped (dropped) ORDER_SPV_CLAIM + accepted seller ORDER_CANCEL
+    //    must NEVER display SPV CLAIM QUEUED and must leave hasAcceptedPendingSpvClaim(id) === false.
+    const confState = E.cloneState(fundedState);
+    const confOrderId = E.computeSellOrderId(confState.chainId, sameBlkSeller.pk, 1);
+    confState.accounts.set(sameBlkSeller.pk, { nonce: 1, balances: new Map([[0, 40n * E.UNIT]]) });
+    confState.accounts.set(sameBlkBuyer.pk, { nonce: 1, balances: new Map([[0, 0n]]) });
+    confState.sellOrders.set(confOrderId, {
+      id: confOrderId,
+      seller: sameBlkSeller.pk,
+      amountI0: 10n * E.UNIT,
+      btcSats: 5000n,
+      btcAddress: fuelAddr,
+      createdBtcHeight: 333250,
+      reservedBy: sameBlkBuyer.pk,
+      reservationId: 'aa'.repeat(16),
+      reservedBtcHeight: 333251,
+      reserveExpiryBtcHeight: 333263,
+    });
+    curState = confState;
+    curBtcHeightVal = 333305; // well past grace end (333263 + 1 + 12 = 333276), so seller ORDER_CANCEL is valid
+    pendingBySlot.clear();
+    ui.invalidateProjection();
+    // Gossip a nonce-gapped ORDER_SPV_CLAIM (nonce=3 while buyer curNonce=1) + valid seller ORDER_CANCEL (nonce=2)
+    const gappedClaim = E.signTx(confState.chainId, {
+      type: 'ORDER_SPV_CLAIM',
+      from: sameBlkBuyer.pk,
+      orderId: confOrderId,
+      btcBlockHeight: 333255,
+      rawHeaderHex: '00'.repeat(80),
+      rawTxHex: '01000000000000000000',
+      txIndex: 1,
+      siblings: ['11'.repeat(32)],
+      coinbaseRawTxHex: '01000000000000000000',
+      coinbaseSiblings: ['22'.repeat(32)],
+      payVout: 0,
+      nonce: 3,
+      fee: '0',
+    }, sameBlkBuyer.sk);
+    const gappedClaimAdm = ui.validatePendingTxAdmission(gappedClaim);
+    assert.equal(gappedClaimAdm.ok, true);
+    ui.commitPendingTx(gappedClaimAdm);
+    const sellerCancelConf = E.signTx(confState.chainId, {
+      type: 'ORDER_CANCEL', from: sameBlkSeller.pk, orderId: confOrderId, nonce: 2, fee: '0',
+    }, sameBlkSeller.sk);
+    const sellerCancelAdm = ui.validatePendingTxAdmission(sellerCancelConf);
+    assert.equal(sellerCancelAdm.ok, true);
+    ui.commitPendingTx(sellerCancelAdm);
+    ctx.renderAll();
+    assert.equal(ui.hasAcceptedPendingSpvClaim(confOrderId), false, 'Dropped claim + accepted cancel must NOT report accepted pending claim');
+    const confCard = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-order-id'] === confOrderId);
+    assert.equal(confCard.length, 1);
+    assert.equal(collectText(confCard[0]).includes('SPV CLAIM QUEUED'), false, 'Projected cancel must NEVER render SPV CLAIM QUEUED');
   });
 });

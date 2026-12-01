@@ -539,6 +539,7 @@
             <span class="dim" style="font-size:10px;letter-spacing:0.04em">BALANCE</span>
             <button class="rail-pod-val" id="bal-pill" title="Open Wallet">0.00 I0</button>
           </div>
+          <div class="dim num" id="bal-pend-sub" style="font-size:9.5px;text-align:right;margin-top:-2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" hidden></div>
           <div class="rail-pod-row">
             <button class="rail-pod-btn" id="xverse-pill" title="Connect Xverse Bitcoin Wallet (Signet)" style="color:var(--ink-2)">
               <span class="dot"></span>Connect Xverse
@@ -1239,7 +1240,7 @@
     const MAX_RAW_BLOCK_BYTES = 9 * 1024 * 1024;
     const MAX_VERIFIED_BLOCKS_CACHE = 256;
     const FETCH_TIMEOUT_MS = 12_000;
-    const MAX_PENDING_HINTS = 8;
+    const MAX_PENDING_HINTS = 32;
     const MAX_SWAP_QUOTES = 64;
     const HEX64_RE = /^[0-9a-f]{64}$/;
     const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -2457,8 +2458,13 @@
 
     function enqueueTipHint(tipId) {
       if (!genesisIdPinned || !E.isValidBlockInscriptionId(tipId)) return Promise.resolve('inconclusive');
+      if (ordState && (tipId === ordTipId || ordVerifiedBlocks.some((b) => b.block.id === tipId))) {
+        setTipHintDecision(tipId, 'adopted');
+        return Promise.resolve('adopted');
+      }
       if (queuedHintIds.size >= MAX_PENDING_HINTS && !queuedHintIds.has(tipId)) {
-        return (hintDrainPromise || Promise.resolve()).then(() => 'inconclusive');
+        const oldest = queuedHintIds.values().next().value;
+        if (oldest !== undefined) queuedHintIds.delete(oldest);
       }
       setTipHintDecision(tipId, 'inconclusive');
       queuedHintIds.add(tipId);
@@ -2511,6 +2517,11 @@
           setTipHintDecision(tipId, 'inconclusive');
           await withChainAdoptLock(async () => {
             try {
+              if (ordState && (tipId === ordTipId || ordVerifiedBlocks.some((b) => b.block.id === tipId))) {
+                setTipHintDecision(tipId, 'adopted');
+                retryHints.delete(tipId);
+                return;
+              }
               const candidate = await replayVerifiedChainFromOrd(genesisIdPinned, tipId);
               let incumbentReplay = null;
               if (ordTipId) {
@@ -2551,6 +2562,7 @@
                 simActive = false;
                 ordBtcHeight = Math.max(ordBtcHeight, ordState.tipBtcHeight);
                 pruneConfirmedMempool(ordState);
+                reingestRecentEntmootTxs();
                 invalidateProjection();
                 updateSyncPill();
                 renderAll();
@@ -2584,11 +2596,56 @@
     }, 15_000);
 
     const MAX_PRE_SYNC_BUFFER = 200;
+    const MAX_RECENT_ENTMOOT_TXS = 64;
     const preSyncTxs = [];
     const preSyncSwaps = [];
     const preSyncTipHints = [];
+    const recentEntmootTxs = new Map();
+
+    function recordRecentEntmootTx(rawTx) {
+      if (!rawTx || typeof rawTx !== 'object' || typeof rawTx.sig !== 'string' || !rawTx.sig) return;
+      if (recentEntmootTxs.has(rawTx.sig)) return;
+      recentEntmootTxs.set(rawTx.sig, rawTx);
+      if (recentEntmootTxs.size > MAX_RECENT_ENTMOOT_TXS) {
+        const oldest = recentEntmootTxs.keys().next().value;
+        if (oldest !== undefined) recentEntmootTxs.delete(oldest);
+      }
+    }
+
+    function reingestRecentEntmootTxs() {
+      const s = activeState();
+      if (!s || recentEntmootTxs.size === 0) return false;
+      let changed = false;
+      for (const [sig, rawTx] of [...recentEntmootTxs.entries()]) {
+        if (seenTxSigs.has(sig)) continue;
+        const curNonce = s.accounts.get(rawTx?.from)?.nonce ?? 0;
+        if (Number.isInteger(rawTx?.nonce) && rawTx.nonce <= curNonce) {
+          recentEntmootTxs.delete(sig);
+          continue;
+        }
+        if (ingestPendingTx(rawTx)) changed = true;
+      }
+      return changed;
+    }
+
+    function ingestSwapBatch(msgs) {
+      let changed = false;
+      const fills = [];
+      for (const msg of msgs) {
+        if (msg && typeof msg === 'object' && (msg.kind === 'SWAP_FILL' || typeof msg.quoteId === 'string')) {
+          fills.push(msg);
+        } else if (ingestSwapMessage(msg)) {
+          changed = true;
+        }
+      }
+      for (const fill of fills) {
+        if (ingestSwapMessage(fill)) changed = true;
+      }
+      return changed;
+    }
 
     function handleIncomingTx(rawTx) {
+      recordRecentEntmootTx(rawTx);
       if (!ordState) {
         if (preSyncTxs.length < MAX_PRE_SYNC_BUFFER) preSyncTxs.push(rawTx);
         return false;
@@ -2604,10 +2661,13 @@
       return ingestSwapMessage(rawMsg);
     }
 
-    function handleIncomingTipHint(tipId) {
+    function handleIncomingTipHint(tipId, hintGenesisId = null) {
       if (!E.isValidBlockInscriptionId(tipId)) return;
+      if (hintGenesisId && genesisIdPinned && hintGenesisId !== genesisIdPinned) return;
       if (!genesisIdPinned || !ordState) {
-        if (preSyncTipHints.length < MAX_PRE_SYNC_BUFFER) preSyncTipHints.push(tipId);
+        if (preSyncTipHints.length < MAX_PRE_SYNC_BUFFER && !preSyncTipHints.includes(tipId)) {
+          preSyncTipHints.push(tipId);
+        }
         return;
       }
       enqueueTipHint(tipId);
@@ -2618,22 +2678,14 @@
       while (preSyncTxs.length > 0) {
         if (ingestPendingTx(preSyncTxs.shift())) changed = true;
       }
+      if (reingestRecentEntmootTxs()) changed = true;
       if (preSyncSwaps.length > 0) {
-        const queuedSwaps = preSyncSwaps.splice(0, preSyncSwaps.length);
-        const queuedFills = [];
-        for (const msg of queuedSwaps) {
-          if (msg && typeof msg === 'object' && (msg.kind === 'SWAP_FILL' || typeof msg.quoteId === 'string')) {
-            queuedFills.push(msg);
-          } else if (ingestSwapMessage(msg)) {
-            changed = true;
-          }
-        }
-        for (const fill of queuedFills) {
-          if (ingestSwapMessage(fill)) changed = true;
-        }
+        if (ingestSwapBatch(preSyncSwaps.splice(0, preSyncSwaps.length))) changed = true;
       }
-      while (preSyncTipHints.length > 0) {
-        enqueueTipHint(preSyncTipHints.shift());
+      if (preSyncTipHints.length > 0) {
+        for (const hintId of preSyncTipHints.splice(0, preSyncTipHints.length).slice(0, MAX_PENDING_HINTS)) {
+          enqueueTipHint(hintId);
+        }
       }
       return changed;
     }
@@ -2670,7 +2722,9 @@
           try {
             if (typeof msg.text !== 'string' || msg.text.length > 1024) return;
             const hint = JSON.parse(msg.text);
-            if (hint && typeof hint.id === 'string') handleIncomingTipHint(hint.id);
+            if (hint && typeof hint.id === 'string') {
+              handleIncomingTipHint(hint.id, typeof hint.g === 'string' ? hint.g : null);
+            }
           } catch {}
         });
         net.on('i0-swap', (msg) => {
@@ -2683,11 +2737,18 @@
           net.history('i0-swap', 40),
         ]);
         if (blkHistRes.status === 'fulfilled') {
-          for (const msg of blkHistRes.value) {
+          // Process newest block hints first so fresh chain tips are never crowded out by older genesis history.
+          const seenHints = new Set();
+          for (const msg of [...blkHistRes.value].reverse()) {
+            if (seenHints.size >= MAX_PENDING_HINTS) break;
             try {
               if (typeof msg.text === 'string' && msg.text.length <= 1024) {
                 const hint = JSON.parse(msg.text);
-                if (hint && typeof hint.id === 'string') handleIncomingTipHint(hint.id);
+                if (hint && typeof hint.id === 'string' && !seenHints.has(hint.id)) {
+                  if (typeof hint.g === 'string' && genesisIdPinned && hint.g !== genesisIdPinned) continue;
+                  seenHints.add(hint.id);
+                  handleIncomingTipHint(hint.id, typeof hint.g === 'string' ? hint.g : null);
+                }
               }
             } catch {}
           }
@@ -2699,8 +2760,18 @@
           }
         }
         if (swHistRes.status === 'fulfilled') {
+          const parsedSwaps = [];
           for (const msg of swHistRes.value) {
-            try { if (typeof msg.text === 'string' && msg.text.length <= 2048 && handleIncomingSwap(JSON.parse(msg.text))) loaded++; } catch {}
+            try {
+              if (typeof msg.text === 'string' && msg.text.length <= 2048) {
+                parsedSwaps.push(JSON.parse(msg.text));
+              }
+            } catch {}
+          }
+          if (!ordState) {
+            for (const sw of parsedSwaps) handleIncomingSwap(sw);
+          } else if (ingestSwapBatch(parsedSwaps)) {
+            loaded++;
           }
         }
         if (loaded > 0) renderAll();
@@ -4846,7 +4917,7 @@
             signetMinerState.revealHex = revealed.revealHex;
             signetMinerState.revealTxid = revealed.revealTxid;
             signetMinerState.inscriptionId = revealed.inscriptionId;
-            signetMinerState.announcement = { id: revealed.inscriptionId, h: candidate.h, prev: candidate.prev };
+            signetMinerState.announcement = { id: revealed.inscriptionId, h: candidate.h, prev: candidate.prev, ...(genesisIdPinned ? { g: genesisIdPinned } : {}) };
             recoveryRec.revealHex = revealed.revealHex;
             recoveryRec.revealTxid = revealed.revealTxid;
             recoveryRec.inscriptionId = revealed.inscriptionId;
@@ -6879,16 +6950,48 @@
       renderChartHoverOverlay(chartHoverIdx);
     }
 
+    function getConfirmedSpendableBalance(s, accepted, pk, tokenId) {
+      if (!s || !pk) return 0n;
+      let avail = E.getBalance(s, pk, tokenId);
+      for (const tx of accepted) {
+        if (tx.from !== pk) continue;
+        if (tokenId === 0) {
+          try { avail -= BigInt(tx.fee || '0'); } catch {}
+          if (tx.type === 'BUY') {
+            try { avail -= BigInt(tx.i0In || '0'); } catch {}
+          } else if (tx.type === 'LAUNCH') {
+            try { avail -= BigInt(PARAMS.launchFee || 0n) + BigInt(tx.initialBuy || '0'); } catch {}
+          } else if (tx.type === 'HTLC_LOCK') {
+            try { avail -= BigInt(tx.amount || '0'); } catch {}
+          } else if (tx.type === 'TRANSFER' && (tx.tokenId === 0 || tx.tokenId === '0')) {
+            try { avail -= BigInt(tx.amount || '0'); } catch {}
+          }
+        } else {
+          if (tx.type === 'SELL' && tx.tokenId === tokenId) {
+            try { avail -= BigInt(tx.tokIn || '0'); } catch {}
+          } else if (tx.type === 'TRANSFER' && tx.tokenId === tokenId) {
+            try { avail -= BigInt(tx.amount || '0'); } catch {}
+          }
+        }
+      }
+      return avail > 0n ? avail : 0n;
+    }
+
     function renderQuotes(projectedState) {
       const s = activeState();
+      const { accepted } = getProjected();
       const tok = projectedState.tokens.get(selectedTokenId);
       const isPendingLaunch = Boolean(tok && s && !s.tokens.has(tok.id));
-      const availI0 = E.getBalance(projectedState, activePersona.pk, 0);
-      const availTok = tok && !isPendingLaunch ? E.getBalance(projectedState, activePersona.pk, tok.id) : 0n;
+      const availI0 = getConfirmedSpendableBalance(s, accepted, activePersona.pk, 0);
+      const availTok = tok && !isPendingLaunch ? getConfirmedSpendableBalance(s, accepted, activePersona.pk, tok.id) : 0n;
+      const projTok = tok ? E.getBalance(projectedState, activePersona.pk, tok.id) : 0n;
+      const pendingBuyTok = projTok > availTok ? projTok - availTok : 0n;
       $('buy-avail').textContent = `AVAIL: ${formatBaseUnitsExact(availI0)} I0`;
       $('sell-avail').textContent = isPendingLaunch
         ? `LOCKED UNTIL BLK #${(s?.height ?? 0) + 1}`
-        : `AVAIL: ${fmtTok(availTok)} ${tok ? tok.ticker : ''}`;
+        : pendingBuyTok > 0n
+          ? `AVAIL: ${fmtTok(availTok)} ${tok ? tok.ticker : ''} (+${fmtTok(pendingBuyTok)} pend)`
+          : `AVAIL: ${fmtTok(availTok)} ${tok ? tok.ticker : ''}`;
       $('trade-avail-lbl').textContent = activeTradeSide === 'buy'
         ? `AVAIL ${formatBaseUnitsExact(availI0)} I0`
         : isPendingLaunch
@@ -6908,7 +7011,7 @@
           el('div', { class: 'kv' }, el('span', null, `${fs.totalPct}% FEE (${fs.label})`), el('span', null, `${fmtI0(q.fee)} I0`)),
         ];
         if (isPendingLaunch) rows.push(el('div', { class: 'mag', style: 'font-size:10.5px;margin-top:2px' }, `Same-block launch buy: clears at uniform Block #${(s?.height ?? 0) + 1} price (0% MEV).`));
-        if (i0In > availI0) rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, `Exceeds available (${formatBaseUnitsExact(availI0)} I0)`));
+        if (i0In > availI0) rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, `Exceeds confirmed spendable I0 (${formatBaseUnitsExact(availI0)} I0)`));
         $('buy-quote').replaceChildren(el('div', { class: 'kv-list' }, ...rows));
       } else {
         $('buy-quote').replaceChildren(el('div', { class: buyParsed.empty ? 'dim' : 'bad' }, buyParsed.empty ? 'Enter an I0 amount to preview uniform batch fill.' : buyParsed.error));
@@ -6929,10 +7032,19 @@
           el('div', { class: 'kv' }, el('span', null, 'SIGNED MIN OUT'), el('span', null, `${fmtI0(q.minI0Out)} I0`)),
           el('div', { class: 'kv' }, el('span', null, `${fs.totalPct}% FEE (${fs.label})`), el('span', null, `${fmtI0(q.fee)} I0`)),
         ];
-        if (tokIn > availTok) rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, `Exceeds available (${fmtTok(availTok)} ${tok.ticker})`));
+        if (tokIn > availTok) {
+          rows.push(el('div', { class: 'bad', style: 'font-size:11px;margin-top:2px' }, `Exceeds confirmed sellable balance (${fmtTok(availTok)} ${tok.ticker})`));
+        }
+        if (pendingBuyTok > 0n) {
+          rows.push(el('div', { class: 'warn', style: 'font-size:10.5px;margin-top:2px' }, `+${fmtTok(pendingBuyTok)} ${tok.ticker} is pending in Block #${(s?.height ?? 0) + 1} — sells unlock once mined (or cancel pending Buy in Wallet → RBF).`));
+        }
         $('sell-quote').replaceChildren(el('div', { class: 'kv-list' }, ...rows));
       } else {
-        $('sell-quote').replaceChildren(el('div', { class: sellParsed.empty ? 'dim' : 'bad' }, sellParsed.empty ? 'Enter a token amount to preview sell payout.' : sellParsed.error));
+        const fallbackNodes = [el('div', { class: sellParsed.empty ? 'dim' : 'bad' }, sellParsed.empty ? 'Enter a token amount to preview sell payout.' : sellParsed.error)];
+        if (pendingBuyTok > 0n) {
+          fallbackNodes.push(el('div', { class: 'warn', style: 'font-size:10.5px;margin-top:4px' }, `+${fmtTok(pendingBuyTok)} ${tok.ticker} is pending in Block #${(s?.height ?? 0) + 1} — sells unlock once mined (or cancel pending Buy in Wallet → RBF).`));
+        }
+        $('sell-quote').replaceChildren(...fallbackNodes);
       }
     }
 
@@ -7556,10 +7668,20 @@
 
       const myI0 = E.getBalance(s, activePersona.pk, 0);
       const myProjI0 = E.getBalance(projectedState, activePersona.pk, 0);
-      const balText = myProjI0 !== myI0 ? `${fmtI0(myI0)} I0 (pend ${fmtI0(myProjI0)})` : `${fmtI0(myI0)} I0`;
-      $('bal-pill').textContent = balText;
+      $('bal-pill').textContent = `${fmtI0(myProjI0)} I0`;
+      const balPendSub = $('bal-pend-sub');
+      if (balPendSub) {
+        if (myProjI0 !== myI0) {
+          const delta = myProjI0 - myI0;
+          balPendSub.textContent = `CONF ${fmtI0(myI0)} · ${delta >= 0n ? '+' : ''}${fmtI0(delta)} PEND`;
+          balPendSub.hidden = false;
+        } else {
+          balPendSub.textContent = '';
+          balPendSub.hidden = true;
+        }
+      }
       const mobBal = $('mob-bal-pill');
-      if (mobBal) mobBal.textContent = `${fmtI0(myI0)} I0`;
+      if (mobBal) mobBal.textContent = `${fmtI0(myProjI0)} I0`;
       renderXverseUi();
       const pendingLaunchCount = [...projectedState.tokens.keys()].filter((id) => !s.tokens.has(id)).length;
       $('nav-tok-count').textContent = String(s.tokens.size + pendingLaunchCount);
@@ -7771,11 +7893,19 @@
         }
         $('token-links-row').replaceChildren(...linkNodes);
 
+        const myConfTok = E.getBalance(s, activePersona.pk, selTok.id);
+        const myPendTokDelta = myBal - myConfTok;
         $('token-kpis').replaceChildren(
           el('div', { class: 'kpi-c' }, el('div', { class: 'kpi-k' }, 'REAL I0 RESERVE'), el('div', { class: 'kpi-v' }, `${fmtI0(pTok.realI0)} I0`)),
           el('div', { class: 'kpi-c' }, el('div', { class: 'kpi-k' }, 'NEXT BATCH EST.'), el('div', { class: 'kpi-v mag' }, `${pProj.toFixed(7)} I0`)),
           el('div', { class: 'kpi-c' }, el('div', { class: 'kpi-k' }, 'CURVE PROGRESS'), el('div', { class: 'kpi-v cyan' }, `${prog}% -> ${prog + pProg}%`)),
-          el('div', { class: 'kpi-c' }, el('div', { class: 'kpi-k' }, 'YOU HOLD'), el('div', { class: 'kpi-v ok' }, `${fmtTok(myBal)} ${selTok.ticker}`)),
+          el('div', { class: 'kpi-c' },
+            el('div', { class: 'kpi-k' }, 'YOU HOLD'),
+            el('div', { class: 'kpi-v ok' }, `${fmtTok(myConfTok)} ${selTok.ticker}`),
+            ...(myPendTokDelta !== 0n
+              ? [el('div', { class: 'kpi-s mag' }, `${myPendTokDelta > 0n ? '+' : ''}${fmtTok(myPendTokDelta)} PEND (BLK #${s.height + 1})`)]
+              : []),
+          ),
         );
 
         $('token-curve-progress').replaceChildren(
@@ -8142,19 +8272,22 @@
 
     for (const btn of document.querySelectorAll('[data-buy-pct]')) {
       btn.onclick = () => {
-        if (!activeState()) return;
-        const avail = E.getBalance(getProjected().projectedState, activePersona.pk, 0);
+        const s = activeState();
+        if (!s) return;
+        const { projectedState, accepted } = getProjected();
+        const avail = getConfirmedSpendableBalance(s, accepted, activePersona.pk, 0);
         $('buy-amount').value = formatBaseUnitsExact((avail * BigInt(btn.dataset.buyPct)) / 100n);
-        renderQuotes(getProjected().projectedState);
+        renderQuotes(projectedState);
       };
     }
     for (const btn of document.querySelectorAll('[data-sell-pct]')) {
       btn.onclick = () => {
         const s = activeState();
         if (!s || !selectedTokenId) return;
-        const avail = s.tokens.has(selectedTokenId) ? E.getBalance(getProjected().projectedState, activePersona.pk, selectedTokenId) : 0n;
+        const { projectedState, accepted } = getProjected();
+        const avail = s.tokens.has(selectedTokenId) ? getConfirmedSpendableBalance(s, accepted, activePersona.pk, selectedTokenId) : 0n;
         $('sell-amount').value = formatBaseUnitsExact((avail * BigInt(btn.dataset.sellPct)) / 100n);
-        renderQuotes(getProjected().projectedState);
+        renderQuotes(projectedState);
       };
     }
 
@@ -8188,9 +8321,9 @@
       try {
         const s = activeState();
         const i0In = parseDecimalToBaseUnits($('buy-amount').value);
-        const { projectedState } = getProjected();
-        const availI0 = E.getBalance(projectedState, activePersona.pk, 0);
-        if (i0In > availI0) throw new Error(`Insufficient I0 balance (${formatBaseUnitsExact(availI0)} I0 available)`);
+        const { projectedState, accepted } = getProjected();
+        const availI0 = getConfirmedSpendableBalance(s, accepted, activePersona.pk, 0);
+        if (i0In > availI0) throw new Error(`Insufficient confirmed spendable I0 (${formatBaseUnitsExact(availI0)} I0 available)`);
         const tok = projectedState.tokens.get(selectedTokenId);
         if (!tok) throw new Error('Select a token first');
         const q = computeBuyQuote(tok, i0In, $('buy-slip').value);
@@ -8211,11 +8344,19 @@
         const s = activeState();
         if (!s.tokens.has(selectedTokenId)) throw new Error(`Pending launch - SELL unlocks once Block #${s.height + 1} confirms`);
         const tokIn = parseDecimalToBaseUnits($('sell-amount').value);
-        const { projectedState } = getProjected();
+        const { projectedState, accepted } = getProjected();
         const tok = projectedState.tokens.get(selectedTokenId);
         if (!tok) throw new Error('Select a token first');
-        const availTok = E.getBalance(projectedState, activePersona.pk, tok.id);
-        if (tokIn > availTok) throw new Error(`Insufficient $${tok.ticker} balance (${fmtTok(availTok)} available)`);
+        const availTok = getConfirmedSpendableBalance(s, accepted, activePersona.pk, tok.id);
+        if (tokIn > availTok) {
+          const projTok = E.getBalance(projectedState, activePersona.pk, tok.id);
+          const pendingBuy = projTok > availTok ? projTok - availTok : 0n;
+          throw new Error(
+            pendingBuy > 0n
+              ? `Only ${fmtTok(availTok)} $${tok.ticker} confirmed (+${fmtTok(pendingBuy)} pending in Block #${s.height + 1} — wait for confirmation or RBF-cancel the Buy)`
+              : `Insufficient confirmed $${tok.ticker} balance (${fmtTok(availTok)} available)`,
+          );
+        }
         const q = computeSellQuote(tok, tokIn, $('sell-slip').value);
         const nonce = nextNonceFor(activePersona.pk);
         const tx = E.signTx(s.chainId, {

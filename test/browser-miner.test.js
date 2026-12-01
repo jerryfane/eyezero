@@ -3158,4 +3158,139 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const uiHtml = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
     assert(uiHtml.includes('.fuel-pane-b {') && uiHtml.includes('container-type: inline-size;') && uiHtml.includes('@container (max-width: 420px)'), 'Fuel pane must adapt toolbar wrapping to card container width');
   });
+
+  it('adopts newest Entmoot tip hints past old genesis history, re-ingests pending txs after tip advance, and computes confirmed-only spendable sell balance', async () => {
+    const uiHtml = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+
+    // 1. Exercise real production getConfirmedSpendableBalance extracted from ui/index.html
+    const fnStart = uiHtml.indexOf('    function getConfirmedSpendableBalance(');
+    const fnEnd = uiHtml.indexOf('    function renderQuotes(', fnStart);
+    assert(fnStart > 0 && fnEnd > fnStart, 'Could not locate getConfirmedSpendableBalance in ui/index.html');
+    const balCtx = { E, BigInt, PARAMS: E.V1_SIGNET_PARAMS };
+    runInNewContext(uiHtml.slice(fnStart, fnEnd) + '\n;this.fn = getConfirmedSpendableBalance;', balCtx);
+
+    const genesisId = `${'88'.repeat(32)}i0`;
+    const userSk = '13'.repeat(32);
+    const userPk = E.getPublicKeyHex(userSk);
+    const fastParams = { ...E.V1_SIGNET_PARAMS, initialTargetBits: 4 };
+    const s0 = E.createGenesisState(genesisId, fastParams, 333171);
+    const btcHash = '00'.repeat(32);
+    const btcCtx1 = { btcHeight: 333265, inscriptionNumber: 1, getBlockHash: () => btcHash };
+    const blk1Id = `0000${'11'.repeat(30)}i0`;
+    const blk1Res = E.buildCandidateBlock(s0, { id: blk1Id, miner: userPk, btcRef: { h: 333264, hash: btcHash }, txs: [], grindWork: true }, btcCtx1, fastParams);
+    const blk1 = blk1Res.block;
+    const s1 = E.applyBlock(s0, blk1, btcCtx1, fastParams);
+    const eye0Id = [...s1.tokens.keys()][0];
+    assert(eye0Id, 'Genesis must include EYE0');
+
+    // User places an unconfirmed BUY of 30 I0 -> projected state shows EYE0 tokens, but confirmed sellable EYE0 MUST remain 0n!
+    const buyTx = E.signTx(s1.chainId, {
+      type: 'BUY', from: userPk, tokenId: eye0Id,
+      i0In: (30n * E.UNIT).toString(), minTokOut: '0', nonce: 1, fee: '0',
+    }, userSk);
+    const proj = E.previewPending(s1, [buyTx], 333266, fastParams);
+    assert(E.getBalance(proj.projectedState, userPk, eye0Id) > 0n, 'Projected state shows pending bought EYE0');
+    assert.equal(balCtx.fn(s1, proj.accepted, userPk, eye0Id), 0n, 'Unconfirmed BUY outputs must NOT count as sellable token balance');
+    assert.equal(balCtx.fn(s1, proj.accepted, userPk, 0), 970n * E.UNIT, 'Confirmed spendable I0 must reflect 30 I0 pending buy debit');
+
+    // 2. Exercise real production Entmoot tip-hint queue + connectEntmoot + recentEntmootTxs re-ingestion against 21 stale v1 hints + v2 Block #1/#2!
+    const hintStart = uiHtml.indexOf('    const MAX_PENDING_HINTS =');
+    const hintLineEnd = uiHtml.indexOf('\n', hintStart);
+    const entStart = uiHtml.indexOf('    function enqueueTipHint(');
+    const entEnd = uiHtml.indexOf('    async function syncFromOrd()', entStart);
+    assert(hintStart > 0 && entStart > 0 && entEnd > entStart, 'Could not locate Entmoot sync block in ui/index.html');
+    const admStart = uiHtml.indexOf('    function validatePendingTxAdmission(');
+    const admEnd = uiHtml.indexOf('    async function broadcastTx(', admStart);
+    assert(admStart > 0 && admEnd > admStart, 'Could not locate validatePendingTxAdmission in ui/index.html');
+
+    const blk2Id = `0000${'22'.repeat(30)}i0`;
+    const btcCtx2 = { btcHeight: 333266, inscriptionNumber: 2, getBlockHash: () => btcHash };
+    const blk2Res = E.buildCandidateBlock(s1, { id: blk2Id, miner: userPk, btcRef: { h: 333265, hash: btcHash }, txs: [], grindWork: true }, btcCtx2, fastParams);
+    const blk2 = blk2Res.block;
+    const s2 = E.applyBlock(s1, blk2, btcCtx2, fastParams);
+    const staleV1Hints = Array.from({ length: 21 }, (_, i) => ({
+      text: JSON.stringify({ id: `0000${(i + 1).toString(16).padStart(60, 'a')}i0`, h: i + 1, prev: `${'ff'.repeat(32)}i0` }),
+    }));
+    const v2Hints = [
+      { text: JSON.stringify({ id: blk1Id, h: 1, prev: genesisId }) },
+      { text: JSON.stringify({ id: blk2Id, h: 2, prev: blk1Id }) },
+    ];
+    const replayedTips = [];
+    const entCtx = {
+      E, BigInt, Number, String, JSON, Map, Set, Array, Date, Promise, Error, Math,
+      Uint8Array, crypto: globalThis.crypto, console, setInterval: () => 0,
+      BOOT: { network: 'signet', entmootConfigPath: '/cfg.json' },
+      DEMO_MODE: false,
+      PARAMS: E.V1_SIGNET_PARAMS,
+      userSettings: { customEntmootAddr: '' },
+      MAX_MEMPOOL_SLOTS: 64,
+      MAX_SEEN_SIGS: 256,
+      genesisIdPinned: genesisId,
+      ordState: s0,
+      ordBootState: s0,
+      ordVerifiedBlocks: [],
+      ordOhlcByToken: new Map(),
+      ordLaunchHeightByToken: new Map(),
+      ordGenesisBtcHeight: 333171,
+      ordConfirmationVerified: true,
+      ordGenesisConfirmationVerified: true,
+      verifiedGenesisDoc: null,
+      ordTipId: genesisId,
+      ordBtcHeight: 333266,
+      simActive: false,
+      entmootNet: null,
+      queuedHintIds: new Set(),
+      retryHints: new Map(),
+      hintDrainPromise: null,
+      tipHintDecisions: new Map(),
+      pendingBySlot: new Map(),
+      seenTxSigs: new Set(),
+      verifiedSigs: new Set(),
+      setTipHintDecision: (id, d) => entCtx.tipHintDecisions.set(id, d),
+      activeState: () => entCtx.ordState,
+      invalidateProjection: () => {},
+      updateSyncPill: () => {},
+      renderAll: () => {},
+      scheduleRender: () => {},
+      setPill: () => {},
+      showMsg: () => {},
+      shortId: (s) => String(s || '').slice(0, 8),
+      ingestSwapMessage: () => false,
+      fetchJson: async () => ({ addr: '/ip4/127.0.0.1/udp/47004/webrtc-direct/certhash/uX/p2p/12D3KooW', groupId: 'g', invite: {} }),
+      entmootJoin: async () => ({
+        connected: true,
+        on: () => {},
+        history: async (topic) => {
+          if (topic === 'i0-blk') return [...staleV1Hints, ...v2Hints];
+          if (topic === 'i0-tx') return [{ text: JSON.stringify(buyTx) }];
+          return [];
+        },
+      }),
+      replayVerifiedChainFromOrd: async (g, tipId) => {
+        replayedTips.push(tipId);
+        if (tipId === genesisId) {
+          return { state: s0, bootState: s0, blocks: [], ohlcMap: new Map(), launchMap: new Map(), genesisBtcHeight: 333171, confirmationVerified: true, genesisConfirmationVerified: true, tipOrder: { hostOrderResolved: true } };
+        }
+        if (tipId === blk2Id) {
+          return { state: s2, bootState: s0, blocks: [{ block: { ...blk1, id: blk1Id } }, { block: { ...blk2, id: blk2Id } }], ohlcMap: new Map(), launchMap: new Map(), genesisBtcHeight: 333171, confirmationVerified: true, genesisConfirmationVerified: true, tipOrder: { hostOrderResolved: true } };
+        }
+        throw new Error('Foreign genesis block');
+      },
+    };
+    const snippet = [
+      uiHtml.slice(hintStart, hintLineEnd),
+      uiHtml.slice(admStart, admEnd),
+      uiHtml.slice(entStart, entEnd),
+      'this.__ent = { connectEntmoot, drainHintQueue, getOrdState: () => ordState, pendingBySlot };',
+    ].join('\n');
+    runInNewContext(snippet, entCtx);
+
+    await entCtx.__ent.connectEntmoot();
+    await entCtx.__ent.drainHintQueue();
+    assert.equal(replayedTips[0], blk2Id, 'Newest Genesis v2 tip must be processed FIRST before old v1 history');
+    assert.equal(entCtx.__ent.getOrdState().tipId, blk2Id, 'Second browser must adopt BLK #2 even with 21 old v1 hints in Entmoot history');
+    assert.equal(entCtx.__ent.pendingBySlot.size, 1, 'Pending BUY tx received before BLK #2 adopted must auto-reingest once BLK #2 adopts');
+    assert.equal([...entCtx.__ent.pendingBySlot.values()][0].tx.sig, buyTx.sig);
+    assert(uiHtml.includes('id="bal-pend-sub"'), 'Sidebar balance pod must include non-truncating pending delta subline');
+  });
 });

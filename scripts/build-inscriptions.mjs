@@ -166,7 +166,7 @@ const DEMO_TREASURY_SK = '000000000000000000000000000000000000000000000000000000
 const treasuryPubkey = opts.treasury ?? (isDemo ? getPublicKeyHex(DEMO_TREASURY_SK) : null);
 
 // 1. Bundle engine/src/*.js into one clean zero-dependency ES module (g-rules.js).
-const ORDER = ['constants.js', 'crypto.js', 'pow.js', 'genesis.js', 'state.js', 'apply.js', 'btc-htlc.js'];
+const ORDER = ['constants.js', 'crypto.js', 'pow.js', 'genesis.js', 'btc-htlc.js', 'spv.js', 'state.js', 'apply.js'];
 const parts = [
   '// eyezero (i0) G_rules v1 — zero-dependency deterministic consensus & BIP-340 engine.',
   '',

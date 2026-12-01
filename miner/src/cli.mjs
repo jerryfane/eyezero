@@ -924,6 +924,18 @@ export async function syncChainFromOrd({
       }
       hashCache.set(content.btcRef.h, refHash);
     }
+    if (Array.isArray(content.txs)) {
+      for (const tx of content.txs) {
+        if (tx?.type === 'ORDER_SPV_CLAIM' && Number.isInteger(tx.btcBlockHeight) && tx.btcBlockHeight >= 1 && !hashCache.has(tx.btcBlockHeight)) {
+          const spvHash = rpcUrl
+            ? String(await rpcCall(rpcUrl, rpcAuth, 'getblockhash', [tx.btcBlockHeight], signal)).toLowerCase()
+            : ordUrl
+              ? String(await ordJson(ordUrl, `/r/blockhash/${tx.btcBlockHeight}`, MAX_ORD_BODY_BYTES, signal)).toLowerCase()
+              : (await esploraText(esploraUrl, `/block-height/${tx.btcBlockHeight}`, 16 * 1024, signal)).toLowerCase();
+          if (HEX64_RE.test(spvHash)) hashCache.set(tx.btcBlockHeight, spvHash);
+        }
+      }
+    }
     if (rpcUrl) {
       await verifyRevealOnBitcoind(rpcUrl, rpcAuth, {
         revealTxid: cursor.slice(0, 64),
@@ -1549,17 +1561,30 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
     }
   }
 
+  // Pre-fetch verified Bitcoin block hashes for any pending ORDER_SPV_CLAIM txs
+  const spvHashes = new Map([[btcRef.h, btcRef.hash]]);
+  for (const tx of pending) {
+    if (tx?.type === 'ORDER_SPV_CLAIM' && Number.isInteger(tx.btcBlockHeight) && tx.btcBlockHeight >= 1 && !spvHashes.has(tx.btcBlockHeight)) {
+      try {
+        const hHex = await fetchFreshBlockHash(tx.btcBlockHeight);
+        if (HEX64_RE.test(hHex)) spvHashes.set(tx.btcBlockHeight, hHex);
+      } catch {}
+    }
+  }
+  const candidateGetBlockHash = (h) => spvHashes.get(h) ?? null;
+
   // Select jointly-valid canonical txs under the EXACT real miner + reward + accepted-block byte budget!
   const { accepted } = previewPending(state, pending, btcHeight, params, {
     minerPubkey,
     btcRef,
+    getBlockHash: candidateGetBlockHash,
   });
 
   // 3. Build candidate block payload + grind payload-bound workHash BEFORE grinding reveal_txid
   const { block: candidate } = buildCandidateBlock(
     state,
     { miner: minerPubkey, btcRef, txs: accepted, grindWork: true },
-    null,
+    { getBlockHash: candidateGetBlockHash },
     params,
   );
   const bodyBytes = Buffer.from(JSON.stringify(candidate), 'utf8');
@@ -1674,10 +1699,16 @@ export async function runMinerOnce(rawOpts, { signal = null } = {}) {
     }
 
     // Dry-run consensus applyBlock against the projected next Bitcoin block before paying fees!
+    const liveSpvHashes = new Map([[candidate.btcRef.h, liveRefHash]]);
+    for (const tx of candidate.txs) {
+      if (tx?.type === 'ORDER_SPV_CLAIM' && Number.isInteger(tx.btcBlockHeight) && !liveSpvHashes.has(tx.btcBlockHeight)) {
+        liveSpvHashes.set(tx.btcBlockHeight, await fetchFreshBlockHash(tx.btcBlockHeight));
+      }
+    }
     applyBlock(
       state,
       { ...candidate, id: mined.inscriptionId },
-      { btcHeight: earliestConfirmHeight, inscriptionNumber: 0, getBlockHash: (h) => (h === candidate.btcRef.h ? liveRefHash : null) },
+      { btcHeight: earliestConfirmHeight, inscriptionNumber: 0, getBlockHash: (h) => liveSpvHashes.get(h) ?? null },
       params,
     );
 

@@ -709,13 +709,21 @@ export function buildAndSignP2trKeyPathTx({
   });
 
   let totalOut = 0n;
+  let opReturnCount = 0;
   const normOutputs = outputs.map((out, idx) => {
     const amount = BigInt(out?.amount ?? out?.value);
-    if (amount < 330n || amount > MAX_BTC_SATS) throw new Error(`Output[${idx}] amount below Taproot dust or out of range: ${amount}`);
     const spk = out?.scriptPubKey instanceof Uint8Array
       ? out.scriptPubKey
       : (typeof out?.scriptPubKeyHex === 'string' ? hexToBytes(out.scriptPubKeyHex) : null);
     if (!spk || spk.length < 2) throw new Error(`Invalid output[${idx}] scriptPubKey`);
+    const isOpReturn = spk[0] === 0x6a && spk.length <= 83;
+    if (isOpReturn) {
+      if (amount !== 0n) throw new Error(`OP_RETURN output[${idx}] must have amount 0n, got ${amount}`);
+      opReturnCount++;
+      if (opReturnCount > 1) throw new Error('At most one OP_RETURN output is allowed per transaction');
+    } else if (amount < 330n || amount > MAX_BTC_SATS) {
+      throw new Error(`Output[${idx}] amount below Taproot dust or out of range: ${amount}`);
+    }
     totalOut += amount;
     return { amount, scriptPubKey: spk };
   });
@@ -770,4 +778,294 @@ export function buildAndSignP2trKeyPathTx({
     weight,
     vsize: Math.ceil(weight / 4),
   };
+}
+
+function bytesToBase64Pure(bytes) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    out += alphabet[b0 >> 2];
+    out += alphabet[((b0 & 3) << 4) | (b1 >> 4)];
+    out += has1 ? alphabet[((b1 & 15) << 2) | (b2 >> 6)] : '=';
+    out += has2 ? alphabet[b2 & 63] : '=';
+  }
+  return out;
+}
+
+function psbtKv(keyBytes, valBytes) {
+  return concatBytes(encodeVarInt(keyBytes.length), keyBytes, encodeVarInt(valBytes.length), valBytes);
+}
+
+/**
+ * Pure-JS BIP-174 unsigned PSBT builder for Xverse/Leather `signPsbt` payments
+ * (supports SegWit v0 P2WPKH, P2SH-P2WPKH with redeemScript, and Taproot v1 P2TR inputs,
+ * plus standard payment outputs and a single 0-sat OP_RETURN commitment output).
+ */
+export function buildUnsignedPsbtBase64({
+  inputs,
+  outputs,
+  version = 2,
+  lockTime = 0,
+  sequence = 0xfffffffd,
+}) {
+  if (!Array.isArray(inputs) || inputs.length === 0) throw new Error('PSBT requires at least one input');
+  if (!Array.isArray(outputs) || outputs.length === 0) throw new Error('PSBT requires at least one output');
+
+  const seen = new Set();
+  let totalIn = 0n;
+  const normInputs = inputs.map((inp, idx) => {
+    const txid = typeof inp?.txid === 'string' ? inp.txid.trim().toLowerCase() : '';
+    if (!HTLC_HEX64_RE.test(txid)) throw new Error(`Invalid PSBT input[${idx}] txid`);
+    if (!Number.isInteger(inp?.vout) || inp.vout < 0 || inp.vout > 0xffffffff) {
+      throw new Error(`Invalid PSBT input[${idx}] vout`);
+    }
+    const opKey = `${txid}:${inp.vout}`;
+    if (seen.has(opKey)) throw new Error(`Duplicate PSBT input outpoint: ${opKey}`);
+    seen.add(opKey);
+    const amount = BigInt(inp.value ?? inp.amount);
+    if (amount <= 0n || amount > MAX_BTC_SATS) throw new Error(`Invalid PSBT input[${idx}] value: ${amount}`);
+    const spk = inp.scriptPubKey instanceof Uint8Array
+      ? inp.scriptPubKey
+      : (typeof inp.scriptPubKeyHex === 'string' ? hexToBytes(inp.scriptPubKeyHex) : null);
+    if (!spk || spk.length < 2) throw new Error(`Invalid PSBT input[${idx}] scriptPubKey`);
+    const redeemScript = inp.redeemScript instanceof Uint8Array
+      ? inp.redeemScript
+      : (typeof inp.redeemScriptHex === 'string' ? hexToBytes(inp.redeemScriptHex) : null);
+    const tapInternalKey = inp.tapInternalKey instanceof Uint8Array
+      ? inp.tapInternalKey
+      : (typeof inp.tapInternalKeyHex === 'string' ? hexToBytes(inp.tapInternalKeyHex) : null);
+    totalIn += amount;
+    return {
+      prevTxidLE: new Uint8Array([...hexToBytes(txid)].reverse()),
+      vout: inp.vout,
+      amount,
+      scriptPubKey: spk,
+      redeemScript,
+      tapInternalKey,
+      sequence: (inp.sequence !== undefined ? inp.sequence : sequence) >>> 0,
+    };
+  });
+
+  let totalOut = 0n;
+  let opReturnCount = 0;
+  const normOutputs = outputs.map((out, idx) => {
+    const amount = BigInt(out?.amount ?? out?.value);
+    const spk = out?.scriptPubKey instanceof Uint8Array
+      ? out.scriptPubKey
+      : (typeof out?.scriptPubKeyHex === 'string' ? hexToBytes(out.scriptPubKeyHex) : null);
+    if (!spk || spk.length < 2) throw new Error(`Invalid PSBT output[${idx}] scriptPubKey`);
+    const isOpReturn = spk[0] === 0x6a && spk.length <= 83;
+    if (isOpReturn) {
+      if (amount !== 0n) throw new Error(`PSBT OP_RETURN output[${idx}] must have amount 0n`);
+      opReturnCount++;
+      if (opReturnCount > 1) throw new Error('At most one OP_RETURN output allowed in PSBT');
+    } else if (amount < 330n || amount > MAX_BTC_SATS) {
+      throw new Error(`PSBT output[${idx}] amount out of range: ${amount}`);
+    }
+    totalOut += amount;
+    return { amount, scriptPubKey: spk };
+  });
+  if (totalOut >= totalIn) {
+    throw new Error(`PSBT outputs (${totalOut} sats) must be strictly less than inputs (${totalIn} sats)`);
+  }
+
+  const unsignedTx = concatBytes(
+    u32LE(version),
+    encodeVarInt(normInputs.length),
+    ...normInputs.map((inp) => concatBytes(inp.prevTxidLE, u32LE(inp.vout), encodeVarInt(0), u32LE(inp.sequence))),
+    encodeVarInt(normOutputs.length),
+    ...normOutputs.map((out) => concatBytes(u64LE(out.amount), encodeVarInt(out.scriptPubKey.length), out.scriptPubKey)),
+    u32LE(lockTime),
+  );
+
+  const parts = [
+    new Uint8Array([0x70, 0x73, 0x62, 0x74, 0xff]), // "psbt\xff"
+    psbtKv(new Uint8Array([0x00]), unsignedTx),      // PSBT_GLOBAL_UNSIGNED_TX
+    new Uint8Array([0x00]),                          // global map terminator
+  ];
+
+  for (const inp of normInputs) {
+    const witnessUtxo = concatBytes(u64LE(inp.amount), encodeVarInt(inp.scriptPubKey.length), inp.scriptPubKey);
+    parts.push(psbtKv(new Uint8Array([0x01]), witnessUtxo)); // PSBT_IN_WITNESS_UTXO
+    if (inp.redeemScript) {
+      parts.push(psbtKv(new Uint8Array([0x04]), inp.redeemScript)); // PSBT_IN_REDEEM_SCRIPT
+    }
+    if (inp.tapInternalKey && inp.tapInternalKey.length === 32) {
+      parts.push(psbtKv(new Uint8Array([0x17]), inp.tapInternalKey)); // PSBT_IN_TAP_INTERNAL_KEY
+    }
+    parts.push(new Uint8Array([0x00])); // input map terminator
+  }
+  for (let i = 0; i < normOutputs.length; i++) {
+    parts.push(new Uint8Array([0x00])); // empty output map terminator
+  }
+
+  const psbtBytes = concatBytes(...parts);
+  return {
+    psbtBase64: bytesToBase64Pure(psbtBytes),
+    psbtHex: bytesToHex(psbtBytes),
+    feeSats: totalIn - totalOut,
+  };
+}
+
+// --- Pure-JS RIPEMD-160 & Base58Check (for Xverse P2SH-P2WPKH payment inputs) ---
+
+const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const B58_MAP = (() => {
+  const m = new Int16Array(128).fill(-1);
+  for (let i = 0; i < B58_ALPHABET.length; i++) m[B58_ALPHABET.charCodeAt(i)] = i;
+  return m;
+})();
+
+const RMD_RL = new Uint8Array([
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+  7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8,
+  3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12,
+  1, 9, 11, 10, 0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2,
+  4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13,
+]);
+const RMD_RR = new Uint8Array([
+  5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12,
+  6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8, 12, 4, 9, 1, 2,
+  15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13,
+  8, 6, 4, 1, 3, 11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14,
+  12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11,
+]);
+const RMD_SL = new Uint8Array([
+  11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8,
+  7, 6, 8, 13, 11, 9, 7, 15, 7, 12, 15, 9, 11, 7, 13, 12,
+  11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5,
+  11, 12, 14, 15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12,
+  9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11, 8, 5, 6,
+]);
+const RMD_SR = new Uint8Array([
+  8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6,
+  9, 13, 15, 7, 12, 8, 9, 11, 7, 7, 12, 7, 6, 15, 13, 11,
+  9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5,
+  15, 5, 8, 11, 14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8,
+  8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13, 11, 11,
+]);
+const RMD_KL = new Uint32Array([0x00000000, 0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xa953fd4e]);
+const RMD_KR = new Uint32Array([0x50a28be6, 0x5c4dd124, 0x6d703ef3, 0x7a6d76e9, 0x00000000]);
+
+function rotl32(x, n) {
+  return ((x << n) | (x >>> (32 - n))) >>> 0;
+}
+
+function rmdF(j, x, y, z) {
+  if (j < 16) return (x ^ y ^ z) >>> 0;
+  if (j < 32) return ((x & y) | (~x & z)) >>> 0;
+  if (j < 48) return ((x | ~y) ^ z) >>> 0;
+  if (j < 64) return ((x & z) | (y & ~z)) >>> 0;
+  return (x ^ (y | ~z)) >>> 0;
+}
+
+export function ripemd160(msg) {
+  const bytes = msg instanceof Uint8Array ? msg : new Uint8Array(msg);
+  const bitLen = BigInt(bytes.length) * 8n;
+  const padLen = ((56 - ((bytes.length + 1) % 64)) + 64) % 64;
+  const padded = new Uint8Array(bytes.length + 1 + padLen + 8);
+  padded.set(bytes, 0);
+  padded[bytes.length] = 0x80;
+  let bl = bitLen;
+  for (let i = 0; i < 8; i++) {
+    padded[padded.length - 8 + i] = Number(bl & 0xffn);
+    bl >>= 8n;
+  }
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+  const x = new Uint32Array(16);
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      const p = off + i * 4;
+      x[i] = (padded[p] | (padded[p + 1] << 8) | (padded[p + 2] << 16) | (padded[p + 3] << 24)) >>> 0;
+    }
+    let al = h0, blv = h1, cl = h2, dl = h3, el = h4;
+    let ar = h0, br = h1, cr = h2, dr = h3, er = h4;
+    for (let j = 0; j < 80; j++) {
+      const r = (j / 16) | 0;
+      const tl = (rotl32((al + rmdF(j, blv, cl, dl) + x[RMD_RL[j]] + RMD_KL[r]) >>> 0, RMD_SL[j]) + el) >>> 0;
+      al = el; el = dl; dl = rotl32(cl, 10); cl = blv; blv = tl;
+      const tr = (rotl32((ar + rmdF(79 - j, br, cr, dr) + x[RMD_RR[j]] + RMD_KR[r]) >>> 0, RMD_SR[j]) + er) >>> 0;
+      ar = er; er = dr; dr = rotl32(cr, 10); cr = br; br = tr;
+    }
+    const t = (h1 + cl + dr) >>> 0;
+    h1 = (h2 + dl + er) >>> 0;
+    h2 = (h3 + el + ar) >>> 0;
+    h3 = (h4 + al + br) >>> 0;
+    h4 = (h0 + blv + cr) >>> 0;
+    h0 = t;
+  }
+  const out = new Uint8Array(20);
+  const hs = [h0, h1, h2, h3, h4];
+  for (let i = 0; i < 5; i++) {
+    out[i * 4] = hs[i] & 0xff;
+    out[i * 4 + 1] = (hs[i] >>> 8) & 0xff;
+    out[i * 4 + 2] = (hs[i] >>> 16) & 0xff;
+    out[i * 4 + 3] = (hs[i] >>> 24) & 0xff;
+  }
+  return out;
+}
+
+export function hash160(bytes) {
+  return ripemd160(sha256(bytes));
+}
+
+export function decodeBase58Check(addr) {
+  if (typeof addr !== 'string' || addr.length < 26 || addr.length > 64) {
+    throw new Error('Invalid Base58Check length');
+  }
+  let zeros = 0;
+  while (zeros < addr.length && addr[zeros] === '1') zeros++;
+  let num = 0n;
+  for (let i = zeros; i < addr.length; i++) {
+    const code = addr.charCodeAt(i);
+    if (code >= 128 || B58_MAP[code] < 0) throw new Error('Invalid Base58 character');
+    num = num * 58n + BigInt(B58_MAP[code]);
+  }
+  const bytes = [];
+  while (num > 0n) {
+    bytes.push(Number(num & 0xffn));
+    num >>= 8n;
+  }
+  bytes.reverse();
+  const full = new Uint8Array(zeros + bytes.length);
+  full.set(bytes, zeros);
+  if (full.length < 5) throw new Error('Base58Check payload too short');
+  const payload = full.subarray(0, full.length - 4);
+  const checksum = full.subarray(full.length - 4);
+  const expected = sha256(sha256(payload));
+  for (let i = 0; i < 4; i++) {
+    if (checksum[i] !== expected[i]) throw new Error('Invalid Base58Check checksum');
+  }
+  return { version: payload[0], hash: payload.subarray(1) };
+}
+
+export function decodeP2shAddress(addr, network = 'signet') {
+  const { version, hash } = decodeBase58Check(addr);
+  const expectedVer = network === 'mainnet' ? 0x05 : 0xc4;
+  if (version !== expectedVer || hash.length !== 20) {
+    throw new Error(`Invalid ${network} P2SH address`);
+  }
+  const scriptPubKey = concatBytes(new Uint8Array([0xa9, 0x14]), hash, new Uint8Array([0x87]));
+  return { version, hash, scriptPubKey };
+}
+
+export function p2shP2wpkhRedeemScriptFromPubkey(compressedPubkeyHex) {
+  const pk = typeof compressedPubkeyHex === 'string' ? hexToBytes(compressedPubkeyHex.trim().toLowerCase()) : compressedPubkeyHex;
+  if (pk.length !== 33 || (pk[0] !== 0x02 && pk[0] !== 0x03)) {
+    throw new Error('Expected 33-byte compressed secp256k1 public key');
+  }
+  const pubHash = hash160(pk);
+  const redeemScript = concatBytes(new Uint8Array([0x00, 0x14]), pubHash);
+  const scriptHash = hash160(redeemScript);
+  const scriptPubKey = concatBytes(new Uint8Array([0xa9, 0x14]), scriptHash, new Uint8Array([0x87]));
+  return { redeemScript, scriptHash, scriptPubKey };
 }

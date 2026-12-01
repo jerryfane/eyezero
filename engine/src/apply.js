@@ -2,6 +2,7 @@
 // joint-validated batch selection/preview, uniform zero-MEV batch clearing, and applyBlock().
 
 import { I0_TOKEN_ID, UNIT, V1_MAINNET_PARAMS, blockRewardForHeight } from './constants.js';
+import { decodeSegwitAddress } from './btc-htlc.js';
 import {
   bytesToHex,
   hexToBytes,
@@ -20,6 +21,13 @@ import {
   targetToWork,
   validateBtcAnchor,
 } from './pow.js';
+import {
+  computeReservationId,
+  computeReservePowHash,
+  computeSellOrderId,
+  meetsLeadingZeroBits,
+  verifyBitcoinSpvPayment,
+} from './spv.js';
 import {
   addBalance,
   assertStateConservation,
@@ -153,6 +161,27 @@ export function canonicalizeTx(tx) {
       break;
     case 'HTLC_REFUND':
       out.swapId = tx.swapId;
+      break;
+    case 'ORDER_SELL_I0':
+      out.amountI0 = String(tx.amountI0);
+      out.btcSats = String(tx.btcSats);
+      out.btcAddress = tx.btcAddress;
+      break;
+    case 'ORDER_CANCEL':
+      out.orderId = tx.orderId;
+      break;
+    case 'ORDER_RESERVE':
+      out.orderId = tx.orderId;
+      out.powNonce = tx.powNonce;
+      break;
+    case 'ORDER_SPV_CLAIM':
+      out.orderId = tx.orderId;
+      out.btcBlockHeight = tx.btcBlockHeight;
+      out.rawHeaderHex = tx.rawHeaderHex;
+      out.rawTxHex = tx.rawTxHex;
+      out.txIndex = tx.txIndex;
+      out.siblings = Array.isArray(tx.siblings) ? tx.siblings.slice() : tx.siblings;
+      out.payVout = tx.payVout;
       break;
     case 'CANCEL':
       break;
@@ -423,11 +452,13 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null, 
     }
     if (contig.length > 0) queues.push({ sender, list: contig, idx: 0 });
   }
-  // Pre-index same-block token (LAUNCH) and HTLC (HTLC_LOCK) creators across all contiguous queues.
+  // Pre-index same-block token (LAUNCH), HTLC (HTLC_LOCK), and SPV sell order (ORDER_SELL_I0) creators.
   const knownTokens = new Set(state.tokens.keys());
   const knownHtlcs = new Set(state.htlcs.keys());
+  const knownOrders = new Set(state.sellOrders ? state.sellOrders.keys() : []);
   const pendingTokenCreators = new Set();
   const pendingHtlcCreators = new Set();
+  const pendingOrderCreators = new Set();
   for (const q of queues) {
     for (const tx of q.list) {
       if (tx.type === 'LAUNCH') {
@@ -436,6 +467,9 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null, 
       } else if (tx.type === 'HTLC_LOCK') {
         const sid = computeSwapId(state.chainId, tx.from, tx.nonce);
         if (!knownHtlcs.has(sid)) pendingHtlcCreators.add(sid);
+      } else if (tx.type === 'ORDER_SELL_I0') {
+        const oid = computeSellOrderId(state.chainId, tx.from, tx.nonce);
+        if (!knownOrders.has(oid)) pendingOrderCreators.add(oid);
       }
     }
   }
@@ -454,15 +488,22 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null, 
     ) {
       return false;
     }
+    if (
+      (tx.type === 'ORDER_CANCEL' || tx.type === 'ORDER_RESERVE' || tx.type === 'ORDER_SPV_CLAIM')
+      && !knownOrders.has(tx.orderId)
+      && pendingOrderCreators.has(tx.orderId)
+    ) {
+      return false;
+    }
     return true;
   };
   // Deterministic dependency-aware drain (ties broken by sender pubkey, never violating per-sender nonce order):
   //   - Never emit a BUY/SELL/token-TRANSFER before a queued LAUNCH that creates its tokenId,
-  //     nor an HTLC_CLAIM/REFUND before a queued HTLC_LOCK that creates its swapId.
-  //   - Among ready heads: phase 0 (TRANSFER/CANCEL/ready HTLC_CLAIM/REFUND) -> phase 1 (LAUNCH) -> phase 2 (BUY/SELL/HTLC_LOCK).
+  //     an HTLC_CLAIM/REFUND before a queued HTLC_LOCK, or ORDER_CANCEL/RESERVE/SPV_CLAIM before ORDER_SELL_I0.
+  //   - Among ready heads: phase 0 (TRANSFER/CANCEL/ready claims/cancels) -> phase 1 (LAUNCH) -> phase 2 (BUY/SELL/HTLC_LOCK/ORDER_SELL_I0/ORDER_RESERVE).
   const readyPhase = (type) => {
     if (type === 'LAUNCH') return 1;
-    if (type === 'BUY' || type === 'SELL' || type === 'HTLC_LOCK') return 2;
+    if (type === 'BUY' || type === 'SELL' || type === 'HTLC_LOCK' || type === 'ORDER_SELL_I0' || type === 'ORDER_RESERVE') return 2;
     return 0;
   };
   const selected = [];
@@ -490,21 +531,30 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null, 
       knownTokens.add(computeTokenId(state.chainId, tx));
     } else if (tx.type === 'HTLC_LOCK') {
       knownHtlcs.add(computeSwapId(state.chainId, tx.from, tx.nonce));
+    } else if (tx.type === 'ORDER_SELL_I0') {
+      knownOrders.add(computeSellOrderId(state.chainId, tx.from, tx.nonce));
     }
   }
   return selected;
 }
 
+export function isSellOrderLockedByReservation(order, curBtcHeight, params = V1_MAINNET_PARAMS) {
+  if (!order || !order.reservedBy) return false;
+  const confs = params.spvConfirmations ?? V1_MAINNET_PARAMS.spvConfirmations;
+  return curBtcHeight < (order.reserveExpiryBtcHeight + confs + 2);
+}
+
 // Execute deterministic state transition for a list of transactions inside a block.
 // `skipSigVerify` is strictly internal for pre-verified batches inside previewPending/selectCandidateTxs;
 // consensus applyBlock() ALWAYS passes skipSigVerify=false.
-function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = false } = {}) {
+function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = false, getBlockHash = null } = {}) {
   if (txs.length > params.maxTxsPerBlock) {
     throw new Error(`Block exceeds maxTxsPerBlock (${txs.length} > ${params.maxTxsPerBlock})`);
   }
 
   const expectedNonce = new Map();
   let zeroFeeCancels = 0;
+  let zeroFeeReserves = 0;
   for (const tx of txs) {
     assertCanonicalTxShape(tx);
     assertPubkey(tx.from, 'tx.from');
@@ -523,6 +573,7 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
     expectedNonce.set(tx.from, cur + 1);
   }
 
+  const maxZeroFeeReserves = params.spvMaxZeroFeeReservesPerBlock ?? V1_MAINNET_PARAMS.spvMaxZeroFeeReservesPerBlock;
   for (const tx of txs) {
     const fee = parseAmount(tx.fee ?? '0', 'fee', true);
     if (tx.type === 'CANCEL' && fee === 0n) {
@@ -532,6 +583,12 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
       zeroFeeCancels++;
       if (zeroFeeCancels > params.maxZeroFeeCancelsPerBlock) {
         throw new Error(`Block exceeds maxZeroFeeCancelsPerBlock (${params.maxZeroFeeCancelsPerBlock})`);
+      }
+    }
+    if (tx.type === 'ORDER_RESERVE' && fee === 0n) {
+      zeroFeeReserves++;
+      if (zeroFeeReserves > maxZeroFeeReserves) {
+        throw new Error(`Block exceeds spvMaxZeroFeeReservesPerBlock (${maxZeroFeeReserves})`);
       }
     }
     if (fee > 0n) {
@@ -677,6 +734,150 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         if (btcHeight < htlc.timeoutBtcHeight) throw new Error('HTLC timeout not yet reached');
         next.htlcs.delete(tx.swapId);
         addBalance(next, htlc.sender, I0_TOKEN_ID, htlc.amount);
+        break;
+      }
+
+      case 'ORDER_SELL_I0': {
+        const spvNetwork = params.spvNetwork ?? V1_MAINNET_PARAMS.spvNetwork;
+        const minSats = params.spvMinSats ?? V1_MAINNET_PARAMS.spvMinSats;
+        const maxOpen = params.spvMaxOpenOrdersPerSeller ?? V1_MAINNET_PARAMS.spvMaxOpenOrdersPerSeller;
+        const amountI0 = parseAmount(tx.amountI0, 'amountI0');
+        const btcSats = parseAmount(tx.btcSats, 'btcSats');
+        if (btcSats < minSats || btcSats > 2_100_000_000_000_000n) {
+          throw new Error(`ORDER_SELL_I0 btcSats (${btcSats}) must be between ${minSats} and 21M BTC`);
+        }
+        if (typeof tx.btcAddress !== 'string' || tx.btcAddress !== tx.btcAddress.toLowerCase()) {
+          throw new Error('ORDER_SELL_I0 btcAddress must be a canonical lowercase Bech32/Bech32m address');
+        }
+        decodeSegwitAddress(tx.btcAddress, spvNetwork);
+        let sellerOpen = 0;
+        for (const o of next.sellOrders.values()) {
+          if (o.seller === tx.from) sellerOpen++;
+        }
+        if (sellerOpen >= maxOpen) {
+          throw new Error(`Seller exceeds max open SPV sell orders (${maxOpen})`);
+        }
+        const orderId = computeSellOrderId(next.chainId, tx.from, tx.nonce);
+        if (next.sellOrders.has(orderId)) throw new Error(`Duplicate sell orderId ${orderId}`);
+        subBalance(next, tx.from, I0_TOKEN_ID, amountI0);
+        next.sellOrders.set(orderId, {
+          id: orderId,
+          seller: tx.from,
+          amountI0,
+          btcSats,
+          btcAddress: tx.btcAddress,
+          createdBtcHeight: btcHeight,
+          reservedBy: null,
+          reservationId: null,
+          reservedBtcHeight: 0,
+          reserveExpiryBtcHeight: 0,
+        });
+        break;
+      }
+
+      case 'ORDER_CANCEL': {
+        if (typeof tx.orderId !== 'string' || !HEX64_RE.test(tx.orderId)) {
+          throw new Error('Invalid ORDER_CANCEL orderId');
+        }
+        const order = next.sellOrders.get(tx.orderId);
+        if (!order) throw new Error(`Unknown or closed sell order ${tx.orderId}`);
+        if (tx.from !== order.seller) throw new Error('Only sell order seller may cancel');
+        if (isSellOrderLockedByReservation(order, btcHeight, params)) {
+          throw new Error(`Sell order ${tx.orderId} is actively reserved until Bitcoin block #${order.reserveExpiryBtcHeight + (params.spvConfirmations ?? V1_MAINNET_PARAMS.spvConfirmations) + 2}`);
+        }
+        next.sellOrders.delete(tx.orderId);
+        addBalance(next, order.seller, I0_TOKEN_ID, order.amountI0);
+        break;
+      }
+
+      case 'ORDER_RESERVE': {
+        if (typeof tx.orderId !== 'string' || !HEX64_RE.test(tx.orderId)) {
+          throw new Error('Invalid ORDER_RESERVE orderId');
+        }
+        const order = next.sellOrders.get(tx.orderId);
+        if (!order) throw new Error(`Unknown or closed sell order ${tx.orderId}`);
+        if (tx.from === order.seller) throw new Error('Seller cannot reserve their own sell order');
+        if (isSellOrderLockedByReservation(order, btcHeight, params)) {
+          throw new Error(`Sell order ${tx.orderId} is already reserved`);
+        }
+        if (!Number.isSafeInteger(tx.powNonce) || tx.powNonce < 0) {
+          throw new Error('ORDER_RESERVE powNonce must be a non-negative safe integer');
+        }
+        const powBits = params.spvReservePowBits ?? V1_MAINNET_PARAMS.spvReservePowBits;
+        const powHash = computeReservePowHash(next.chainId, tx.from, tx.nonce, order.id, tx.powNonce);
+        if (!meetsLeadingZeroBits(powHash, powBits)) {
+          throw new Error(`ORDER_RESERVE PoW failed (${powBits} leading zero bits required)`);
+        }
+        const maxBuyerRes = params.spvMaxActiveReservationsPerBuyer ?? V1_MAINNET_PARAMS.spvMaxActiveReservationsPerBuyer;
+        let buyerActive = 0;
+        for (const o of next.sellOrders.values()) {
+          if (o.reservedBy === tx.from && isSellOrderLockedByReservation(o, btcHeight, params)) buyerActive++;
+        }
+        if (buyerActive >= maxBuyerRes) {
+          throw new Error(`Buyer already holds max active SPV reservations (${maxBuyerRes})`);
+        }
+        const reserveWindow = params.spvReserveBtcBlocks ?? V1_MAINNET_PARAMS.spvReserveBtcBlocks;
+        order.reservedBy = tx.from;
+        order.reservationId = computeReservationId(next.chainId, order.id, tx.from, tx.nonce);
+        order.reservedBtcHeight = btcHeight;
+        order.reserveExpiryBtcHeight = btcHeight + reserveWindow;
+        break;
+      }
+
+      case 'ORDER_SPV_CLAIM': {
+        if (typeof tx.orderId !== 'string' || !HEX64_RE.test(tx.orderId)) {
+          throw new Error('Invalid ORDER_SPV_CLAIM orderId');
+        }
+        const order = next.sellOrders.get(tx.orderId);
+        if (!order) throw new Error(`Unknown or closed sell order ${tx.orderId}`);
+        if (!order.reservedBy || !order.reservationId) {
+          throw new Error(`Sell order ${tx.orderId} is not reserved`);
+        }
+        if (tx.from !== order.reservedBy) {
+          throw new Error('Only the active reservation holder may submit ORDER_SPV_CLAIM');
+        }
+        if (!Number.isInteger(tx.btcBlockHeight) || tx.btcBlockHeight < 1) {
+          throw new Error(`Invalid ORDER_SPV_CLAIM btcBlockHeight: ${tx.btcBlockHeight}`);
+        }
+        if (tx.btcBlockHeight <= order.reservedBtcHeight) {
+          throw new Error(`BTC payment block #${tx.btcBlockHeight} must be strictly after reservation block #${order.reservedBtcHeight}`);
+        }
+        if (tx.btcBlockHeight > order.reserveExpiryBtcHeight) {
+          throw new Error(`BTC payment block #${tx.btcBlockHeight} is after reservation deadline #${order.reserveExpiryBtcHeight}`);
+        }
+        const requiredConfs = params.spvConfirmations ?? V1_MAINNET_PARAMS.spvConfirmations;
+        if (tx.btcBlockHeight > btcHeight || (btcHeight - tx.btcBlockHeight + 1) < requiredConfs) {
+          throw new Error(`BTC payment at #${tx.btcBlockHeight} needs ${requiredConfs} confirmation(s) at btcRef #${btcHeight}`);
+        }
+        if (typeof getBlockHash !== 'function') {
+          throw new Error('btcContext.getBlockHash is required to verify ORDER_SPV_CLAIM');
+        }
+        const expectedBlockHash = getBlockHash(tx.btcBlockHeight);
+        if (typeof expectedBlockHash !== 'string' || !HEX64_RE.test(expectedBlockHash.toLowerCase())) {
+          throw new Error(`Missing verified Bitcoin block hash at height ${tx.btcBlockHeight} for ORDER_SPV_CLAIM`);
+        }
+        const spvNetwork = params.spvNetwork ?? V1_MAINNET_PARAMS.spvNetwork;
+        const spv = verifyBitcoinSpvPayment({
+          rawHeaderHex: tx.rawHeaderHex,
+          rawTxHex: tx.rawTxHex,
+          txIndex: tx.txIndex,
+          siblings: tx.siblings,
+          payVout: tx.payVout,
+          expectedBlockHash,
+          expectedBtcAddress: order.btcAddress,
+          expectedNetwork: spvNetwork,
+          minSats: order.btcSats,
+          expectedReservationId: order.reservationId,
+          maxTxBytes: params.spvMaxClaimTxBytes ?? V1_MAINNET_PARAMS.spvMaxClaimTxBytes,
+          maxProofBranches: params.spvMaxProofBranches ?? V1_MAINNET_PARAMS.spvMaxProofBranches,
+        });
+        const outpointKey = `${spv.txid}:${spv.payVout}`;
+        if (next.claimedBtcOutpoints.has(outpointKey)) {
+          throw new Error(`Bitcoin payment outpoint ${outpointKey} was already claimed`);
+        }
+        next.claimedBtcOutpoints.add(outpointKey);
+        next.sellOrders.delete(tx.orderId);
+        addBalance(next, order.reservedBy, I0_TOKEN_ID, order.amountI0);
         break;
       }
 
@@ -1023,7 +1224,7 @@ export function buildCandidateBlock(
   next.totalI0Minted += reward;
   addBalance(next, miner, I0_TOKEN_ID, reward);
 
-  executeBlockTxs(next, miner, canonicalTxs, btcRef.h, params);
+  executeBlockTxs(next, miner, canonicalTxs, btcRef.h, params, { getBlockHash: btcContext?.getBlockHash ?? null });
 
   const { stateRoot, checkpoint: encodedCp } = encodeStateCommitment(next, params);
   const diff = computeStateDiff(state, next);
@@ -1110,7 +1311,10 @@ export function applyBlock(state, block, btcContext, params = V1_MAINNET_PARAMS)
   addBalance(next, block.miner, I0_TOKEN_ID, reward);
 
   // Consensus path ALWAYS verifies every BIP-340 signature (skipSigVerify=false).
-  executeBlockTxs(next, block.miner, block.txs, block.btcRef.h, params, { skipSigVerify: false });
+  executeBlockTxs(next, block.miner, block.txs, block.btcRef.h, params, {
+    skipSigVerify: false,
+    getBlockHash: btcContext.getBlockHash,
+  });
 
   assertStateConservation(next, params);
 
@@ -1148,7 +1352,7 @@ export function previewPending(
   pendingTxs,
   previewBtcHeight,
   params = V1_MAINNET_PARAMS,
-  { minerPubkey = null, btcRef = null, verifiedSigs = null } = {},
+  { minerPubkey = null, btcRef = null, verifiedSigs = null, getBlockHash = null } = {},
 ) {
   const sigCache = verifiedSigs ?? new Set();
   const selected = resolvePendingMempool(state, pendingTxs, { verifiedSigs: sigCache, params });
@@ -1184,7 +1388,7 @@ export function previewPending(
     try {
       const candidateList = [...accepted, tx];
       const trial = baseTrialState();
-      executeBlockTxs(trial, miner, candidateList, previewBtcHeight, params, { skipSigVerify: true });
+      executeBlockTxs(trial, miner, candidateList, previewBtcHeight, params, { skipSigVerify: true, getBlockHash });
 
       // When building a real miner candidate, enforce the EXACT full accepted block byte budget
       // (including id placeholder, diff, checkpoint, and txs) BEFORE admitting the tx!

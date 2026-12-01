@@ -5,7 +5,7 @@
 
 import { createServer } from 'node:http';
 import { brotliDecompressSync } from 'node:zlib';
-import { decodeSegwitAddress } from '../engine/src/btc-htlc.js';
+import { decodeP2shAddress, decodeSegwitAddress } from '../engine/src/btc-htlc.js';
 import { readResponseBounded, selectVerifiedOrdEnvelope } from './ord-esplora.mjs';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
@@ -345,24 +345,33 @@ export function createSignetGateway({
 
       if (req.method === 'GET' && p.startsWith('/api/address/')) {
         const rest = p.slice('/api/address/'.length);
-        const m = rest.match(/^([^/]+)\/utxo$/);
+        const m = rest.match(/^([^/]+)\/(utxo|txs)$/);
         if (!m) {
           res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
-          return res.end('invalid address utxo path');
+          return res.end('invalid address path');
         }
         const rawAddr = m[1];
+        const kind = m[2];
+        let addr;
         try {
           decodeSegwitAddress(rawAddr, 'signet');
+          addr = rawAddr.toLowerCase();
         } catch {
-          res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
-          return res.end('invalid Signet segwit address');
+          try {
+            decodeP2shAddress(rawAddr, 'signet');
+            addr = rawAddr;
+          } catch {
+            res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
+            return res.end('invalid Signet address');
+          }
         }
-        const addr = rawAddr.toLowerCase();
-        const rawUtxos = await fetchEsplora(`/address/${addr}/utxo`, { maxBytes: MAX_BODY_BYTES });
-        const parsed = JSON.parse(rawUtxos);
+        const rawBody = await fetchEsplora(`/address/${addr}/${kind}`, {
+          maxBytes: kind === 'txs' ? MAX_TX_JSON_BYTES : MAX_BODY_BYTES,
+        });
+        const parsed = JSON.parse(rawBody);
         if (!Array.isArray(parsed)) {
           res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
-          return res.end('invalid upstream utxo response');
+          return res.end(`invalid upstream ${kind} response`);
         }
         res.writeHead(200, {
           'content-type': 'application/json',

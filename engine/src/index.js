@@ -5,3 +5,4 @@ export * from './pow.js';
 export * from './state.js';
 export * from './apply.js';
 export * from './btc-htlc.js';
+export * from './spv.js';

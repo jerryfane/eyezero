@@ -64,6 +64,10 @@ export function createGenesisState(genesisId, params = V1_MAINNET_PARAMS, genesi
     tokens,
     // swapId (64-hex) -> { id, sender, recipient, amount, hashlock, timeoutBtcHeight }
     htlcs: new Map(),
+    // orderId (64-hex) -> { id, seller, amountI0, btcSats, btcAddress, createdBtcHeight, reservedBy, reservationId, reservedBtcHeight, reserveExpiryBtcHeight }
+    sellOrders: new Map(),
+    // "${txid}:${vout}" -> prevents any Bitcoin SPV payment outpoint from being claimed twice
+    claimedBtcOutpoints: new Set(),
   };
 }
 
@@ -80,11 +84,20 @@ export function cloneState(state) {
   for (const [id, h] of state.htlcs) {
     htlcs.set(id, { ...h });
   }
+  const sellOrders = new Map();
+  if (state.sellOrders) {
+    for (const [id, o] of state.sellOrders) {
+      sellOrders.set(id, { ...o });
+    }
+  }
+  const claimedBtcOutpoints = new Set(state.claimedBtcOutpoints || []);
   return {
     ...state,
     accounts,
     tokens,
     htlcs,
+    sellOrders,
+    claimedBtcOutpoints,
   };
 }
 
@@ -217,6 +230,33 @@ function collectCanonicalEntries(state) {
     ]);
   }
 
+  if (state.sellOrders && state.sellOrders.size > 0) {
+    const sortedOrders = [...state.sellOrders.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const [, o] of sortedOrders) {
+      entries.push([
+        'o',
+        o.id,
+        o.seller,
+        o.amountI0.toString(),
+        o.btcSats.toString(),
+        o.btcAddress,
+        o.createdBtcHeight,
+        o.reservedBy ?? null,
+        o.reservationId ?? null,
+        o.reservedBtcHeight ?? 0,
+        o.reserveExpiryBtcHeight ?? 0,
+      ]);
+    }
+  }
+
+  if (state.claimedBtcOutpoints && state.claimedBtcOutpoints.size > 0) {
+    const sortedOutpoints = [...state.claimedBtcOutpoints].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const op of sortedOutpoints) {
+      entries.push(['u', op]);
+    }
+  }
+
   return entries;
 }
 
@@ -330,6 +370,8 @@ export function importCheckpointPages(pages, header = {}) {
   };
   const tokens = new Map();
   const htlcs = new Map();
+  const sellOrders = new Map();
+  const claimedBtcOutpoints = new Set();
   const pageHashes = [];
 
   for (let i = 0; i < totalPages; i++) {
@@ -382,6 +424,38 @@ export function importCheckpointPages(pages, header = {}) {
           hashlock,
           timeoutBtcHeight,
         });
+      } else if (kind === 'o') {
+        const [
+          ,
+          id,
+          seller,
+          amountI0,
+          btcSats,
+          btcAddress,
+          createdBtcHeight,
+          reservedBy = null,
+          reservationId = null,
+          reservedBtcHeight = 0,
+          reserveExpiryBtcHeight = 0,
+        ] = entry;
+        sellOrders.set(id, {
+          id,
+          seller,
+          amountI0: BigInt(amountI0),
+          btcSats: BigInt(btcSats),
+          btcAddress,
+          createdBtcHeight,
+          reservedBy,
+          reservationId,
+          reservedBtcHeight,
+          reserveExpiryBtcHeight,
+        });
+      } else if (kind === 'u') {
+        const [, outpoint] = entry;
+        if (typeof outpoint !== 'string' || !/^[0-9a-f]{64}:(?:0|[1-9]\d*)$/.test(outpoint)) {
+          throw new Error(`Invalid claimedBtcOutpoint in checkpoint: ${outpoint}`);
+        }
+        claimedBtcOutpoints.add(outpoint);
       } else {
         throw new Error(`Unknown checkpoint entry kind: ${kind}`);
       }
@@ -404,6 +478,8 @@ export function importCheckpointPages(pages, header = {}) {
     accounts,
     tokens,
     htlcs,
+    sellOrders,
+    claimedBtcOutpoints,
   };
 
   if (header.expectedStateRoot) {
@@ -481,6 +557,12 @@ export function assertStateConservation(state, params = V1_MAINNET_PARAMS) {
   for (const h of state.htlcs.values()) {
     if (h.amount <= 0n) throw new Error(`Invalid HTLC amount on ${h.id}`);
     i0Sum += h.amount;
+  }
+  if (state.sellOrders) {
+    for (const o of state.sellOrders.values()) {
+      if (o.amountI0 <= 0n) throw new Error(`Invalid sellOrder amountI0 on ${o.id}`);
+      i0Sum += o.amountI0;
+    }
   }
   if (i0Sum !== state.totalI0Minted) {
     throw new Error(`I0 conservation violated: accounted ${i0Sum} !== minted ${state.totalI0Minted}`);

@@ -3795,15 +3795,19 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       extractFn('spvOrderGraceEndHeight'),
       extractFn('isSpvOrderLocked'),
       extractFn('isSpvPayWindowSafe'),
-      extractFn('isSpvTermBoundReserveActive'),
+      extractFn('isHeightActivated'),
+      extractFn('hasKnownSpvPaymentAttempt'),
+      extractFn('countMyActiveSpvReservations'),
       extractFn('hasAcceptedPendingSpvClaim'),
+      extractFn('hasAcceptedPendingSpvUnreserve'),
       extractFn('selectUtxosForSpvPayment'),
       extractFn('matchSpvPaymentTxJson'),
       extractFn('findOpenTakerBuyFill'),
       extractFn('reserveSpvSellOrder'),
+      extractFn('unreserveSpvSellOrder'),
       extractFn('resolveMarketSwapQuote'),
       extractFn('renderSwapDesk'),
-      'globalThis.__spvUi = { getProjected, invalidateProjection, getSpvWatchState, setSpvWatchState, validatePendingTxAdmission, commitPendingTx, broadcastTx, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, isSpvTermBoundReserveActive, hasAcceptedPendingSpvClaim, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, reserveSpvSellOrder, resolveMarketSwapQuote, renderSwapDesk };',
+      'globalThis.__spvUi = { getProjected, invalidateProjection, getSpvWatchState, setSpvWatchState, validatePendingTxAdmission, commitPendingTx, broadcastTx, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, isHeightActivated, hasKnownSpvPaymentAttempt, countMyActiveSpvReservations, hasAcceptedPendingSpvClaim, hasAcceptedPendingSpvUnreserve, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, reserveSpvSellOrder, unreserveSpvSellOrder, resolveMarketSwapQuote, renderSwapDesk };',
     ].join('\n\n');
 
     const genesisId = `${'55'.repeat(32)}i0`;
@@ -4195,5 +4199,152 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const confCard = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-order-id'] === confOrderId);
     assert.equal(confCard.length, 1);
     assert.equal(collectText(confCard[0]).includes('SPV CLAIM QUEUED'), false, 'Projected cancel must NEVER render SPV CLAIM QUEUED');
+
+    // 9. Post-bond-activation DOM flow:
+    //    - Funded buyer sees "0.10 I0 DEPOSIT" and reserves 2 orders concurrently in the same block via production broadcastTx
+    //    - 0-I0 newcomer holding 1 active reservation sees "Max 1 free reservation active" on a 2nd open order
+    //    - Confirmed bonded reservation shows CANCEL RESERVATION (50% DEPOSIT BACK) when unpaid -> click queues ORDER_UNRESERVE & renders UNRESERVE QUEUED
+    //    - Paid reservation hides CANCEL RESERVATION and unreserveSpvSellOrder refuses fail-closed!
+    const bondState = E.cloneState(fundedState);
+    const fundedBuySk = '44'.repeat(32);
+    const fundedBuyPk = E.getPublicKeyHex(fundedBuySk);
+    bondState.accounts.set(fundedBuyPk, { nonce: 0, balances: new Map([[0, 20n * E.UNIT]]) });
+    bondState.totalI0Minted += 20n * E.UNIT;
+    curState = bondState;
+    curBtcHeightVal = E.V1_SIGNET_PARAMS.spvReserveBondActivationBtcHeight;
+    activePersonaObj.pk = fundedBuyPk;
+    activePersonaObj.sk = fundedBuySk;
+    pendingBySlot.clear();
+    ui.invalidateProjection();
+
+    const pOrderAId = E.computeSellOrderId(bondState.chainId, sameBlkSeller.pk, 1);
+    const pOrderBId = E.computeSellOrderId(bondState.chainId, sameBlkSeller.pk, 2);
+    for (const [n, sats] of [[1, '1000'], [2, '2000']]) {
+      const tx = E.signTx(bondState.chainId, {
+        type: 'ORDER_SELL_I0', from: sameBlkSeller.pk, amountI0: (10n * E.UNIT).toString(), btcSats: sats, btcAddress: fuelAddr, nonce: n, fee: '0',
+      }, sameBlkSeller.sk);
+      const a = ui.validatePendingTxAdmission(tx);
+      assert.equal(a.ok, true);
+      ui.commitPendingTx(a);
+    }
+    ctx.renderAll();
+    const cardA = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === pOrderAId)[0];
+    const cardB = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === pOrderBId)[0];
+    const btnA = findNodes(cardA, (n) => n.tag === 'button' && collectText(n).includes('0.10 I0 DEPOSIT'));
+    const btnB = findNodes(cardB, (n) => n.tag === 'button' && collectText(n).includes('0.10 I0 DEPOSIT'));
+    assert.equal(btnA.length, 1, 'Funded buyer must see 0.10 I0 DEPOSIT label on order A');
+    assert.equal(btnB.length, 1, 'Funded buyer must see 0.10 I0 DEPOSIT label on order B');
+
+    // Reserve BOTH orders concurrently via production broadcastTx!
+    lastActionMsg = null;
+    await btnA[0].onclick();
+    assert.equal(lastActionMsg?.cls, 'ok-b', `1st funded reserve failed: ${JSON.stringify(lastActionMsg)}`);
+    const cardB2 = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-pending-order-id'] === pOrderBId)[0];
+    const btnB2 = findNodes(cardB2, (n) => n.tag === 'button' && collectText(n).includes('0.10 I0 DEPOSIT'));
+    assert.equal(btnB2.length, 1, 'Funded buyer holding 1 reservation must STILL be able to reserve a 2nd order');
+    lastActionMsg = null;
+    await btnB2[0].onclick();
+    assert.equal(lastActionMsg?.cls, 'ok-b', `2nd funded reserve failed: ${JSON.stringify(lastActionMsg)}`);
+    const afterTwo = ui.getProjected();
+    assert.equal(afterTwo.projectedState.sellOrders.get(pOrderAId)?.reservedBy, fundedBuyPk);
+    assert.equal(afterTwo.projectedState.sellOrders.get(pOrderBId)?.reservedBy, fundedBuyPk);
+    assert.equal(afterTwo.projectedState.sellOrders.get(pOrderAId)?.reserveBondI0, 10_000_000n);
+    assert.equal(afterTwo.projectedState.sellOrders.get(pOrderBId)?.reserveBondI0, 10_000_000n);
+    assert.equal(E.getBalance(afterTwo.projectedState, fundedBuyPk, 0), 20n * E.UNIT - 20_000_000n);
+
+    // 0-I0 newcomer already holding 1 confirmed reservation sees "Max 1 free reservation active" on a 2nd open order
+    const unresState = E.cloneState(bondState);
+    const heldOrderId = E.computeSellOrderId(unresState.chainId, sameBlkSeller.pk, 10);
+    const openOrderId = E.computeSellOrderId(unresState.chainId, sameBlkSeller.pk, 11);
+    const resHeld = {
+      id: heldOrderId,
+      seller: sameBlkSeller.pk,
+      amountI0: 10n * E.UNIT,
+      btcSats: 1000n,
+      btcAddress: fuelAddr,
+      createdBtcHeight: curBtcHeightVal - 2,
+      reservedBy: sameBlkBuyer.pk,
+      reservationId: 'cd'.repeat(16),
+      reservedBtcHeight: curBtcHeightVal - 1,
+      reserveExpiryBtcHeight: curBtcHeightVal + 11,
+      reserveBondI0: 0n,
+    };
+    const openOrd = {
+      id: openOrderId,
+      seller: sameBlkSeller.pk,
+      amountI0: 10n * E.UNIT,
+      btcSats: 1500n,
+      btcAddress: fuelAddr,
+      createdBtcHeight: curBtcHeightVal - 2,
+      reservedBy: null,
+      reservationId: null,
+      reservedBtcHeight: 0,
+      reserveExpiryBtcHeight: 0,
+      reserveBondI0: 0n,
+    };
+    unresState.accounts.set(sameBlkBuyer.pk, { nonce: 1, balances: new Map([[0, 0n]]) });
+    unresState.sellOrders.set(heldOrderId, resHeld);
+    unresState.sellOrders.set(openOrderId, openOrd);
+    curState = unresState;
+    activePersonaObj.pk = sameBlkBuyer.pk;
+    activePersonaObj.sk = sameBlkBuyer.sk;
+    pendingBySlot.clear();
+    ui.invalidateProjection();
+    ctx.renderAll();
+    const openCardForNewcomer = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-order-id'] === openOrderId)[0];
+    assert.equal(findNodes(openCardForNewcomer, (n) => n.tag === 'button').length, 0, '0-I0 newcomer holding 1 reservation must NOT see a 2nd Reserve button');
+    assert.match(collectText(openCardForNewcomer), /Max 1 free reservation active/);
+
+    // Confirmed bonded reservation: unpaid shows CANCEL RESERVATION (50% DEPOSIT BACK), paid hides it & handler refuses!
+    const bondedHeld = {
+      ...resHeld,
+      reservedBy: fundedBuyPk,
+      reservationId: 'ef'.repeat(16),
+      reserveBondI0: 10_000_000n,
+    };
+    unresState.accounts.set(fundedBuyPk, { nonce: 1, balances: new Map([[0, 19n * E.UNIT]]) });
+    unresState.sellOrders.set(heldOrderId, bondedHeld);
+    activePersonaObj.pk = fundedBuyPk;
+    activePersonaObj.sk = fundedBuySk;
+    pendingBySlot.clear();
+    ui.invalidateProjection();
+
+    // When a BTC payment attempt is recorded in watch state — EVEN WITHOUT a txid (Xverse mempool path!) —
+    // Cancel button MUST be hidden AND unreserveSpvSellOrder MUST refuse fail-closed!
+    for (const watchSample of [
+      { status: 'mempool', txid: null, msg: 'Xverse payment broadcast (txid pending)' },
+      { status: 'mempool', txid: '99'.repeat(32), msg: 'paid' },
+    ]) {
+      ui.setSpvWatchState(bondedHeld, watchSample);
+      ctx.renderAll();
+      const paidCard = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-order-id'] === heldOrderId)[0];
+      assert.equal(findNodes(paidCard, (n) => n.tag === 'button' && collectText(n).includes('CANCEL RESERVATION')).length, 0, 'Paid reservation (even without txid) must NEVER render CANCEL RESERVATION');
+      lastActionMsg = null;
+      await ui.unreserveSpvSellOrder(bondedHeld);
+      assert.equal(lastActionMsg?.cls, 'err-b');
+      assert.match(lastActionMsg?.text || '', /Refusing to cancel reservation/i);
+    }
+
+    // Unknown account (not on-chain) must NOT be admitted for ORDER_UNRESERVE
+    const unknownSk = '55'.repeat(32);
+    const unknownPk = E.getPublicKeyHex(unknownSk);
+    const rogueUnres = E.signTx(unresState.chainId, {
+      type: 'ORDER_UNRESERVE', from: unknownPk, orderId: heldOrderId, reservationId: bondedHeld.reservationId, nonce: 1, fee: '0',
+    }, unknownSk);
+    assert.equal(ui.validatePendingTxAdmission(rogueUnres).ok, false, 'Unknown account ORDER_UNRESERVE must be rejected at mempool admission');
+
+    // Clear watch state (unpaid): Cancel button appears, click queues ORDER_UNRESERVE via production broadcastTx & renders UNRESERVE QUEUED
+    ui.setSpvWatchState(bondedHeld, null);
+    ctx.renderAll();
+    const unpaidCard = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-order-id'] === heldOrderId)[0];
+    const cancelResBtns = findNodes(unpaidCard, (n) => n.tag === 'button' && collectText(n).includes('CANCEL RESERVATION (50% DEPOSIT BACK)'));
+    assert.equal(cancelResBtns.length, 1, 'Unpaid bonded reservation must render CANCEL RESERVATION (50% DEPOSIT BACK)');
+    lastActionMsg = null;
+    await cancelResBtns[0].onclick();
+    assert.equal(lastActionMsg?.cls, 'ok-b', `Unreserve failed: ${JSON.stringify(lastActionMsg)}`);
+    assert.equal(ui.hasAcceptedPendingSpvUnreserve(heldOrderId), true);
+    const afterUnresCard = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-order-id'] === heldOrderId)[0];
+    assert.match(collectText(afterUnresCard), /UNRESERVE QUEUED/);
+    assert.equal(findNodes(afterUnresCard, (n) => n.tag === 'button').length, 0);
   });
 });

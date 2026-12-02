@@ -2151,11 +2151,9 @@
       if (existing && existing.tx.sig === tx.sig) return { ok: false, reason: 'Duplicate transaction signature' };
       if (existing) {
         const effectiveOrders = (tx.type === 'ORDER_RESERVE' && existing.tx?.type === 'ORDER_RESERVE' && fee === 0n && existing.fee === 0n)
-          ? E.collectEffectivePendingOrders(s, [...pendingBySlot.values()].map((e) => e.tx))
+          ? E.collectEffectivePendingOrders(s, null, pendingBySlot)
           : null;
-        const replaceDeadZeroFee = Boolean(effectiveOrders && E.canZeroFeeReserveReplaceSlot(existing, tx, fee, effectiveOrders));
-        const blockedByLiveZeroFee = Boolean(effectiveOrders && E.canZeroFeeReserveReplaceSlot({ tx, fee }, existing.tx, existing.fee, effectiveOrders));
-        if (blockedByLiveZeroFee || (!replaceDeadZeroFee && (fee < existing.fee || (fee === existing.fee && tx.sig >= existing.tx.sig)))) {
+        if (!E.shouldReplaceMempoolSlot(existing, tx, fee, effectiveOrders)) {
           return { ok: false, reason: 'Replacement fee too low for pending nonce' };
         }
       }
@@ -7463,6 +7461,7 @@
           : tx.type === 'ORDER_SELL_I0' ? `SELL ORDER ${fmtI0(BigInt(tx.amountI0))} I0 (${Number(tx.btcSats).toLocaleString()} sats)`
           : tx.type === 'ORDER_CANCEL' ? `CANCEL SELL ${shortId(tx.orderId)}`
           : tx.type === 'ORDER_RESERVE' ? `RESERVE ${shortId(tx.orderId)}`
+          : tx.type === 'ORDER_UNRESERVE' ? `UNRESERVE ${shortId(tx.orderId)}`
           : tx.type === 'ORDER_SPV_CLAIM' ? `SPV CLAIM ${shortId(tx.orderId)}`
           : tx.type === 'TRANSFER' ? `TRANSFER ${fmtI0(BigInt(tx.amount))} I0`
           : tx.type;
@@ -7661,14 +7660,35 @@
       );
     }
 
-    function isSpvTermBoundReserveActive(btcH = activeBtcHeight()) {
-      const actH = PARAMS.spvTermBoundReserveBtcHeight ?? 0;
-      return Number.isInteger(btcH) && btcH >= actH;
+    function isHeightActivated(activationH, btcH = activeBtcHeight()) {
+      return Number.isInteger(btcH) && btcH >= activationH;
+    }
+
+    function hasKnownSpvPaymentAttempt(order) {
+      if (!order) return false;
+      if (getPersistedSpvPaidRecord(order)) return true;
+      const w = getSpvWatchState(order);
+      if (!w) return false;
+      return Boolean(w.txid || w.status === 'mempool' || w.status === 'confirmed' || w.status === 'claimed');
+    }
+
+    function countMyActiveSpvReservations(projState, curBtcH = activeBtcHeight()) {
+      if (!projState?.sellOrders) return 0;
+      let count = 0;
+      for (const o of projState.sellOrders.values()) {
+        if (o.reservedBy === activePersona.pk && isSpvOrderLocked(o, curBtcH + 1)) count++;
+      }
+      return count;
     }
 
     function hasAcceptedPendingSpvClaim(orderId, acceptedTxs = null) {
       const list = Array.isArray(acceptedTxs) ? acceptedTxs : (getProjected()?.accepted || []);
       return list.some((tx) => tx?.type === 'ORDER_SPV_CLAIM' && tx.orderId === orderId);
+    }
+
+    function hasAcceptedPendingSpvUnreserve(orderId, acceptedTxs = null) {
+      const list = Array.isArray(acceptedTxs) ? acceptedTxs : (getProjected()?.accepted || []);
+      return list.some((tx) => tx?.type === 'ORDER_UNRESERVE' && tx.orderId === orderId);
     }
 
     function findOpenTakerBuyFill(takerPk, makerPk, quoteId, net) {
@@ -7701,7 +7721,7 @@
         const existingSlot = pendingBySlot.get(`${activePersona.pk}:${nonce}`);
         let reserveFee = feeForNonce(activePersona.pk, nonce);
         if (existingSlot && existingSlot.fee === 0n && existingSlot.tx?.type === 'ORDER_RESERVE') {
-          const effectiveOrders = E.collectEffectivePendingOrders(s, [...pendingBySlot.values()].map((e) => e.tx));
+          const effectiveOrders = E.collectEffectivePendingOrders(s, null, pendingBySlot);
           if (!E.isOrderReserveCompatibleWithOrders(existingSlot.tx, effectiveOrders)) {
             reserveFee = '0';
           }
@@ -7715,20 +7735,66 @@
           nonce,
           fee: reserveFee,
         };
-        if (isSpvTermBoundReserveActive()) {
+        if (isHeightActivated(PARAMS.spvTermBoundReserveBtcHeight)) {
           reservePayload.expectedAmountI0 = order.amountI0.toString();
           reservePayload.expectedBtcSats = order.btcSats.toString();
           reservePayload.expectedBtcAddress = order.btcAddress;
         }
         const tx = E.signTx(s.chainId, reservePayload, activePersona.sk);
         const live = await broadcastTx(tx);
+        const projOrder = getProjected()?.projectedState?.sellOrders?.get(order.id);
+        const postedBond = projOrder?.reserveBondI0 ?? 0n;
+        const bondNote = postedBond > 0n
+          ? ` (${fmtI0(postedBond)} I0 deposit locked: 75% back on claim, 50% back on early cancel)`
+          : '';
         showMsg(
           'action-msg',
-          `Step 1 done: Reserved ${fmtI0(order.amountI0)} I0 (${live ? 'gossiped on #i0-tx' : 'local mempool'}). Once confirmed in 1 EyeZero block, pay ${Number(order.btcSats).toLocaleString()} sats directly to seller.`,
+          `Step 1 done: Reserved ${fmtI0(order.amountI0)} I0${bondNote} (${live ? 'gossiped on #i0-tx' : 'local mempool'}). Once confirmed in 1 EyeZero block, pay ${Number(order.btcSats).toLocaleString()} sats directly to seller.`,
           'ok-b',
         );
       } catch (err) {
         showMsg('action-msg', `Reserve error: ${err?.message || err}`, 'err-b');
+      } finally {
+        spvActionInFlight = false;
+        renderAll();
+      }
+    }
+
+    async function unreserveSpvSellOrder(order) {
+      if (spvActionInFlight) return;
+      const s = activeState();
+      if (!s || !order || !order.reservationId) return;
+      if (hasKnownSpvPaymentAttempt(order)) {
+        const txid = getPersistedSpvPaidRecord(order)?.txid || getSpvWatchState(order)?.txid || null;
+        showMsg(
+          'action-msg',
+          `Refusing to cancel reservation: BTC payment${txid ? ` ${shortId(txid)}` : ''} was already sent — wait for auto-claim.`,
+          'err-b',
+        );
+        return;
+      }
+      spvActionInFlight = true;
+      renderAll();
+      try {
+        const nonce = nextNonceFor(activePersona.pk);
+        const tx = E.signTx(s.chainId, {
+          type: 'ORDER_UNRESERVE',
+          from: activePersona.pk,
+          orderId: order.id,
+          reservationId: order.reservationId,
+          nonce,
+          fee: feeForNonce(activePersona.pk, nonce),
+        }, activePersona.sk);
+        const live = await broadcastTx(tx);
+        const bond = order.reserveBondI0 ?? 0n;
+        const bondNote = bond > 0n ? ' (50% deposit refunded to you, 50% to seller)' : '';
+        showMsg(
+          'action-msg',
+          `Queued ORDER_UNRESERVE for ${shortId(order.id)}${bondNote}${live ? ' -> #i0-tx live' : ''}.`,
+          'ok-b',
+        );
+      } catch (err) {
+        showMsg('action-msg', `Cancel reservation error: ${err?.message || err}`, 'err-b');
       } finally {
         spvActionInFlight = false;
         renderAll();
@@ -8065,7 +8131,7 @@
       const spvNet = activeSpvNetwork();
       if (!s || !order || order.reservedBy !== activePersona.pk || !order.reservationId) return false;
       if (isSimulatedView() || !ordConfirmationVerified || spvNet !== 'signet') return false;
-      if (hasAcceptedPendingSpvClaim(order.id)) return false;
+      if (hasAcceptedPendingSpvClaim(order.id) || hasAcceptedPendingSpvUnreserve(order.id)) return false;
 
       const sellerSpkHex = E.bytesToHex(E.addressToScriptPubKey(order.btcAddress, spvNet));
       const expectedOpRetHex = E.bytesToHex(E.encodeSpvOpReturnScript(order.reservationId));
@@ -8193,7 +8259,9 @@
       if (!s || isSimulatedView() || !ordConfirmationVerified || activeSpvNetwork() !== 'signet') return;
       if (!s.sellOrders || s.sellOrders.size === 0) return;
       const accepted = getProjected()?.accepted || [];
-      const myOrders = [...s.sellOrders.values()].filter((o) => o.reservedBy === activePersona.pk && !hasAcceptedPendingSpvClaim(o.id, accepted));
+      const myOrders = [...s.sellOrders.values()].filter(
+        (o) => o.reservedBy === activePersona.pk && !hasAcceptedPendingSpvClaim(o.id, accepted) && !hasAcceptedPendingSpvUnreserve(o.id, accepted),
+      );
       if (!myOrders.length) return;
       spvAutoPollBusy = true;
       try {
@@ -8478,6 +8546,31 @@
           if (btnRow.childNodes.length) card.appendChild(btnRow);
           return card;
         };
+        const bondActive = isHeightActivated(PARAMS.spvReserveBondActivationBtcHeight, curBtcH);
+        const myActiveResCount = countMyActiveSpvReservations(projectedState, curBtcH);
+        const appendReserveControl = (btnRow, order, { pending }) => {
+          const tier = E.resolveSpvReserveTier(projectedState, activePersona.pk, order.amountI0, curBtcH, PARAMS);
+          if (myActiveResCount >= tier.maxActive) {
+            btnRow.appendChild(el('span', { class: 'warn num', style: 'font-size:10.5px' },
+              tier.funded
+                ? `Max ${tier.maxActive} active reservations reached — complete or cancel one first.`
+                : tier.bondActive
+                  ? `Max ${tier.maxActive} free reservation active (hold ≥ ${fmtI0(tier.requiredBondI0)} I0 deposit for up to ${PARAMS.spvFundedMaxActiveReservationsPerBuyer}).`
+                  : `Max ${tier.maxActive} active reservation reached.`,
+            ));
+            return;
+          }
+          const costTag = tier.funded ? `${fmtI0(tier.bondI0)} I0 DEPOSIT` : (pending ? '0 I0' : '0 I0 NEEDED');
+          const label = pending
+            ? `1. RESERVE ${fmtI0(order.amountI0)} I0 NOW (SAME BLK · ${costTag})`
+            : `1. RESERVE ${fmtI0(order.amountI0)} I0 (${costTag})`;
+          btnRow.appendChild(el('button', {
+            class: 'btn-pri ok-f',
+            style: 'height:26px;font-size:10.5px',
+            disabled: spvActionInFlight,
+            onclick: () => reserveSpvSellOrder(order),
+          }, label));
+        };
         const cards = [];
         for (const o of confirmedOrders) {
           const projO = projectedState?.sellOrders?.get(o.id) || null;
@@ -8488,37 +8581,42 @@
           const graceEnd = spvOrderGraceEndHeight(o);
           const pendResBy = (projO && projO.reservationId && projO.reservationId !== o.reservationId) ? projO.reservedBy : null;
           const pendClaim = hasAcceptedPendingSpvClaim(o.id, accepted);
+          const pendUnreserve = hasAcceptedPendingSpvUnreserve(o.id, accepted);
           const watch = getSpvWatchState(o);
           const paidRec = reservedByMe ? getPersistedSpvPaidRecord(o) : null;
           const knownPayTxid = paidRec?.txid || watch?.txid || null;
+          const paymentAttempted = reservedByMe && hasKnownSpvPaymentAttempt(o);
           const statusTag = pendClaim
             ? el('span', { class: 'tag ok' }, 'SPV CLAIM QUEUED')
-            : reservedByMe
-              ? el('span', { class: 'tag cyan' }, knownPayTxid ? `PAYMENT SENT (${shortId(knownPayTxid)})` : payWindowSafe ? `RESERVED BY YOU (PAY BEFORE BTC #${o.reserveExpiryBtcHeight - SPV_UI_PAY_SAFETY_MARGIN + 1})` : `TOO CLOSE / EXPIRED (GRACE #${graceEnd})`)
-              : locked
-                ? el('span', { class: 'tag warn' }, `RESERVED BY ${shortId(o.reservedBy)} (UNTIL #${graceEnd})`)
-                : pendResBy === activePersona.pk
-                  ? el('span', { class: 'tag cyan' }, 'RESERVED BY YOU (1 BLK)')
-                  : pendResBy
-                    ? el('span', { class: 'tag warn' }, `RESERVE QUEUED (${shortId(pendResBy)})`)
-                    : el('span', { class: 'tag ok' }, 'OPEN · 0-I0 READY');
+            : pendUnreserve
+              ? el('span', { class: 'tag warn' }, 'UNRESERVE QUEUED')
+              : reservedByMe
+                ? el('span', { class: 'tag cyan' }, paymentAttempted ? (knownPayTxid ? `PAYMENT SENT (${shortId(knownPayTxid)})` : 'PAYMENT SENT · DETECTING') : payWindowSafe ? `RESERVED BY YOU (PAY BEFORE BTC #${o.reserveExpiryBtcHeight - SPV_UI_PAY_SAFETY_MARGIN + 1})` : `TOO CLOSE / EXPIRED (GRACE #${graceEnd})`)
+                : locked
+                  ? el('span', { class: 'tag warn' }, `RESERVED BY ${shortId(o.reservedBy)} (UNTIL #${graceEnd})`)
+                  : pendResBy === activePersona.pk
+                    ? el('span', { class: 'tag cyan' }, 'RESERVED BY YOU (1 BLK)')
+                    : pendResBy
+                      ? el('span', { class: 'tag warn' }, `RESERVE QUEUED (${shortId(pendResBy)})`)
+                      : el('span', { class: 'tag ok' }, 'OPEN · 0-I0 READY');
 
           const btnRow = el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center' });
           const extraNodes = [];
           if (isMine) {
             if (!locked) {
+              const expiredBond = o.reserveBondI0 ?? 0n;
               btnRow.appendChild(el('button', {
                 class: 'btn-ghost',
                 style: 'height:25px;font-size:10.5px;color:var(--bad)',
                 disabled: spvActionInFlight,
                 onclick: () => cancelSpvSellOrder(o),
-              }, 'CANCEL & REFUND I0'));
+              }, expiredBond > 0n ? `CANCEL & REFUND I0 (+${fmtI0(expiredBond)} DEPOSIT)` : 'CANCEL & REFUND I0'));
             } else {
               btnRow.appendChild(el('span', { class: 'warn num', style: 'font-size:10.5px' }, `Locked by buyer until BTC #${graceEnd} (seller can stay offline).`));
             }
-          } else if (reservedByMe && !pendClaim) {
-            if (knownPayTxid) {
-              btnRow.appendChild(el('span', { class: 'tag cyan num', style: 'font-size:10.5px' }, `PAID (${shortId(knownPayTxid)}) · AUTO-CLAIMING`));
+          } else if (reservedByMe && !pendClaim && !pendUnreserve) {
+            if (paymentAttempted) {
+              btnRow.appendChild(el('span', { class: 'tag cyan num', style: 'font-size:10.5px' }, knownPayTxid ? `PAID (${shortId(knownPayTxid)}) · AUTO-CLAIMING` : 'PAYMENT SENT · AUTO-CLAIMING'));
             } else if (payWindowSafe && canFundEscrow && spvNet === 'signet') {
               btnRow.appendChild(el('button', {
                 class: 'btn-pri cyan-f',
@@ -8550,14 +8648,23 @@
                 },
               }, 'CHECK PAYMENT & CLAIM I0'));
             }
+            if (bondActive && locked && !paymentAttempted && curBtcH + 1 <= o.reserveExpiryBtcHeight) {
+              const bond = o.reserveBondI0 ?? 0n;
+              btnRow.appendChild(el('button', {
+                class: 'btn-ghost',
+                style: 'height:26px;font-size:10.5px;color:var(--bad)',
+                disabled: spvActionInFlight,
+                onclick: () => unreserveSpvSellOrder(o),
+              }, bond > 0n ? 'CANCEL RESERVATION (50% DEPOSIT BACK)' : 'CANCEL RESERVATION'));
+            }
+            if ((o.reserveBondI0 ?? 0n) > 0n) {
+              extraNodes.push(el('div', { class: 'dim num', style: 'font-size:10px' }, `Deposit locked: ${fmtI0(o.reserveBondI0)} I0 (75% back on claim · 50% back on early cancel · 0% if expired)`));
+            }
             extraNodes.push(el('div', { class: 'dim num', style: 'font-size:10px' }, `OP_RETURN tag: ${E.bytesToHex(E.encodeSpvOpReturnScript(o.reservationId))} · auto-claims in 0 clicks after ${PARAMS.spvConfirmations} BTC conf`));
+          } else if (reservedByMe && pendUnreserve) {
+            btnRow.appendChild(el('span', { class: 'warn num', style: 'font-size:10.5px' }, 'Cancel reservation queued — releasing order in the next EyeZero block...'));
           } else if (!locked && !pendResBy) {
-            btnRow.appendChild(el('button', {
-              class: 'btn-pri ok-f',
-              style: 'height:26px;font-size:10.5px',
-              disabled: spvActionInFlight,
-              onclick: () => reserveSpvSellOrder(o),
-            }, `1. RESERVE ${fmtI0(o.amountI0)} I0 (0 I0 NEEDED)`));
+            appendReserveControl(btnRow, o, { pending: false });
           } else if (pendResBy) {
             btnRow.appendChild(el('span', { class: 'warn num', style: 'font-size:10.5px' }, 'Reservation queued — waiting for 1 EyeZero block to unlock BTC payment...'));
           }
@@ -8567,7 +8674,7 @@
           }
           cards.push(buildSpvOrderCard(o, { pending: false, statusTag, btnRow, extraNodes }));
         }
-        const sameBlockReserveActive = isSpvTermBoundReserveActive(curBtcH);
+        const sameBlockReserveActive = isHeightActivated(PARAMS.spvTermBoundReserveBtcHeight, curBtcH);
         for (const projOrder of pendingOrders) {
           const pIsMine = projOrder.seller === activePersona.pk;
           const pReservedBy = projOrder.reservedBy || null;
@@ -8586,12 +8693,7 @@
           } else if (pReservedByMe) {
             pBtnRow.appendChild(el('span', { class: 'cyan num', style: 'font-size:10.5px' }, 'Your reservation lands in the same EyeZero block as this sell order — 2. PAY unlocks once confirmed!'));
           } else if (!pReservedBy && sameBlockReserveActive) {
-            pBtnRow.appendChild(el('button', {
-              class: 'btn-pri ok-f',
-              style: 'height:26px;font-size:10.5px',
-              disabled: spvActionInFlight,
-              onclick: () => reserveSpvSellOrder(projOrder),
-            }, `1. RESERVE ${fmtI0(projOrder.amountI0)} I0 NOW (SAME BLK · 0 I0)`));
+            appendReserveControl(pBtnRow, projOrder, { pending: true });
           } else if (!pReservedBy) {
             pBtnRow.appendChild(el('span', { class: 'dim num', style: 'font-size:10.5px' }, `Same-block reserve activates at BTC #${PARAMS.spvTermBoundReserveBtcHeight ?? 0}.`));
           } else {

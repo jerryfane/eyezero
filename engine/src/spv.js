@@ -3,6 +3,7 @@
 // Runs identically inside ord's iframe sandbox (G_rules) and Node.js.
 
 import { addressToScriptPubKey } from './btc-htlc.js';
+import { V1_MAINNET_PARAMS } from './constants.js';
 import { bytesToHex, concatBytes, hexToBytes, sha256, sha256Hex } from './crypto.js';
 
 const SPV_HEX64_RE = /^[0-9a-f]{64}$/;
@@ -46,6 +47,22 @@ export function computeReservationId(chainId, orderId, buyerPubkey, nonce) {
 
 export function computeReservePowHash(chainId, buyerPubkey, nonce, orderId, powNonce) {
   return sha256Hex(`eyezero:v1:spv-reserve-pow:${chainId}:${buyerPubkey}:${nonce}:${orderId}:${powNonce}`);
+}
+
+export function computeSpvReserveBondI0(orderAmountI0, params = V1_MAINNET_PARAMS) {
+  const amt = typeof orderAmountI0 === 'bigint' ? orderAmountI0 : BigInt(orderAmountI0);
+  if (amt <= 0n) return 0n;
+  const pct = (amt * params.spvReserveBondBps) / params.bpsDenom;
+  return pct > params.spvReserveBondMinI0 ? pct : params.spvReserveBondMinI0;
+}
+
+export function splitSpvReserveBond(bondI0, sellerShareBps, params = V1_MAINNET_PARAMS) {
+  const bond = typeof bondI0 === 'bigint' ? bondI0 : BigInt(bondI0 ?? 0n);
+  if (bond <= 0n) return { sellerI0: 0n, buyerRefundI0: 0n };
+  const denom = params.bpsDenom;
+  const clampedBps = sellerShareBps < 0n ? 0n : (sellerShareBps > denom ? denom : sellerShareBps);
+  const sellerI0 = (bond * clampedBps) / denom;
+  return { sellerI0, buyerRefundI0: bond - sellerI0 };
 }
 
 export function meetsLeadingZeroBits(hex64, bits) {

@@ -230,7 +230,8 @@ function collectCanonicalEntries(state) {
     const sortedOrders = [...state.sellOrders.entries()]
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     for (const [, o] of sortedOrders) {
-      entries.push([
+      const bond = o.reserveBondI0 ?? 0n;
+      const row = [
         'o',
         o.id,
         o.seller,
@@ -242,7 +243,9 @@ function collectCanonicalEntries(state) {
         o.reservationId ?? null,
         o.reservedBtcHeight ?? 0,
         o.reserveExpiryBtcHeight ?? 0,
-      ]);
+      ];
+      if (bond > 0n) row.push(bond.toString());
+      entries.push(row);
     }
   }
 
@@ -413,6 +416,9 @@ export function importCheckpointPages(pages, header = {}) {
           timeoutBtcHeight,
         });
       } else if (kind === 'o') {
+        if (entry.length !== 11 && entry.length !== 12) {
+          throw new Error(`Malformed sell order tuple length in checkpoint: ${entry.length}`);
+        }
         const [
           ,
           id,
@@ -425,6 +431,7 @@ export function importCheckpointPages(pages, header = {}) {
           reservationId = null,
           reservedBtcHeight = 0,
           reserveExpiryBtcHeight = 0,
+          reserveBondRaw,
         ] = entry;
         if (
           typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id) ||
@@ -437,6 +444,16 @@ export function importCheckpointPages(pages, header = {}) {
           !Number.isInteger(reserveExpiryBtcHeight) || reserveExpiryBtcHeight < 0
         ) {
           throw new Error(`Malformed sell order entry in checkpoint: ${id}`);
+        }
+        let parsedBond = 0n;
+        if (entry.length === 12) {
+          if (typeof reserveBondRaw !== 'string' || !/^[1-9]\d*$/.test(reserveBondRaw)) {
+            throw new Error(`Invalid sell order reserveBondI0 in checkpoint: ${id}`);
+          }
+          parsedBond = BigInt(reserveBondRaw);
+          if (reservedBy === null) {
+            throw new Error(`Sell order has non-zero reserveBondI0 without reservedBy in checkpoint: ${id}`);
+          }
         }
         const parsedAmount = BigInt(amountI0);
         const parsedSats = BigInt(btcSats);
@@ -454,6 +471,7 @@ export function importCheckpointPages(pages, header = {}) {
           reservationId,
           reservedBtcHeight,
           reserveExpiryBtcHeight,
+          reserveBondI0: parsedBond,
         });
       } else {
         throw new Error(`Unknown checkpoint entry kind: ${kind}`);
@@ -559,7 +577,10 @@ export function assertStateConservation(state, params = V1_MAINNET_PARAMS) {
   if (state.sellOrders) {
     for (const o of state.sellOrders.values()) {
       if (o.amountI0 <= 0n) throw new Error(`Invalid sellOrder amountI0 on ${o.id}`);
-      i0Sum += o.amountI0;
+      const bond = o.reserveBondI0 ?? 0n;
+      if (bond < 0n) throw new Error(`Invalid sellOrder reserveBondI0 on ${o.id}`);
+      if (!o.reservedBy && bond > 0n) throw new Error(`Unreserved sellOrder ${o.id} holds non-zero reserveBondI0`);
+      i0Sum += o.amountI0 + bond;
     }
   }
   if (i0Sum !== state.totalI0Minted) {

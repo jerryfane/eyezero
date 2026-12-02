@@ -80,10 +80,22 @@ export const V1_MAINNET_PARAMS = Object.freeze({
   spvMaxProofBranches: 24,
   spvMaxOpenOrdersPerSeller: 16,
   spvMaxActiveReservationsPerBuyer: 1,
+  spvFundedMaxActiveReservationsPerBuyer: 5,
   spvMaxZeroFeeReservesPerBlock: 4,
+  // Escrowed reservation deposit for funded buyers (1% of order I0, min 0.10 I0):
+  //   - Complete (ORDER_SPV_CLAIM): 25% of deposit (0.25% of order) -> seller, 75% refunded to buyer.
+  //   - Early cancel (ORDER_UNRESERVE before expiry): 50% of deposit -> seller, 50% refunded to buyer.
+  //   - Ghost / expire (or cancel after payment deadline): 100% of deposit -> seller.
+  // Newcomers with balance < deposit stay free (0 I0) and capped at spvMaxActiveReservationsPerBuyer (1).
+  spvReserveBondBps: 100n,
+  spvReserveBondMinI0: 10_000_000n,
+  spvReserveCompleteSellerBps: 2_500n,
+  spvReserveCancelSellerBps: 5_000n,
   // Consensus activation height (btcRef.h) for term-bound ORDER_RESERVE and same-block reservations.
   // Before this height, legacy 2-field ORDER_RESERVE rules apply verbatim for exact historical replay.
   spvTermBoundReserveBtcHeight: 0,
+  // Consensus activation height (btcRef.h) for funded-buyer reservation deposit, multi-reserve cap, and ORDER_UNRESERVE.
+  spvReserveBondActivationBtcHeight: 0,
 });
 
 export const V1_SIGNET_PARAMS = Object.freeze({
@@ -95,6 +107,7 @@ export const V1_SIGNET_PARAMS = Object.freeze({
   spvReservePowBits: 12,
   spvConfirmations: 1,
   spvTermBoundReserveBtcHeight: 333304,
+  spvReserveBondActivationBtcHeight: 333436,
 });
 
 export const V1_TEST_PARAMS = Object.freeze({

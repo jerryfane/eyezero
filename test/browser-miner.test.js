@@ -3795,8 +3795,8 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       extractFn('spvOrderGraceEndHeight'),
       extractFn('isSpvOrderLocked'),
       extractFn('isSpvPayWindowSafe'),
-      extractFn('isSpvTermBoundReserveActive'),
-      extractFn('isSpvReserveBondActive'),
+      extractFn('isHeightActivated'),
+      extractFn('hasKnownSpvPaymentAttempt'),
       extractFn('countMyActiveSpvReservations'),
       extractFn('hasAcceptedPendingSpvClaim'),
       extractFn('hasAcceptedPendingSpvUnreserve'),
@@ -3807,7 +3807,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
       extractFn('unreserveSpvSellOrder'),
       extractFn('resolveMarketSwapQuote'),
       extractFn('renderSwapDesk'),
-      'globalThis.__spvUi = { getProjected, invalidateProjection, getSpvWatchState, setSpvWatchState, validatePendingTxAdmission, commitPendingTx, broadcastTx, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, isSpvTermBoundReserveActive, isSpvReserveBondActive, countMyActiveSpvReservations, hasAcceptedPendingSpvClaim, hasAcceptedPendingSpvUnreserve, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, reserveSpvSellOrder, unreserveSpvSellOrder, resolveMarketSwapQuote, renderSwapDesk };',
+      'globalThis.__spvUi = { getProjected, invalidateProjection, getSpvWatchState, setSpvWatchState, validatePendingTxAdmission, commitPendingTx, broadcastTx, defaultSellerSpvBtcAddress, isSpvOrderLocked, isSpvPayWindowSafe, isHeightActivated, hasKnownSpvPaymentAttempt, countMyActiveSpvReservations, hasAcceptedPendingSpvClaim, hasAcceptedPendingSpvUnreserve, selectUtxosForSpvPayment, matchSpvPaymentTxJson, findOpenTakerBuyFill, reserveSpvSellOrder, unreserveSpvSellOrder, resolveMarketSwapQuote, renderSwapDesk };',
     ].join('\n\n');
 
     const genesisId = `${'55'.repeat(32)}i0`;
@@ -4309,15 +4309,29 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     pendingBySlot.clear();
     ui.invalidateProjection();
 
-    // When a BTC payment txid is recorded in watch state, Cancel button MUST be hidden AND handler MUST refuse!
-    ui.setSpvWatchState(bondedHeld, { status: 'mempool', txid: '99'.repeat(32), msg: 'paid' });
-    ctx.renderAll();
-    const paidCard = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-order-id'] === heldOrderId)[0];
-    assert.equal(findNodes(paidCard, (n) => n.tag === 'button' && collectText(n).includes('CANCEL RESERVATION')).length, 0, 'Paid reservation must NEVER render CANCEL RESERVATION');
-    lastActionMsg = null;
-    await ui.unreserveSpvSellOrder(bondedHeld);
-    assert.equal(lastActionMsg?.cls, 'err-b');
-    assert.match(lastActionMsg?.text || '', /Refusing to cancel reservation/i);
+    // When a BTC payment attempt is recorded in watch state — EVEN WITHOUT a txid (Xverse mempool path!) —
+    // Cancel button MUST be hidden AND unreserveSpvSellOrder MUST refuse fail-closed!
+    for (const watchSample of [
+      { status: 'mempool', txid: null, msg: 'Xverse payment broadcast (txid pending)' },
+      { status: 'mempool', txid: '99'.repeat(32), msg: 'paid' },
+    ]) {
+      ui.setSpvWatchState(bondedHeld, watchSample);
+      ctx.renderAll();
+      const paidCard = findNodes(getDom('swap-spv-orders-list'), (n) => n.attrs?.['data-spv-order-id'] === heldOrderId)[0];
+      assert.equal(findNodes(paidCard, (n) => n.tag === 'button' && collectText(n).includes('CANCEL RESERVATION')).length, 0, 'Paid reservation (even without txid) must NEVER render CANCEL RESERVATION');
+      lastActionMsg = null;
+      await ui.unreserveSpvSellOrder(bondedHeld);
+      assert.equal(lastActionMsg?.cls, 'err-b');
+      assert.match(lastActionMsg?.text || '', /Refusing to cancel reservation/i);
+    }
+
+    // Unknown account (not on-chain) must NOT be admitted for ORDER_UNRESERVE
+    const unknownSk = '55'.repeat(32);
+    const unknownPk = E.getPublicKeyHex(unknownSk);
+    const rogueUnres = E.signTx(unresState.chainId, {
+      type: 'ORDER_UNRESERVE', from: unknownPk, orderId: heldOrderId, reservationId: bondedHeld.reservationId, nonce: 1, fee: '0',
+    }, unknownSk);
+    assert.equal(ui.validatePendingTxAdmission(rogueUnres).ok, false, 'Unknown account ORDER_UNRESERVE must be rejected at mempool admission');
 
     // Clear watch state (unpaid): Cancel button appears, click queues ORDER_UNRESERVE via production broadcastTx & renders UNRESERVE QUEUED
     ui.setSpvWatchState(bondedHeld, null);

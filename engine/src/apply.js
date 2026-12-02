@@ -690,6 +690,32 @@ export function isSellOrderLockedByReservation(order, curBtcHeight, params = V1_
   return curBtcHeight < sellOrderLockUntilBtcHeight(order, params);
 }
 
+// Single shared tier policy for SPV reservations (used identically by consensus and UI):
+//   - Pre-activation: 0 deposit, spvMaxActiveReservationsPerBuyer (1).
+//   - Post-activation: funded buyers (balance >= requiredBondI0) post requiredBondI0 and unlock
+//     spvFundedMaxActiveReservationsPerBuyer (5); newcomers (balance < requiredBondI0) stay free at 1.
+export function resolveSpvReserveTier(state, buyerPk, orderAmountI0, btcHeight, params = V1_MAINNET_PARAMS) {
+  const bondActive = btcHeight >= params.spvReserveBondActivationBtcHeight;
+  if (!bondActive) {
+    return {
+      bondActive: false,
+      funded: false,
+      requiredBondI0: 0n,
+      bondI0: 0n,
+      maxActive: params.spvMaxActiveReservationsPerBuyer,
+    };
+  }
+  const requiredBondI0 = computeSpvReserveBondI0(orderAmountI0, params);
+  const funded = getBalance(state, buyerPk, I0_TOKEN_ID) >= requiredBondI0;
+  return {
+    bondActive: true,
+    funded,
+    requiredBondI0,
+    bondI0: funded ? requiredBondI0 : 0n,
+    maxActive: funded ? params.spvFundedMaxActiveReservationsPerBuyer : params.spvMaxActiveReservationsPerBuyer,
+  };
+}
+
 // Execute deterministic state transition for a list of transactions inside a block.
 // `skipSigVerify` is strictly internal for pre-verified batches inside previewPending/selectCandidateTxs;
 // consensus applyBlock() ALWAYS passes skipSigVerify=false.
@@ -720,10 +746,13 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
   }
 
   const maxZeroFeeReserves = params.spvMaxZeroFeeReservesPerBlock;
-  const bondActivationH = params.spvReserveBondActivationBtcHeight ?? 0;
+  const bondActivationH = params.spvReserveBondActivationBtcHeight;
   const bondActive = btcHeight >= bondActivationH;
-  for (const tx of txs) {
+  const parsedFees = new Array(txs.length);
+  for (let i = 0; i < txs.length; i++) {
+    const tx = txs[i];
     const fee = parseAmount(tx.fee ?? '0', 'fee', true);
+    parsedFees[i] = fee;
     if (tx.type === 'CANCEL' && fee === 0n) {
       if (!next.accounts.has(tx.from)) {
         throw new Error('Zero-fee CANCEL rejected for unfunded/unknown account');
@@ -737,12 +766,6 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
       zeroFeeCancels++;
       if (zeroFeeCancels > params.maxZeroFeeCancelsPerBlock) {
         throw new Error(`Block exceeds maxZeroFeeCancelsPerBlock (${params.maxZeroFeeCancelsPerBlock})`);
-      }
-    }
-    if (!bondActive && tx.type === 'ORDER_RESERVE' && fee === 0n) {
-      zeroFeeReserves++;
-      if (zeroFeeReserves > maxZeroFeeReserves) {
-        throw new Error(`Block exceeds spvMaxZeroFeeReservesPerBlock (${maxZeroFeeReserves})`);
       }
     }
     if (fee > 0n) {
@@ -771,7 +794,9 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
     return b;
   }
 
-  for (const tx of txs) {
+  for (let txIdx = 0; txIdx < txs.length; txIdx++) {
+    const tx = txs[txIdx];
+    const txFee = parsedFees[txIdx];
     switch (tx.type) {
       case 'CANCEL':
         break;
@@ -976,15 +1001,12 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         if (tx.reservationId !== order.reservationId) {
           throw new Error(`ORDER_UNRESERVE reservationId mismatch for sell order ${tx.orderId}`);
         }
-        if (!isSellOrderLockedByReservation(order, btcHeight, params)) {
-          throw new Error(`Reservation ${tx.reservationId} has already expired; deposit is forfeited to seller`);
+        if (btcHeight > order.reserveExpiryBtcHeight) {
+          throw new Error(`Reservation ${tx.reservationId} payment window has closed at Bitcoin block #${order.reserveExpiryBtcHeight}; ORDER_UNRESERVE is no longer permitted`);
         }
         const bond = order.reserveBondI0 ?? 0n;
         if (bond > 0n) {
-          const sellerBps = btcHeight <= order.reserveExpiryBtcHeight
-            ? (params.spvReserveCancelSellerBps ?? 5_000n)
-            : params.bpsDenom;
-          const { sellerI0, buyerRefundI0 } = splitSpvReserveBond(bond, sellerBps, params);
+          const { sellerI0, buyerRefundI0 } = splitSpvReserveBond(bond, params.spvReserveCancelSellerBps, params);
           if (sellerI0 > 0n) addBalance(next, order.seller, I0_TOKEN_ID, sellerI0);
           if (buyerRefundI0 > 0n) addBalance(next, order.reservedBy, I0_TOKEN_ID, buyerRefundI0);
         }
@@ -1002,7 +1024,7 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         }
         const order = next.sellOrders.get(tx.orderId);
         if (!order) throw new Error(`Unknown or closed sell order ${tx.orderId}`);
-        const activationH = params.spvTermBoundReserveBtcHeight ?? 0;
+        const activationH = params.spvTermBoundReserveBtcHeight;
         const termBoundActive = btcHeight >= activationH;
         const hasTermBinding = hasReserveTermBinding(tx);
         const isSameBlockOrder = !confirmedSellOrderIds.has(tx.orderId);
@@ -1045,42 +1067,30 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         for (const o of next.sellOrders.values()) {
           if (o.reservedBy === tx.from && isSellOrderLockedByReservation(o, btcHeight, params)) buyerActive++;
         }
-        let postedBond = 0n;
-        if (!bondActive) {
-          const maxBuyerRes = params.spvMaxActiveReservationsPerBuyer;
-          if (buyerActive >= maxBuyerRes) {
-            throw new Error(`Buyer already holds max active SPV reservations (${maxBuyerRes})`);
+        const tier = resolveSpvReserveTier(next, tx.from, order.amountI0, btcHeight, params);
+        const exemptFromZeroFeeCap = tier.bondActive && tier.funded;
+        if (txFee === 0n && !exemptFromZeroFeeCap) {
+          zeroFeeReserves++;
+          if (zeroFeeReserves > maxZeroFeeReserves) {
+            throw new Error(`Block exceeds spvMaxZeroFeeReservesPerBlock (${maxZeroFeeReserves})`);
           }
-        } else {
-          const requiredBond = computeSpvReserveBondI0(order.amountI0, params);
-          const buyerBal = getBalance(next, tx.from, I0_TOKEN_ID);
-          if (buyerBal >= requiredBond) {
-            const fundedMax = params.spvFundedMaxActiveReservationsPerBuyer ?? 5;
-            if (buyerActive >= fundedMax) {
-              throw new Error(`Buyer already holds max active SPV reservations (${fundedMax})`);
-            }
-            subBalance(next, tx.from, I0_TOKEN_ID, requiredBond);
-            postedBond = requiredBond;
-          } else {
-            const freeMax = params.spvMaxActiveReservationsPerBuyer;
-            if (buyerActive >= freeMax) {
-              throw new Error(`Buyer already holds max active SPV reservations (${freeMax}); fund at least ${requiredBond} base units I0 deposit to hold up to ${params.spvFundedMaxActiveReservationsPerBuyer ?? 5}`);
-            }
-            const txFee = parseAmount(tx.fee ?? '0', 'fee', true);
-            if (txFee === 0n) {
-              zeroFeeReserves++;
-              if (zeroFeeReserves > maxZeroFeeReserves) {
-                throw new Error(`Block exceeds spvMaxZeroFeeReservesPerBlock (${maxZeroFeeReserves})`);
-              }
-            }
-          }
+        }
+        if (buyerActive >= tier.maxActive) {
+          throw new Error(
+            tier.bondActive && !tier.funded
+              ? `Buyer already holds max active SPV reservations (${tier.maxActive}); fund at least ${tier.requiredBondI0} base units I0 deposit to hold up to ${params.spvFundedMaxActiveReservationsPerBuyer}`
+              : `Buyer already holds max active SPV reservations (${tier.maxActive})`,
+          );
+        }
+        if (tier.bondI0 > 0n) {
+          subBalance(next, tx.from, I0_TOKEN_ID, tier.bondI0);
         }
         settleExpiredOrderBond(order);
         order.reservedBy = tx.from;
         order.reservationId = computeReservationId(next.chainId, order.id, tx.from, tx.nonce);
         order.reservedBtcHeight = btcHeight;
         order.reserveExpiryBtcHeight = btcHeight + params.spvReserveBtcBlocks;
-        order.reserveBondI0 = postedBond;
+        order.reserveBondI0 = tier.bondI0;
         break;
       }
 
@@ -1134,11 +1144,7 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         });
         const bond = order.reserveBondI0 ?? 0n;
         if (bond > 0n) {
-          const { sellerI0, buyerRefundI0 } = splitSpvReserveBond(
-            bond,
-            params.spvReserveCompleteSellerBps ?? 2_500n,
-            params,
-          );
+          const { sellerI0, buyerRefundI0 } = splitSpvReserveBond(bond, params.spvReserveCompleteSellerBps, params);
           if (sellerI0 > 0n) addBalance(next, order.seller, I0_TOKEN_ID, sellerI0);
           if (buyerRefundI0 > 0n) addBalance(next, order.reservedBy, I0_TOKEN_ID, buyerRefundI0);
         }

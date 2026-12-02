@@ -1079,8 +1079,8 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
           completedClaims++;
         }
       } else if (action === 3) {
-        // Buyer releases an active reservation via ORDER_UNRESERVE
-        const unreservable = openOrders.filter((o) => o.reservedBy && o.reservationId && E.isSellOrderLockedByReservation(o, curRefH, params));
+        // Buyer releases an active reservation via ORDER_UNRESERVE (only while payment window is still open)
+        const unreservable = openOrders.filter((o) => o.reservedBy && o.reservationId && curRefH <= o.reserveExpiryBtcHeight);
         if (unreservable.length > 0) {
           const target = unreservable[randInt(0, unreservable.length - 1)];
           const buyer = users.find((u) => u.pk === target.reservedBy);
@@ -1348,19 +1348,16 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
     assert.equal(state.sellOrders.get(o2.id).reserveBondI0, 0n);
     assert.equal(state.sellOrders.get(o7.id).reservedBy, null);
 
-    // 7. Ending B2 — Late cancel during grace window (btcRef.h = 320 > reserveExpiryBtcHeight=318, < graceEnd=331) on o3 (0.10 I0 deposit):
-    //    Seller gets 100% (0.10 I0), Buyer gets 0 refund!
+    // 7. Late ORDER_UNRESERVE after payment deadline (btcRef.h = 320 > reserveExpiryBtcHeight=318) MUST be rejected directly
+    //    in applyBlock so a buyer's signed 50%-refund cancel can NEVER be withheld past expiry to silently forfeit 100%!
     const o3 = state.sellOrders.get(orderIds[2]);
     const unresO3Late = E.signTx(state.chainId, {
       type: 'ORDER_UNRESERVE', from: fundedBuyer.pk, orderId: o3.id, reservationId: o3.reservationId, nonce: 8, fee: '0',
     }, fundedBuyer.sk);
-    const sellerBeforeLate = E.getBalance(state, seller.pk, 0);
-    const buyerBeforeLate = E.getBalance(state, fundedBuyer.pk, 0);
-    ({ state } = mineBlock(state, miner.pk, [unresO3Late], 321, hashMap, params));
-    assert.equal(E.getBalance(state, seller.pk, 0), sellerBeforeLate + 10_000_000n, 'Seller must receive 100% bond when cancelled after payment deadline');
-    assert.equal(E.getBalance(state, fundedBuyer.pk, 0), buyerBeforeLate, 'Buyer gets 0 refund after payment deadline');
-    assert.equal(state.sellOrders.get(o3.id).reservedBy, null);
-    assert.equal(state.sellOrders.get(o3.id).reserveBondI0, 0n);
+    assert.throws(
+      () => applyForgedBlockDirectly(state, miner.pk, [unresO3Late], 321, hashMap, params),
+      /payment window has closed/i,
+    );
 
     // 8. Ending C — Ghost / Expire past graceEnd (331):
     //    - Direct applyBlock MUST reject ORDER_UNRESERVE after expiry (prevents stealing back 50%!)
@@ -1369,11 +1366,11 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
     const o4 = state.sellOrders.get(orderIds[3]);
     const o5 = state.sellOrders.get(orderIds[4]);
     const ghostUnresAfterExpiry = E.signTx(state.chainId, {
-      type: 'ORDER_UNRESERVE', from: fundedBuyer.pk, orderId: o4.id, reservationId: o4.reservationId, nonce: 9, fee: '0',
+      type: 'ORDER_UNRESERVE', from: fundedBuyer.pk, orderId: o4.id, reservationId: o4.reservationId, nonce: 8, fee: '0',
     }, fundedBuyer.sk);
     assert.throws(
       () => applyForgedBlockDirectly(state, miner.pk, [ghostUnresAfterExpiry], 332, hashMap, params),
-      /already expired/i,
+      /payment window has closed/i,
     );
     const cancelO4 = E.signTx(state.chainId, {
       type: 'ORDER_CANCEL', from: seller.pk, orderId: o4.id, nonce: 10, fee: '0',

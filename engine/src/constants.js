@@ -107,7 +107,7 @@ export const V1_SIGNET_PARAMS = Object.freeze({
   spvReservePowBits: 12,
   spvConfirmations: 1,
   spvTermBoundReserveBtcHeight: 333304,
-  spvReserveBondActivationBtcHeight: 333431,
+  spvReserveBondActivationBtcHeight: 333436,
 });
 
 export const V1_TEST_PARAMS = Object.freeze({

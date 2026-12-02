@@ -2141,7 +2141,7 @@
       if (tx.nonce > curNonce + 8) {
         return { ok: false, reason: 'Max 8 pending orders per account - cancel an existing order or wait for the next block.' };
       }
-      if (!s.accounts.has(tx.from) && tx.type !== 'HTLC_CLAIM' && tx.type !== 'ORDER_RESERVE' && tx.type !== 'ORDER_UNRESERVE' && tx.type !== 'ORDER_SPV_CLAIM') {
+      if (!s.accounts.has(tx.from) && tx.type !== 'HTLC_CLAIM' && tx.type !== 'ORDER_RESERVE' && tx.type !== 'ORDER_SPV_CLAIM') {
         return { ok: false, reason: 'Account has no on-chain balance' };
       }
       let fee;
@@ -7660,14 +7660,16 @@
       );
     }
 
-    function isSpvTermBoundReserveActive(btcH = activeBtcHeight()) {
-      const actH = PARAMS.spvTermBoundReserveBtcHeight ?? 0;
-      return Number.isInteger(btcH) && btcH >= actH;
+    function isHeightActivated(activationH, btcH = activeBtcHeight()) {
+      return Number.isInteger(btcH) && btcH >= activationH;
     }
 
-    function isSpvReserveBondActive(btcH = activeBtcHeight()) {
-      const actH = PARAMS.spvReserveBondActivationBtcHeight ?? 0;
-      return Number.isInteger(btcH) && btcH >= actH;
+    function hasKnownSpvPaymentAttempt(order) {
+      if (!order) return false;
+      if (getPersistedSpvPaidRecord(order)) return true;
+      const w = getSpvWatchState(order);
+      if (!w) return false;
+      return Boolean(w.txid || w.status === 'mempool' || w.status === 'confirmed' || w.status === 'claimed');
     }
 
     function countMyActiveSpvReservations(projState, curBtcH = activeBtcHeight()) {
@@ -7733,7 +7735,7 @@
           nonce,
           fee: reserveFee,
         };
-        if (isSpvTermBoundReserveActive()) {
+        if (isHeightActivated(PARAMS.spvTermBoundReserveBtcHeight)) {
           reservePayload.expectedAmountI0 = order.amountI0.toString();
           reservePayload.expectedBtcSats = order.btcSats.toString();
           reservePayload.expectedBtcAddress = order.btcAddress;
@@ -7762,9 +7764,13 @@
       if (spvActionInFlight) return;
       const s = activeState();
       if (!s || !order || !order.reservationId) return;
-      const knownPayTxid = getPersistedSpvPaidRecord(order)?.txid || getSpvWatchState(order)?.txid || null;
-      if (knownPayTxid) {
-        showMsg('action-msg', `Refusing to cancel reservation: BTC payment ${shortId(knownPayTxid)} was already sent — wait for auto-claim.`, 'err-b');
+      if (hasKnownSpvPaymentAttempt(order)) {
+        const txid = getPersistedSpvPaidRecord(order)?.txid || getSpvWatchState(order)?.txid || null;
+        showMsg(
+          'action-msg',
+          `Refusing to cancel reservation: BTC payment${txid ? ` ${shortId(txid)}` : ''} was already sent — wait for auto-claim.`,
+          'err-b',
+        );
         return;
       }
       spvActionInFlight = true;
@@ -7781,11 +7787,7 @@
         }, activePersona.sk);
         const live = await broadcastTx(tx);
         const bond = order.reserveBondI0 ?? 0n;
-        const bondNote = bond > 0n
-          ? (activeBtcHeight() + 1 <= order.reserveExpiryBtcHeight
-            ? ' (50% deposit refunded to you, 50% to seller)'
-            : ' (payment deadline passed: 100% deposit forfeited to seller)')
-          : '';
+        const bondNote = bond > 0n ? ' (50% deposit refunded to you, 50% to seller)' : '';
         showMsg(
           'action-msg',
           `Queued ORDER_UNRESERVE for ${shortId(order.id)}${bondNote}${live ? ' -> #i0-tx live' : ''}.`,
@@ -8544,24 +8546,21 @@
           if (btnRow.childNodes.length) card.appendChild(btnRow);
           return card;
         };
-        const bondActive = isSpvReserveBondActive(curBtcH);
-        const myProjI0Bal = E.getBalance(projectedState, activePersona.pk, 0);
+        const bondActive = isHeightActivated(PARAMS.spvReserveBondActivationBtcHeight, curBtcH);
         const myActiveResCount = countMyActiveSpvReservations(projectedState, curBtcH);
         const appendReserveControl = (btnRow, order, { pending }) => {
-          const bondI0 = bondActive ? E.computeSpvReserveBondI0(order.amountI0, PARAMS) : 0n;
-          const isFunded = bondActive && myProjI0Bal >= bondI0;
-          const maxSlots = isFunded ? (PARAMS.spvFundedMaxActiveReservationsPerBuyer ?? 5) : PARAMS.spvMaxActiveReservationsPerBuyer;
-          if (myActiveResCount >= maxSlots) {
+          const tier = E.resolveSpvReserveTier(projectedState, activePersona.pk, order.amountI0, curBtcH, PARAMS);
+          if (myActiveResCount >= tier.maxActive) {
             btnRow.appendChild(el('span', { class: 'warn num', style: 'font-size:10.5px' },
-              isFunded
-                ? `Max ${maxSlots} active reservations reached — complete or cancel one first.`
-                : bondActive
-                  ? `Max ${maxSlots} free reservation active (hold ≥ ${fmtI0(bondI0)} I0 deposit for up to ${PARAMS.spvFundedMaxActiveReservationsPerBuyer ?? 5}).`
-                  : `Max ${maxSlots} active reservation reached.`,
+              tier.funded
+                ? `Max ${tier.maxActive} active reservations reached — complete or cancel one first.`
+                : tier.bondActive
+                  ? `Max ${tier.maxActive} free reservation active (hold ≥ ${fmtI0(tier.requiredBondI0)} I0 deposit for up to ${PARAMS.spvFundedMaxActiveReservationsPerBuyer}).`
+                  : `Max ${tier.maxActive} active reservation reached.`,
             ));
             return;
           }
-          const costTag = isFunded ? `${fmtI0(bondI0)} I0 DEPOSIT` : (pending ? '0 I0' : '0 I0 NEEDED');
+          const costTag = tier.funded ? `${fmtI0(tier.bondI0)} I0 DEPOSIT` : (pending ? '0 I0' : '0 I0 NEEDED');
           const label = pending
             ? `1. RESERVE ${fmtI0(order.amountI0)} I0 NOW (SAME BLK · ${costTag})`
             : `1. RESERVE ${fmtI0(order.amountI0)} I0 (${costTag})`;
@@ -8586,12 +8585,13 @@
           const watch = getSpvWatchState(o);
           const paidRec = reservedByMe ? getPersistedSpvPaidRecord(o) : null;
           const knownPayTxid = paidRec?.txid || watch?.txid || null;
+          const paymentAttempted = reservedByMe && hasKnownSpvPaymentAttempt(o);
           const statusTag = pendClaim
             ? el('span', { class: 'tag ok' }, 'SPV CLAIM QUEUED')
             : pendUnreserve
               ? el('span', { class: 'tag warn' }, 'UNRESERVE QUEUED')
               : reservedByMe
-                ? el('span', { class: 'tag cyan' }, knownPayTxid ? `PAYMENT SENT (${shortId(knownPayTxid)})` : payWindowSafe ? `RESERVED BY YOU (PAY BEFORE BTC #${o.reserveExpiryBtcHeight - SPV_UI_PAY_SAFETY_MARGIN + 1})` : `TOO CLOSE / EXPIRED (GRACE #${graceEnd})`)
+                ? el('span', { class: 'tag cyan' }, paymentAttempted ? (knownPayTxid ? `PAYMENT SENT (${shortId(knownPayTxid)})` : 'PAYMENT SENT · DETECTING') : payWindowSafe ? `RESERVED BY YOU (PAY BEFORE BTC #${o.reserveExpiryBtcHeight - SPV_UI_PAY_SAFETY_MARGIN + 1})` : `TOO CLOSE / EXPIRED (GRACE #${graceEnd})`)
                 : locked
                   ? el('span', { class: 'tag warn' }, `RESERVED BY ${shortId(o.reservedBy)} (UNTIL #${graceEnd})`)
                   : pendResBy === activePersona.pk
@@ -8615,8 +8615,8 @@
               btnRow.appendChild(el('span', { class: 'warn num', style: 'font-size:10.5px' }, `Locked by buyer until BTC #${graceEnd} (seller can stay offline).`));
             }
           } else if (reservedByMe && !pendClaim && !pendUnreserve) {
-            if (knownPayTxid) {
-              btnRow.appendChild(el('span', { class: 'tag cyan num', style: 'font-size:10.5px' }, `PAID (${shortId(knownPayTxid)}) · AUTO-CLAIMING`));
+            if (paymentAttempted) {
+              btnRow.appendChild(el('span', { class: 'tag cyan num', style: 'font-size:10.5px' }, knownPayTxid ? `PAID (${shortId(knownPayTxid)}) · AUTO-CLAIMING` : 'PAYMENT SENT · AUTO-CLAIMING'));
             } else if (payWindowSafe && canFundEscrow && spvNet === 'signet') {
               btnRow.appendChild(el('button', {
                 class: 'btn-pri cyan-f',
@@ -8648,18 +8648,14 @@
                 },
               }, 'CHECK PAYMENT & CLAIM I0'));
             }
-            if (bondActive && locked && !knownPayTxid) {
+            if (bondActive && locked && !paymentAttempted && curBtcH + 1 <= o.reserveExpiryBtcHeight) {
               const bond = o.reserveBondI0 ?? 0n;
-              const beforeDeadline = curBtcH + 1 <= o.reserveExpiryBtcHeight;
-              const cancelLbl = bond > 0n
-                ? (beforeDeadline ? 'CANCEL RESERVATION (50% DEPOSIT BACK)' : 'RELEASE EXPIRED HOLD (0% BACK)')
-                : (beforeDeadline ? 'CANCEL RESERVATION' : 'RELEASE EXPIRED HOLD');
               btnRow.appendChild(el('button', {
                 class: 'btn-ghost',
                 style: 'height:26px;font-size:10.5px;color:var(--bad)',
                 disabled: spvActionInFlight,
                 onclick: () => unreserveSpvSellOrder(o),
-              }, cancelLbl));
+              }, bond > 0n ? 'CANCEL RESERVATION (50% DEPOSIT BACK)' : 'CANCEL RESERVATION'));
             }
             if ((o.reserveBondI0 ?? 0n) > 0n) {
               extraNodes.push(el('div', { class: 'dim num', style: 'font-size:10px' }, `Deposit locked: ${fmtI0(o.reserveBondI0)} I0 (75% back on claim · 50% back on early cancel · 0% if expired)`));
@@ -8678,7 +8674,7 @@
           }
           cards.push(buildSpvOrderCard(o, { pending: false, statusTag, btnRow, extraNodes }));
         }
-        const sameBlockReserveActive = isSpvTermBoundReserveActive(curBtcH);
+        const sameBlockReserveActive = isHeightActivated(PARAMS.spvTermBoundReserveBtcHeight, curBtcH);
         for (const projOrder of pendingOrders) {
           const pIsMine = projOrder.seller === activePersona.pk;
           const pReservedBy = projOrder.reservedBy || null;

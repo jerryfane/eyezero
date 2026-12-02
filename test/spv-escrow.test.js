@@ -986,8 +986,9 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
 
     let completedClaims = 0;
     let completedCancels = 0;
+    let completedUnreserves = 0;
     for (let step = 0; step < 50; step++) {
-      const action = randInt(0, 3);
+      const action = randInt(0, 4);
       const txs = [];
       const curRefH = btcH - 1;
       const openOrders = [...state.sellOrders.values()];
@@ -1012,13 +1013,16 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
           }, seller.sk));
         }
       } else if (action === 1) {
-        // Reserve an unreserved order by a random non-seller buyer (including 0-I0 users[2]/users[3]!)
+        // Reserve an unreserved order by a random non-seller buyer (including 0-I0 users[2]/users[3] and funded users[0]/users[1]!)
         const unreserved = openOrders.filter((o) => !E.isSellOrderLockedByReservation(o, curRefH, params));
         if (unreserved.length > 0) {
           const target = unreserved[randInt(0, unreserved.length - 1)];
+          const reqBond = E.computeSpvReserveBondI0(target.amountI0, params);
           const candidates = users.filter((u) => {
             if (u.pk === target.seller) return false;
-            return !openOrders.some((o) => o.reservedBy === u.pk && E.isSellOrderLockedByReservation(o, curRefH, params));
+            const activeCnt = openOrders.filter((o) => o.reservedBy === u.pk && E.isSellOrderLockedByReservation(o, curRefH, params)).length;
+            const cap = E.getBalance(state, u.pk, 0) >= reqBond ? params.spvFundedMaxActiveReservationsPerBuyer : params.spvMaxActiveReservationsPerBuyer;
+            return activeCnt < cap;
           });
           if (candidates.length > 0) {
             const buyer = candidates[randInt(0, candidates.length - 1)];
@@ -1074,6 +1078,23 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
           }, buyer.sk));
           completedClaims++;
         }
+      } else if (action === 3) {
+        // Buyer releases an active reservation via ORDER_UNRESERVE
+        const unreservable = openOrders.filter((o) => o.reservedBy && o.reservationId && E.isSellOrderLockedByReservation(o, curRefH, params));
+        if (unreservable.length > 0) {
+          const target = unreservable[randInt(0, unreservable.length - 1)];
+          const buyer = users.find((u) => u.pk === target.reservedBy);
+          const nonce = (state.accounts.get(buyer.pk)?.nonce ?? 0) + 1;
+          txs.push(E.signTx(state.chainId, {
+            type: 'ORDER_UNRESERVE',
+            from: buyer.pk,
+            orderId: target.id,
+            reservationId: target.reservationId,
+            nonce,
+            fee: '0',
+          }, buyer.sk));
+          completedUnreserves++;
+        }
       } else {
         // Cancel an unlocked order
         const cancellable = openOrders.filter((o) => !E.isSellOrderLockedByReservation(o, curRefH, params));
@@ -1102,6 +1123,271 @@ describe('Trustless Bitcoin SPV Direct-Pay Sell Order Escrow (Option #2)', () =>
 
     assert.ok(completedClaims > 0, 'Fuzz suite must exercise real SPV claims');
     assert.ok(completedCancels > 0, 'Fuzz suite must exercise real order cancellations');
+    assert.ok(completedUnreserves > 0, 'Fuzz suite must exercise real ORDER_UNRESERVE transitions');
     assert.ok(performance.now() - t0 < 20_000, '300-case seeded SPV fuzz suite must stay fast');
+  });
+
+  it('enforces tiered SPV reservation deposit (1% min 0.10 I0 -> 25%/50%/100% to seller), 5-slot funded cap, ORDER_UNRESERVE, checkpoint round-trip, and activation cutover', () => {
+    const k1 = makeDeterministicKey('spv-bond-party-1');
+    const k2 = makeDeterministicKey('spv-bond-party-2');
+    // Ensure seller.pk < fundedBuyer.pk to also exercise same-block ORDER_UNRESERVE -> ORDER_CANCEL ordering
+    const [seller, fundedBuyer] = k1.pk < k2.pk ? [k1, k2] : [k2, k1];
+    assert.ok(seller.pk < fundedBuyer.pk);
+    const newcomer = makeDeterministicKey('spv-bond-newcomer');
+    const dustBuyer = makeDeterministicKey('spv-bond-dust');
+    const buyer3 = makeDeterministicKey('spv-bond-buyer3');
+    const miner = makeDeterministicKey('spv-bond-miner');
+    const sellerBtc = E.deriveP2trAddress(seller.skBytes, 'signet');
+    const buyerBtc = E.deriveP2trAddress(fundedBuyer.skBytes, 'signet');
+
+    // Verify bond math: floor 0.10 I0 for small orders, 1% for large orders
+    assert.equal(E.computeSpvReserveBondI0(10n * UNIT, params), 10_000_000n);
+    assert.equal(E.computeSpvReserveBondI0(1_000n * UNIT, params), 10n * UNIT);
+    assert.deepEqual(E.splitSpvReserveBond(10_000_000n, 2_500n, params), { sellerI0: 2_500_000n, buyerRefundI0: 7_500_000n });
+    assert.deepEqual(E.splitSpvReserveBond(10_000_000n, 5_000n, params), { sellerI0: 5_000_000n, buyerRefundI0: 5_000_000n });
+
+    const hashMap = new Map();
+    let state = E.createGenesisState(`${'77'.repeat(32)}i0`, params, 300);
+    // Fund seller (2,000 I0) and fundedBuyer (1,000 I0), and dustBuyer (0.05 I0 < 0.10 I0 floor)
+    ({ state } = mineBlock(state, seller.pk, [], 302, hashMap, params));
+    ({ state } = mineBlock(state, seller.pk, [], 303, hashMap, params));
+    ({ state } = mineBlock(state, fundedBuyer.pk, [], 304, hashMap, params));
+    const dustXfer = E.signTx(state.chainId, {
+      type: 'TRANSFER', from: seller.pk, to: dustBuyer.pk, tokenId: 0, amount: '5000000', nonce: 1, fee: '0',
+    }, seller.sk);
+    ({ state } = mineBlock(state, miner.pk, [dustXfer], 305, hashMap, params));
+
+    // Seller creates 8 sell orders:
+    //  o1: 1,000 I0 (bond = 10 I0 -> test complete claim 25%/75%)
+    //  o2: 100 I0 (bond = 1 I0 -> test early ORDER_UNRESERVE 50%/50%)
+    //  o3: 10 I0 (bond = 0.10 I0 -> test late ORDER_UNRESERVE during grace 100%/0%)
+    //  o4: 10 I0 (bond = 0.10 I0 -> test expired ghost forfeited on seller ORDER_CANCEL)
+    //  o5: 10 I0 (bond = 0.10 I0 -> test expired ghost forfeited on new buyer ORDER_RESERVE)
+    //  o6: 10 I0 (test 6th concurrent funded reserve rejected!)
+    //  o7, o8: 10 I0 (test 0-I0 newcomer & dust buyer capped at 1)
+    const orderAmounts = [1_000n * UNIT, 100n * UNIT, 10n * UNIT, 10n * UNIT, 10n * UNIT, 10n * UNIT, 10n * UNIT, 10n * UNIT];
+    const orderIds = [];
+    const createTxs = orderAmounts.map((amt, idx) => {
+      const nonce = idx + 2;
+      orderIds.push(E.computeSellOrderId(state.chainId, seller.pk, nonce));
+      return E.signTx(state.chainId, {
+        type: 'ORDER_SELL_I0',
+        from: seller.pk,
+        amountI0: amt.toString(),
+        btcSats: '5000',
+        btcAddress: sellerBtc.address,
+        nonce,
+        fee: '0',
+      }, seller.sk);
+    });
+    ({ state } = mineBlock(state, miner.pk, createTxs, 306, hashMap, params));
+
+    const makeReserve = (who, orderId, nonce) => {
+      const o = state.sellOrders.get(orderId);
+      const powNonce = E.grindReservePowNonce(state.chainId, who.pk, nonce, orderId, params.spvReservePowBits);
+      return E.signTx(state.chainId, {
+        type: 'ORDER_RESERVE',
+        from: who.pk,
+        orderId,
+        expectedAmountI0: o.amountI0.toString(),
+        expectedBtcSats: o.btcSats.toString(),
+        expectedBtcAddress: o.btcAddress,
+        powNonce,
+        nonce,
+        fee: '0',
+      }, who.sk);
+    };
+
+    // 1. Pre-activation cutover check: before spvReserveBondActivationBtcHeight, ORDER_UNRESERVE is rejected
+    //    and fundedBuyer is still capped at 1 with 0 bond.
+    const preBondParams = Object.freeze({ ...params, spvReserveBondActivationBtcHeight: 400 });
+    const preRes1 = makeReserve(fundedBuyer, orderIds[0], 1);
+    const preRes2 = makeReserve(fundedBuyer, orderIds[1], 2);
+    const preSingle = mineBlock(state, miner.pk, [preRes1], 307, hashMap, preBondParams);
+    assert.equal(preSingle.state.sellOrders.get(orderIds[0]).reserveBondI0, 0n);
+    assert.throws(
+      () => applyForgedBlockDirectly(preSingle.state, miner.pk, [preRes2], 308, hashMap, preBondParams),
+      /max active SPV reservations \(1\)/i,
+    );
+    const preUnres = E.signTx(state.chainId, {
+      type: 'ORDER_UNRESERVE',
+      from: fundedBuyer.pk,
+      orderId: orderIds[0],
+      reservationId: preSingle.state.sellOrders.get(orderIds[0]).reservationId,
+      nonce: 2,
+      fee: '0',
+    }, fundedBuyer.sk);
+    assert.throws(
+      () => applyForgedBlockDirectly(preSingle.state, miner.pk, [preUnres], 308, hashMap, preBondParams),
+      /ORDER_UNRESERVE is not active before Bitcoin block #400/i,
+    );
+
+    // 2. Post-activation: fundedBuyer reserves 5 orders IN ONE SINGLE BLOCK (fee='0', proving bonded reserves
+    //    unlock 5 concurrent slots and don't consume the 4/block free-newcomer quota!)
+    const buyerBalBefore5 = E.getBalance(state, fundedBuyer.pk, 0);
+    const funded5 = [0, 1, 2, 3, 4].map((i) => makeReserve(fundedBuyer, orderIds[i], i + 1));
+    // Also newcomer (0 I0) and dustBuyer (0.05 I0 < 0.10 I0) reserve 1 order each for 0 bond
+    const newRes1 = makeReserve(newcomer, orderIds[6], 1);
+    const dustRes1 = makeReserve(dustBuyer, orderIds[7], 1);
+    ({ state } = mineBlock(state, miner.pk, [...funded5, newRes1, dustRes1], 307, hashMap, params));
+
+    const expectedTotalBonds = 10n * UNIT + 1n * UNIT + 3n * 10_000_000n;
+    assert.equal(E.getBalance(state, fundedBuyer.pk, 0), buyerBalBefore5 - expectedTotalBonds);
+    assert.equal(state.sellOrders.get(orderIds[0]).reserveBondI0, 10n * UNIT);
+    assert.equal(state.sellOrders.get(orderIds[1]).reserveBondI0, 1n * UNIT);
+    assert.equal(state.sellOrders.get(orderIds[2]).reserveBondI0, 10_000_000n);
+    assert.equal(state.sellOrders.get(orderIds[6]).reserveBondI0, 0n);
+    assert.equal(state.sellOrders.get(orderIds[7]).reserveBondI0, 0n);
+    assert.equal(E.getBalance(state, dustBuyer.pk, 0), 5_000_000n, 'Dust buyer (< 0.10 I0) must not lose dust balance');
+
+    // 3. Caps enforced directly in applyBlock:
+    //    - fundedBuyer cannot hold a 6th active reservation
+    //    - newcomer (0 I0) and dustBuyer (0.05 I0) cannot hold a 2nd active reservation
+    const funded6th = makeReserve(fundedBuyer, orderIds[5], 6);
+    assert.throws(() => applyForgedBlockDirectly(state, miner.pk, [funded6th], 308, hashMap, params), /max active SPV reservations \(5\)/i);
+    const new2nd = makeReserve(newcomer, orderIds[5], 2);
+    assert.throws(() => applyForgedBlockDirectly(state, miner.pk, [new2nd], 308, hashMap, params), /max active SPV reservations \(1\)/i);
+    const dust2nd = makeReserve(dustBuyer, orderIds[5], 2);
+    assert.throws(() => applyForgedBlockDirectly(state, miner.pk, [dust2nd], 308, hashMap, params), /max active SPV reservations \(1\)/i);
+
+    // 4. Checkpoint round-trip preserves non-zero reserveBondI0 and rejects tampered checkpoint bond entries
+    // Current height is 6 (checkpointInterval = 6)! Wait: let's mine until height % checkpointInterval === 0
+    let cpBlk = null;
+    let nextH = 308;
+    while (!cpBlk) {
+      const r = mineBlock(state, miner.pk, [], nextH++, hashMap, params);
+      state = r.state;
+      if (r.block.checkpoint) cpBlk = r.block;
+    }
+    const restored = E.importCheckpoint(cpBlk.checkpoint, {
+      tipId: cpBlk.id,
+      tipBtcHeight: nextH - 1,
+      tipInscriptionNumber: 1000 + state.height,
+      expectedStateRoot: cpBlk.stateRoot,
+    });
+    assert.equal(restored.sellOrders.get(orderIds[0]).reserveBondI0, 10n * UNIT);
+    assert.equal(restored.sellOrders.get(orderIds[6]).reserveBondI0, 0n);
+    E.assertStateConservation(restored, params);
+    // Tampered checkpoint: non-zero bond on unreserved order must throw
+    const badCp = JSON.parse(JSON.stringify(cpBlk.checkpoint));
+    const oRow = badCp.page0.entries.find((e) => e[0] === 'o' && e[1] === orderIds[5]);
+    oRow.push('10000000');
+    assert.throws(() => E.importCheckpoint(badCp), /without reservedBy/i);
+
+    // 5. Ending A — Complete swap (ORDER_SPV_CLAIM) on o1 (1,000 I0, 10 I0 deposit):
+    //    Seller gets +2.50 I0 (25% of deposit), Buyer gets +1,000 I0 + 7.50 I0 (75% refunded)!
+    const o1 = state.sellOrders.get(orderIds[0]);
+    const payH = nextH - 1; // strictly > reservedBtcHeight (306) and <= reserveExpiryBtcHeight (318)
+    assert.ok(payH > o1.reservedBtcHeight && payH <= o1.reserveExpiryBtcHeight);
+    const payTx = E.buildAndSignP2trKeyPathTx({
+      privKey: fundedBuyer.skBytes,
+      inputs: [{ txid: '66'.repeat(32), vout: 0, value: 50_000 }],
+      outputs: [
+        { amount: o1.btcSats, scriptPubKey: sellerBtc.scriptPubKey },
+        { amount: 0n, scriptPubKey: E.encodeSpvOpReturnScript(o1.reservationId) },
+        { amount: 44_400n, scriptPubKey: buyerBtc.scriptPubKey },
+      ],
+    });
+    const payBlock = buildSyntheticRawBitcoinBlock([buildDummyLegacyTx(0x11), E.hexToBytes(payTx.txHex)], 77);
+    hashMap.set(payH, payBlock.blockHash);
+    const proof = E.buildBitcoinMerkleProofFromRawBlock(payBlock.rawBlockHex, payTx.txid);
+    const claimO1 = E.signTx(state.chainId, {
+      type: 'ORDER_SPV_CLAIM',
+      from: fundedBuyer.pk,
+      orderId: o1.id,
+      btcBlockHeight: payH,
+      rawHeaderHex: proof.rawHeaderHex,
+      rawTxHex: proof.rawTxHex,
+      txIndex: proof.txIndex,
+      siblings: proof.siblings,
+      coinbaseRawTxHex: proof.coinbaseRawTxHex,
+      coinbaseSiblings: proof.coinbaseSiblings,
+      payVout: 0,
+      nonce: 6,
+      fee: '0',
+    }, fundedBuyer.sk);
+    const sellerBeforeClaim = E.getBalance(state, seller.pk, 0);
+    const buyerBeforeClaim = E.getBalance(state, fundedBuyer.pk, 0);
+    ({ state } = mineBlock(state, miner.pk, [claimO1], payH + 1, hashMap, params));
+    assert.equal(E.getBalance(state, seller.pk, 0), sellerBeforeClaim + (250_000_000n), 'Seller must earn 25% of 10 I0 bond (2.50 I0) on claim');
+    assert.equal(E.getBalance(state, fundedBuyer.pk, 0), buyerBeforeClaim + 1_000n * UNIT + 750_000_000n, 'Buyer must receive 1,000 I0 + 75% bond refund (7.50 I0)');
+
+    // 6. Ending B — Early cancel (ORDER_UNRESERVE before reserveExpiryBtcHeight=318) on o2 (100 I0, 1 I0 deposit):
+    //    First verify wrong sender and wrong reservationId fail directly in applyBlock!
+    const o2 = state.sellOrders.get(orderIds[1]);
+    const wrongHolderUnres = E.signTx(state.chainId, {
+      type: 'ORDER_UNRESERVE', from: buyer3.pk, orderId: o2.id, reservationId: o2.reservationId, nonce: 1, fee: '0',
+    }, buyer3.sk);
+    assert.throws(() => applyForgedBlockDirectly(state, miner.pk, [wrongHolderUnres], payH + 2, hashMap, params), /active reservation holder/i);
+    const wrongIdUnres = E.signTx(state.chainId, {
+      type: 'ORDER_UNRESERVE', from: fundedBuyer.pk, orderId: o2.id, reservationId: 'ff'.repeat(16), nonce: 7, fee: '0',
+    }, fundedBuyer.sk);
+    assert.throws(() => applyForgedBlockDirectly(state, miner.pk, [wrongIdUnres], payH + 2, hashMap, params), /reservationId mismatch/i);
+
+    // Valid early ORDER_UNRESERVE on o2 + same-block seller ORDER_CANCEL on o2 (even though seller.pk < fundedBuyer.pk!)
+    const unresO2 = E.signTx(state.chainId, {
+      type: 'ORDER_UNRESERVE', from: fundedBuyer.pk, orderId: o2.id, reservationId: o2.reservationId, nonce: 7, fee: '0',
+    }, fundedBuyer.sk);
+    const cancelO2 = E.signTx(state.chainId, {
+      type: 'ORDER_CANCEL', from: seller.pk, orderId: o2.id, nonce: 10, fee: '0',
+    }, seller.sk);
+    const prevUnresCancel = E.previewPending(state, [cancelO2, unresO2], payH + 1, params);
+    assert.deepEqual(prevUnresCancel.accepted.map((t) => t.type), ['ORDER_UNRESERVE', 'ORDER_CANCEL']);
+
+    const sellerBeforeUnres = E.getBalance(state, seller.pk, 0);
+    const buyerBeforeUnres = E.getBalance(state, fundedBuyer.pk, 0);
+    // Also newcomer releases o7 (0 bond) cleanly at fee='0'!
+    const o7 = state.sellOrders.get(orderIds[6]);
+    const newUnres = E.signTx(state.chainId, {
+      type: 'ORDER_UNRESERVE', from: newcomer.pk, orderId: o7.id, reservationId: o7.reservationId, nonce: 2, fee: '0',
+    }, newcomer.sk);
+    ({ state } = mineBlock(state, miner.pk, [unresO2, newUnres], payH + 2, hashMap, params));
+    assert.equal(E.getBalance(state, seller.pk, 0), sellerBeforeUnres + 50_000_000n, 'Seller must receive 50% of 1 I0 bond (0.50 I0) on early cancel');
+    assert.equal(E.getBalance(state, fundedBuyer.pk, 0), buyerBeforeUnres + 50_000_000n, 'Buyer must receive 50% refund (0.50 I0) on early cancel');
+    assert.equal(state.sellOrders.get(o2.id).reservedBy, null);
+    assert.equal(state.sellOrders.get(o2.id).reserveBondI0, 0n);
+    assert.equal(state.sellOrders.get(o7.id).reservedBy, null);
+
+    // 7. Ending B2 — Late cancel during grace window (btcRef.h = 320 > reserveExpiryBtcHeight=318, < graceEnd=331) on o3 (0.10 I0 deposit):
+    //    Seller gets 100% (0.10 I0), Buyer gets 0 refund!
+    const o3 = state.sellOrders.get(orderIds[2]);
+    const unresO3Late = E.signTx(state.chainId, {
+      type: 'ORDER_UNRESERVE', from: fundedBuyer.pk, orderId: o3.id, reservationId: o3.reservationId, nonce: 8, fee: '0',
+    }, fundedBuyer.sk);
+    const sellerBeforeLate = E.getBalance(state, seller.pk, 0);
+    const buyerBeforeLate = E.getBalance(state, fundedBuyer.pk, 0);
+    ({ state } = mineBlock(state, miner.pk, [unresO3Late], 321, hashMap, params));
+    assert.equal(E.getBalance(state, seller.pk, 0), sellerBeforeLate + 10_000_000n, 'Seller must receive 100% bond when cancelled after payment deadline');
+    assert.equal(E.getBalance(state, fundedBuyer.pk, 0), buyerBeforeLate, 'Buyer gets 0 refund after payment deadline');
+    assert.equal(state.sellOrders.get(o3.id).reservedBy, null);
+    assert.equal(state.sellOrders.get(o3.id).reserveBondI0, 0n);
+
+    // 8. Ending C — Ghost / Expire past graceEnd (331):
+    //    - Direct applyBlock MUST reject ORDER_UNRESERVE after expiry (prevents stealing back 50%!)
+    //    - Seller ORDER_CANCEL on o4 settles 100% of ghost's 0.10 I0 deposit + 10 I0 order to Seller
+    //    - New buyer ORDER_RESERVE on o5 settles 100% of ghost's 0.10 I0 deposit to Seller before locking new buyer's reservation
+    const o4 = state.sellOrders.get(orderIds[3]);
+    const o5 = state.sellOrders.get(orderIds[4]);
+    const ghostUnresAfterExpiry = E.signTx(state.chainId, {
+      type: 'ORDER_UNRESERVE', from: fundedBuyer.pk, orderId: o4.id, reservationId: o4.reservationId, nonce: 9, fee: '0',
+    }, fundedBuyer.sk);
+    assert.throws(
+      () => applyForgedBlockDirectly(state, miner.pk, [ghostUnresAfterExpiry], 332, hashMap, params),
+      /already expired/i,
+    );
+    const cancelO4 = E.signTx(state.chainId, {
+      type: 'ORDER_CANCEL', from: seller.pk, orderId: o4.id, nonce: 10, fee: '0',
+    }, seller.sk);
+    const buyer3ResO5 = makeReserve(buyer3, o5.id, 1);
+    const sellerBeforeGhostSettle = E.getBalance(state, seller.pk, 0);
+    ({ state } = mineBlock(state, miner.pk, [cancelO4, buyer3ResO5], 332, hashMap, params));
+    assert.equal(
+      E.getBalance(state, seller.pk, 0),
+      sellerBeforeGhostSettle + o4.amountI0 + 10_000_000n + 10_000_000n,
+      'Seller must collect 100% of both expired deposits (o4 via ORDER_CANCEL + o5 via new ORDER_RESERVE)',
+    );
+    assert.equal(state.sellOrders.has(o4.id), false);
+    assert.equal(state.sellOrders.get(o5.id).reservedBy, buyer3.pk);
+    assert.equal(state.sellOrders.get(o5.id).reserveBondI0, 0n);
   });
 });

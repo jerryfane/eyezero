@@ -25,7 +25,9 @@ import {
   computeReservationId,
   computeReservePowHash,
   computeSellOrderId,
+  computeSpvReserveBondI0,
   meetsLeadingZeroBits,
+  splitSpvReserveBond,
   verifyBitcoinSpvPayment,
 } from './spv.js';
 import {
@@ -35,10 +37,12 @@ import {
   compareTokenIds,
   computeStateDiff,
   encodeStateCommitment,
+  getBalance,
   getOrCreateAccount,
   subBalance,
 } from './state.js';
 
+const HEX32_RE = /^[0-9a-f]{32}$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX128_RE = /^[0-9a-f]{128}$/;
 // Full 256-bit launch-bound immutable token ID: "t_<64 lowercase hex>"
@@ -101,6 +105,16 @@ export function measureAcceptedBlockBytes(block) {
   const withId = block.id ? block : { ...block, id: PLACEHOLDER_BLOCK_ID };
   const s = JSON.stringify(withId);
   return typeof Buffer !== 'undefined' ? Buffer.byteLength(s, 'utf8') : new TextEncoder().encode(s).length;
+}
+
+export function hasReserveTermBinding(tx) {
+  return Boolean(
+    tx && (
+      tx.expectedAmountI0 !== undefined
+      || tx.expectedBtcSats !== undefined
+      || tx.expectedBtcAddress !== undefined
+    ),
+  );
 }
 
 // Strip all unsigned/extraneous fields so unauthenticated bytes can never inflate block inscriptions.
@@ -173,15 +187,15 @@ export function canonicalizeTx(tx) {
     case 'ORDER_RESERVE':
       out.orderId = tx.orderId;
       out.powNonce = tx.powNonce;
-      if (
-        tx.expectedAmountI0 !== undefined
-        || tx.expectedBtcSats !== undefined
-        || tx.expectedBtcAddress !== undefined
-      ) {
+      if (hasReserveTermBinding(tx)) {
         out.expectedAmountI0 = String(tx.expectedAmountI0);
         out.expectedBtcSats = String(tx.expectedBtcSats);
         out.expectedBtcAddress = tx.expectedBtcAddress;
       }
+      break;
+    case 'ORDER_UNRESERVE':
+      out.orderId = tx.orderId;
+      out.reservationId = tx.reservationId;
       break;
     case 'ORDER_SPV_CLAIM':
       out.orderId = tx.orderId;
@@ -442,12 +456,7 @@ export function isOrderReserveCompatibleWithOrders(tx, effectiveOrders) {
   if (!tx || tx.type !== 'ORDER_RESERVE') return false;
   const order = effectiveOrders?.get(tx.orderId);
   if (!order) return false;
-  const hasTerms = (
-    tx.expectedAmountI0 !== undefined
-    || tx.expectedBtcSats !== undefined
-    || tx.expectedBtcAddress !== undefined
-  );
-  if (!hasTerms) return true;
+  if (!hasReserveTermBinding(tx)) return true;
   try {
     return (
       parseAmount(tx.expectedAmountI0, 'expectedAmountI0') === order.amountI0
@@ -466,6 +475,20 @@ export function canZeroFeeReserveReplaceSlot(existingEntry, newTx, newFee, effec
     !isOrderReserveCompatibleWithOrders(existingEntry.tx, effectiveOrders)
     && isOrderReserveCompatibleWithOrders(newTx, effectiveOrders)
   );
+}
+
+// Single shared slot-replacement policy used by both resolvePendingMempool and UI mempool admission.
+export function shouldReplaceMempoolSlot(existingEntry, newTx, newFee, effectiveOrders = null) {
+  if (!existingEntry) return true;
+  const replaceDeadZeroFee = Boolean(
+    effectiveOrders && canZeroFeeReserveReplaceSlot(existingEntry, newTx, newFee, effectiveOrders),
+  );
+  if (replaceDeadZeroFee) return true;
+  const blockedByLiveZeroFee = Boolean(
+    effectiveOrders && canZeroFeeReserveReplaceSlot({ tx: newTx, fee: newFee }, existingEntry.tx, existingEntry.fee, effectiveOrders),
+  );
+  if (blockedByLiveZeroFee) return false;
+  return newFee > existingEntry.fee || (newFee === existingEntry.fee && newTx.sig < existingEntry.tx.sig);
 }
 
 // strips unsigned extra fields, and filters syntactically invalid tokenIds.
@@ -540,13 +563,7 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null, 
     for (const { tx, fee } of verifiedReserves) {
       const key = `${tx.from}:${tx.nonce}`;
       const prev = bestBySenderNonce.get(key);
-      const replaceDeadZeroFee = prev && canZeroFeeReserveReplaceSlot(prev, tx, fee, effectiveOrders);
-      const blockedByLiveZeroFee = prev && canZeroFeeReserveReplaceSlot({ tx, fee }, prev.tx, prev.fee, effectiveOrders);
-      if (
-        !prev
-        || replaceDeadZeroFee
-        || (!blockedByLiveZeroFee && (fee > prev.fee || (fee === prev.fee && tx.sig < prev.tx.sig)))
-      ) {
+      if (shouldReplaceMempoolSlot(prev, tx, fee, effectiveOrders)) {
         bestBySenderNonce.set(key, { tx, fee });
       }
     }
@@ -607,7 +624,7 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null, 
       return false;
     }
     if (
-      (tx.type === 'ORDER_CANCEL' || tx.type === 'ORDER_RESERVE' || tx.type === 'ORDER_SPV_CLAIM')
+      (tx.type === 'ORDER_CANCEL' || tx.type === 'ORDER_RESERVE' || tx.type === 'ORDER_UNRESERVE' || tx.type === 'ORDER_SPV_CLAIM')
       && !knownOrders.has(tx.orderId)
       && pendingOrderCreators.has(tx.orderId)
     ) {
@@ -617,22 +634,24 @@ export function resolvePendingMempool(state, pendingTxs, { verifiedSigs = null, 
   };
   // Deterministic dependency-aware drain (ties broken by sender pubkey, never violating per-sender nonce order):
   //   - Never emit a BUY/SELL/token-TRANSFER before a queued LAUNCH that creates its tokenId,
-  //     an HTLC_CLAIM/REFUND before a queued HTLC_LOCK, or ORDER_CANCEL/RESERVE/SPV_CLAIM before ORDER_SELL_I0.
+  //     an HTLC_CLAIM/REFUND before a queued HTLC_LOCK, or ORDER_CANCEL/RESERVE/UNRESERVE/SPV_CLAIM before ORDER_SELL_I0.
   //   - Among ready heads:
   //     phase 0: ORDER_SPV_CLAIM / HTLC_CLAIM (valid settlement claims ALWAYS beat competing cancels/refunds!)
-  //     phase 1: TRANSFER / CANCEL / HTLC_REFUND / ORDER_CANCEL
-  //     phase 2: LAUNCH
-  //     phase 3: BUY / SELL / HTLC_LOCK / ORDER_SELL_I0 / ORDER_RESERVE
+  //     phase 1: ORDER_UNRESERVE (buyer releases hold before seller cancels or new buyers reserve!)
+  //     phase 2: TRANSFER / CANCEL / HTLC_REFUND / ORDER_CANCEL
+  //     phase 3: LAUNCH
+  //     phase 4: BUY / SELL / HTLC_LOCK / ORDER_SELL_I0 / ORDER_RESERVE
   const readyPhase = (type) => {
     if (type === 'ORDER_SPV_CLAIM' || type === 'HTLC_CLAIM') return 0;
-    if (type === 'LAUNCH') return 2;
-    if (type === 'BUY' || type === 'SELL' || type === 'HTLC_LOCK' || type === 'ORDER_SELL_I0' || type === 'ORDER_RESERVE') return 3;
-    return 1;
+    if (type === 'ORDER_UNRESERVE') return 1;
+    if (type === 'LAUNCH') return 3;
+    if (type === 'BUY' || type === 'SELL' || type === 'HTLC_LOCK' || type === 'ORDER_SELL_I0' || type === 'ORDER_RESERVE') return 4;
+    return 2;
   };
   const selected = [];
   while (true) {
     let bestQ = null;
-    let bestPhase = 4;
+    let bestPhase = 5;
     let fallbackQ = null;
     for (const q of queues) {
       if (q.idx >= q.list.length) continue;
@@ -701,6 +720,8 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
   }
 
   const maxZeroFeeReserves = params.spvMaxZeroFeeReservesPerBlock;
+  const bondActivationH = params.spvReserveBondActivationBtcHeight ?? 0;
+  const bondActive = btcHeight >= bondActivationH;
   for (const tx of txs) {
     const fee = parseAmount(tx.fee ?? '0', 'fee', true);
     if (tx.type === 'CANCEL' && fee === 0n) {
@@ -712,7 +733,13 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         throw new Error(`Block exceeds maxZeroFeeCancelsPerBlock (${params.maxZeroFeeCancelsPerBlock})`);
       }
     }
-    if (tx.type === 'ORDER_RESERVE' && fee === 0n) {
+    if (tx.type === 'ORDER_UNRESERVE' && fee === 0n) {
+      zeroFeeCancels++;
+      if (zeroFeeCancels > params.maxZeroFeeCancelsPerBlock) {
+        throw new Error(`Block exceeds maxZeroFeeCancelsPerBlock (${params.maxZeroFeeCancelsPerBlock})`);
+      }
+    }
+    if (!bondActive && tx.type === 'ORDER_RESERVE' && fee === 0n) {
       zeroFeeReserves++;
       if (zeroFeeReserves > maxZeroFeeReserves) {
         throw new Error(`Block exceeds spvMaxZeroFeeReservesPerBlock (${maxZeroFeeReserves})`);
@@ -723,6 +750,14 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
       addBalance(next, miner, I0_TOKEN_ID, fee);
     }
     getOrCreateAccount(next, tx.from).nonce = tx.nonce;
+  }
+
+  function settleExpiredOrderBond(order) {
+    const bond = order.reserveBondI0 ?? 0n;
+    if (bond > 0n) {
+      addBalance(next, order.seller, I0_TOKEN_ID, bond);
+      order.reserveBondI0 = 0n;
+    }
   }
 
   const confirmedSellOrderIds = new Set(next.sellOrders ? next.sellOrders.keys() : []);
@@ -899,6 +934,7 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
           reservationId: null,
           reservedBtcHeight: 0,
           reserveExpiryBtcHeight: 0,
+          reserveBondI0: 0n,
         });
         break;
       }
@@ -913,8 +949,50 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         if (isSellOrderLockedByReservation(order, btcHeight, params)) {
           throw new Error(`Sell order ${tx.orderId} is actively reserved until Bitcoin block #${sellOrderLockUntilBtcHeight(order, params)}`);
         }
+        settleExpiredOrderBond(order);
         next.sellOrders.delete(tx.orderId);
         addBalance(next, order.seller, I0_TOKEN_ID, order.amountI0);
+        break;
+      }
+
+      case 'ORDER_UNRESERVE': {
+        if (!bondActive) {
+          throw new Error(`ORDER_UNRESERVE is not active before Bitcoin block #${bondActivationH}`);
+        }
+        if (typeof tx.orderId !== 'string' || !HEX64_RE.test(tx.orderId)) {
+          throw new Error('Invalid ORDER_UNRESERVE orderId');
+        }
+        if (typeof tx.reservationId !== 'string' || !HEX32_RE.test(tx.reservationId)) {
+          throw new Error('Invalid ORDER_UNRESERVE reservationId');
+        }
+        const order = next.sellOrders.get(tx.orderId);
+        if (!order) throw new Error(`Unknown or closed sell order ${tx.orderId}`);
+        if (!order.reservedBy || !order.reservationId) {
+          throw new Error(`Sell order ${tx.orderId} is not reserved`);
+        }
+        if (tx.from !== order.reservedBy) {
+          throw new Error('Only the active reservation holder may submit ORDER_UNRESERVE');
+        }
+        if (tx.reservationId !== order.reservationId) {
+          throw new Error(`ORDER_UNRESERVE reservationId mismatch for sell order ${tx.orderId}`);
+        }
+        if (!isSellOrderLockedByReservation(order, btcHeight, params)) {
+          throw new Error(`Reservation ${tx.reservationId} has already expired; deposit is forfeited to seller`);
+        }
+        const bond = order.reserveBondI0 ?? 0n;
+        if (bond > 0n) {
+          const sellerBps = btcHeight <= order.reserveExpiryBtcHeight
+            ? (params.spvReserveCancelSellerBps ?? 5_000n)
+            : params.bpsDenom;
+          const { sellerI0, buyerRefundI0 } = splitSpvReserveBond(bond, sellerBps, params);
+          if (sellerI0 > 0n) addBalance(next, order.seller, I0_TOKEN_ID, sellerI0);
+          if (buyerRefundI0 > 0n) addBalance(next, order.reservedBy, I0_TOKEN_ID, buyerRefundI0);
+        }
+        order.reservedBy = null;
+        order.reservationId = null;
+        order.reservedBtcHeight = 0;
+        order.reserveExpiryBtcHeight = 0;
+        order.reserveBondI0 = 0n;
         break;
       }
 
@@ -926,11 +1004,7 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         if (!order) throw new Error(`Unknown or closed sell order ${tx.orderId}`);
         const activationH = params.spvTermBoundReserveBtcHeight ?? 0;
         const termBoundActive = btcHeight >= activationH;
-        const hasTermBinding = (
-          tx.expectedAmountI0 !== undefined
-          || tx.expectedBtcSats !== undefined
-          || tx.expectedBtcAddress !== undefined
-        );
+        const hasTermBinding = hasReserveTermBinding(tx);
         const isSameBlockOrder = !confirmedSellOrderIds.has(tx.orderId);
         if (!termBoundActive) {
           if (hasTermBinding) {
@@ -967,18 +1041,46 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
         if (!meetsLeadingZeroBits(powHash, powBits)) {
           throw new Error(`ORDER_RESERVE PoW failed (${powBits} leading zero bits required)`);
         }
-        const maxBuyerRes = params.spvMaxActiveReservationsPerBuyer;
         let buyerActive = 0;
         for (const o of next.sellOrders.values()) {
           if (o.reservedBy === tx.from && isSellOrderLockedByReservation(o, btcHeight, params)) buyerActive++;
         }
-        if (buyerActive >= maxBuyerRes) {
-          throw new Error(`Buyer already holds max active SPV reservations (${maxBuyerRes})`);
+        let postedBond = 0n;
+        if (!bondActive) {
+          const maxBuyerRes = params.spvMaxActiveReservationsPerBuyer;
+          if (buyerActive >= maxBuyerRes) {
+            throw new Error(`Buyer already holds max active SPV reservations (${maxBuyerRes})`);
+          }
+        } else {
+          const requiredBond = computeSpvReserveBondI0(order.amountI0, params);
+          const buyerBal = getBalance(next, tx.from, I0_TOKEN_ID);
+          if (buyerBal >= requiredBond) {
+            const fundedMax = params.spvFundedMaxActiveReservationsPerBuyer ?? 5;
+            if (buyerActive >= fundedMax) {
+              throw new Error(`Buyer already holds max active SPV reservations (${fundedMax})`);
+            }
+            subBalance(next, tx.from, I0_TOKEN_ID, requiredBond);
+            postedBond = requiredBond;
+          } else {
+            const freeMax = params.spvMaxActiveReservationsPerBuyer;
+            if (buyerActive >= freeMax) {
+              throw new Error(`Buyer already holds max active SPV reservations (${freeMax}); fund at least ${requiredBond} base units I0 deposit to hold up to ${params.spvFundedMaxActiveReservationsPerBuyer ?? 5}`);
+            }
+            const txFee = parseAmount(tx.fee ?? '0', 'fee', true);
+            if (txFee === 0n) {
+              zeroFeeReserves++;
+              if (zeroFeeReserves > maxZeroFeeReserves) {
+                throw new Error(`Block exceeds spvMaxZeroFeeReservesPerBlock (${maxZeroFeeReserves})`);
+              }
+            }
+          }
         }
+        settleExpiredOrderBond(order);
         order.reservedBy = tx.from;
         order.reservationId = computeReservationId(next.chainId, order.id, tx.from, tx.nonce);
         order.reservedBtcHeight = btcHeight;
         order.reserveExpiryBtcHeight = btcHeight + params.spvReserveBtcBlocks;
+        order.reserveBondI0 = postedBond;
         break;
       }
 
@@ -1030,6 +1132,16 @@ function executeBlockTxs(next, miner, txs, btcHeight, params, { skipSigVerify = 
           maxTxBytes: params.spvMaxClaimTxBytes,
           maxProofBranches: params.spvMaxProofBranches,
         });
+        const bond = order.reserveBondI0 ?? 0n;
+        if (bond > 0n) {
+          const { sellerI0, buyerRefundI0 } = splitSpvReserveBond(
+            bond,
+            params.spvReserveCompleteSellerBps ?? 2_500n,
+            params,
+          );
+          if (sellerI0 > 0n) addBalance(next, order.seller, I0_TOKEN_ID, sellerI0);
+          if (buyerRefundI0 > 0n) addBalance(next, order.reservedBy, I0_TOKEN_ID, buyerRefundI0);
+        }
         next.sellOrders.delete(tx.orderId);
         addBalance(next, order.reservedBy, I0_TOKEN_ID, order.amountI0);
         break;

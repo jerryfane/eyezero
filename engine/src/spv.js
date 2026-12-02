@@ -48,6 +48,25 @@ export function computeReservePowHash(chainId, buyerPubkey, nonce, orderId, powN
   return sha256Hex(`eyezero:v1:spv-reserve-pow:${chainId}:${buyerPubkey}:${nonce}:${orderId}:${powNonce}`);
 }
 
+export function computeSpvReserveBondI0(orderAmountI0, params = null) {
+  const amt = typeof orderAmountI0 === 'bigint' ? orderAmountI0 : BigInt(orderAmountI0);
+  if (amt <= 0n) return 0n;
+  const bondBps = params?.spvReserveBondBps ?? 100n;
+  const denom = params?.bpsDenom ?? 10_000n;
+  const floor = params?.spvReserveBondMinI0 ?? 10_000_000n;
+  const pct = (amt * bondBps) / denom;
+  return pct > floor ? pct : floor;
+}
+
+export function splitSpvReserveBond(bondI0, sellerShareBps, params = null) {
+  const bond = typeof bondI0 === 'bigint' ? bondI0 : BigInt(bondI0 ?? 0n);
+  if (bond <= 0n) return { sellerI0: 0n, buyerRefundI0: 0n };
+  const denom = params?.bpsDenom ?? 10_000n;
+  const clampedBps = sellerShareBps < 0n ? 0n : (sellerShareBps > denom ? denom : sellerShareBps);
+  const sellerI0 = (bond * clampedBps) / denom;
+  return { sellerI0, buyerRefundI0: bond - sellerI0 };
+}
+
 export function meetsLeadingZeroBits(hex64, bits) {
   if (typeof hex64 !== 'string' || !SPV_HEX64_RE.test(hex64)) return false;
   if (!Number.isInteger(bits) || bits < 0 || bits > 256) return false;

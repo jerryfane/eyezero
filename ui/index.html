@@ -499,6 +499,7 @@
       .mob-top, .mobile-nav { display: flex; }
       .main { padding: 14px 12px 44px; }
       .page-band { height: auto; min-height: 52px; flex-wrap: wrap; }
+      .page-band-l { flex: 1 1 240px; }
       .token-band { align-items: flex-start; gap: 8px; }
       .token-band-l { flex: 1 1 100%; overflow: visible; }
       .token-band-text { overflow: visible; }
@@ -1626,6 +1627,7 @@
       signetMinerState.feeRate = nextFee;
       if (clearDraft || !isMinerFeeInputFocused()) {
         signetMinerState.customFeeDraft = null;
+        if (typeof clearMinerFeeBannerError === 'function') clearMinerFeeBannerError();
       }
     }
 
@@ -1838,6 +1840,7 @@
       node.textContent = text;
       node.className = `msg-banner ${kind}`;
       node.hidden = false;
+      node._feeBannerOwned = false;
     }
 
     function randomHex32() {
@@ -5065,23 +5068,43 @@
       }
     }
 
+    function parseMinerFeeRate(raw) {
+      const s = String(raw ?? '').trim();
+      if (!/^\d+$/.test(s)) return null;
+      const n = Number(s);
+      return Number.isInteger(n) && n >= 1 && n <= 50 ? n : null;
+    }
+
     function getMinerFeeDraftStatus() {
       const activeRate = signetMinerState.feeRate;
       const draft = signetMinerState.customFeeDraft;
       if (draft === null) {
-        return { activeRate, draft: null, hasMismatch: false, invalid: false, validValue: activeRate, noteText: '' };
+        return { activeRate, draft: null, hasMismatch: false, invalid: false, noteText: '' };
       }
       const trimmed = String(draft).trim();
-      const valid = /^\d+$/.test(trimmed) && Number(trimmed) >= 1 && Number(trimmed) <= 50;
-      const validValue = valid ? Number(trimmed) : null;
+      const parsed = parseMinerFeeRate(trimmed);
+      const invalid = parsed === null;
       const hasMismatch = trimmed !== String(activeRate);
-      const invalid = !valid;
       const noteText = invalid
         ? `Invalid fee "${draft}" (must be 1–50 sat/vB; active rate is ${activeRate} sat/vB)`
         : hasMismatch
           ? `Active: ${activeRate} sat/vB (draft "${draft}" not applied)`
           : '';
-      return { activeRate, draft, hasMismatch, invalid, validValue, noteText };
+      return { activeRate, draft, hasMismatch, invalid, noteText };
+    }
+
+    function showMinerFeeBannerError(msg) {
+      showMsg('action-msg', msg, 'err-b');
+      const node = $('action-msg');
+      if (node) node._feeBannerOwned = true;
+    }
+
+    function clearMinerFeeBannerError() {
+      const node = $('action-msg');
+      if (node && node._feeBannerOwned) {
+        node.hidden = true;
+        node._feeBannerOwned = false;
+      }
     }
 
     function reconcilePendingMinerFeeDraftBeforeStart() {
@@ -5151,7 +5174,7 @@
       if (signetMinerState.loopRunning || signetMinerState.busy || fuelWalletState.busy) return;
       const feeCheck = reconcilePendingMinerFeeDraftBeforeStart();
       if (!feeCheck.ok) {
-        showMsg('action-msg', feeCheck.reason, 'err-b');
+        showMinerFeeBannerError(feeCheck.reason);
         return;
       }
       const startElig = getSignetMinerEligibility();
@@ -6010,7 +6033,7 @@
       if (signetMinerState.loopRunning || signetMinerState.busy || fuelWalletState.busy || xverseState.busy) return;
       const feeCheck = reconcilePendingMinerFeeDraftBeforeStart();
       if (!feeCheck.ok) {
-        showMsg('action-msg', feeCheck.reason, 'err-b');
+        showMinerFeeBannerError(feeCheck.reason);
         return;
       }
       if (signetMinerState.pendingLoopReveal) {
@@ -6409,10 +6432,6 @@
       );
 
       // 2. Primary Start / Stop Mining Control Card (persistent fee controls scaffold so focus is never lost while dynamic slots always refresh)
-      const setSlotChildren = (slot, ...kids) => {
-        if (typeof slot.replaceChildren === 'function') slot.replaceChildren(...kids);
-        else slot.kids = kids;
-      };
       const modeSeg = el('div', { class: 'seg' },
         el('button', {
           class: `seg-b ${signetMinerState.mode === 'fuel' ? 'active' : ''}`,
@@ -6458,8 +6477,10 @@
           }
           if (feeCustomInput) {
             feeCustomInput.disabled = locked;
-            if (!isMinerFeeInputFocused()) {
-              feeCustomInput.value = fs.draft !== null ? fs.draft : String(fs.activeRate);
+            if (fs.draft === null) {
+              feeCustomInput.value = String(fs.activeRate);
+            } else if (!isMinerFeeInputFocused()) {
+              feeCustomInput.value = fs.draft;
             }
           }
           if (feeCustomWrap) {
@@ -6475,12 +6496,11 @@
           if (cliEl) cliEl.textContent = buildCliMinerCommand();
         };
         const applyMinerFeeRate = (rawRate, { rerender = false } = {}) => {
-          const s = String(rawRate ?? '').trim();
-          if (!/^\d+$/.test(s)) return false;
-          const n = Number(s);
-          if (!Number.isInteger(n) || n < 1 || n > 50) return false;
+          const n = parseMinerFeeRate(rawRate);
+          if (n === null) return false;
           saveUserSettings({ minerFeeRate: n });
           if (typeof syncSettingsInputsFromState === 'function') syncSettingsInputsFromState();
+          clearMinerFeeBannerError();
           if (feeCustomInput) feeCustomInput.value = String(n);
           if (rerender) renderSignetMinerUi();
           else syncFeeControlsInPlace();
@@ -6491,7 +6511,7 @@
           if (!ok) {
             signetMinerState.customFeeDraft = rawVal;
             syncFeeControlsInPlace();
-            showMsg('action-msg', 'Custom mining fee rate must be a whole number between 1 and 50 sat/vB.', 'err-b');
+            showMinerFeeBannerError('Custom mining fee rate must be a whole number between 1 and 50 sat/vB.');
           }
         };
         feeEffectiveNote = el('span', {
@@ -6525,6 +6545,7 @@
             } else if (e.key === 'Escape') {
               e.preventDefault();
               signetMinerState.customFeeDraft = null;
+              clearMinerFeeBannerError();
               if (feeCustomInput) feeCustomInput.value = String(signetMinerState.feeRate);
               syncFeeControlsInPlace();
             }
@@ -6685,17 +6706,16 @@
       }
 
       const sc = ctrlCard._mineScaffold;
-      setSlotChildren(
-        sc.head,
+      sc.head.replaceChildren(
         el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' },
           el('span', null, 'EYEZERO SIGNET MINER'),
           el('span', { class: `tag ${signetMinerState.loopRunning ? 'ok' : st.cls}` }, signetMinerState.loopRunning ? `RUNNING · ${st.text}` : st.text),
         ),
         el('span', { class: 'dim num', style: 'font-size:10.5px' }, `REWARD PUBKEY ${shortId(activePersona.pk)}`),
       );
-      setSlotChildren(sc.modeSlot, modeSeg);
-      setSlotChildren(sc.primarySlot, ...primaryBtns);
-      setSlotChildren(sc.dynamicSlot, ...dynamicBody);
+      sc.modeSlot.replaceChildren(modeSeg);
+      sc.primarySlot.replaceChildren(...primaryBtns);
+      sc.dynamicSlot.replaceChildren(...dynamicBody);
       sc.syncFeeControlsInPlace();
 
       // 3. Signet Fuel Wallet Card (Primary Top-Up Up Front, Keys & Withdraw Details in Disclosure)

@@ -4487,6 +4487,35 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     await assert.rejects(() => replayAnchorMismatch(genesisId, tipId), /btcRef hash mismatch at Bitcoin height 101/);
     assert.equal(fetchedAnchorMismatch.some((u) => u.includes(parentId)), false, 'Tip btcRef.hash mismatch must stop before fetching parent');
 
+    // 15d (#48): fast btcRef.hash mismatch must NOT mask a slower retryable HTTP 503 on tip raw-block lookup!
+    const fetchedSlow503 = [];
+    const replaySlow503 = bootReplayVm({
+      fetchJson: async (url) => {
+        fetchedSlow503.push(url);
+        if (url === `/r/inscription/${genesisId}`) return { height: 100, number: 1, blockhash: genesisHash };
+        if (url === `/content/${genesisId}`) return rawGenesis;
+        if (url === '/r/blockhash/100') return genesisHash;
+        if (url === `/r/block/${genesisHash}`) return '00';
+        if (url === `/r/inscription/${tipId}`) return { height: 102, number: 3, blockhash: tipActiveHash };
+        if (url === `/content/${tipId}`) return { h: 2, prev: parentId, btcRef: { h: 101, hash: tipWrongHash }, txs: [] };
+        if (url === '/r/blockhash/101') return genesisHash;
+        if (url === '/r/blockhash/102') return tipActiveHash;
+        if (url === `/r/block/${tipActiveHash}`) {
+          await new Promise((r) => setTimeout(r, 25));
+          const e = new Error('HTTP 503');
+          e.status = 503;
+          throw e;
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    });
+    await assert.rejects(
+      () => replaySlow503(genesisId, tipId),
+      (err) => /503/.test(err?.message || '') && err?.isTransient === true,
+      'Slower transient tip raw-block 503 must take precedence over fast btcRef.hash mismatch',
+    );
+    assert.equal(fetchedSlow503.some((u) => u.includes(parentId)), false, 'Transient 503 must stop before fetching parent');
+
     // --- #16: stalled i0-swap history must NOT block i0-blk hints or i0-tx pending transactions ---
     const hintStart = uiHtml.indexOf('    const MAX_PENDING_HINTS =');
     const hintLineEnd = uiHtml.indexOf('\n', hintStart);
@@ -4712,7 +4741,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(fakeStorage.getItem(feeKey), '12');
     const feeInput1 = findNodes(customDom['mine-control-card'], (n) => n.attrs?.id === 'mine-fee-custom')[0];
     assert.ok(feeInput1);
-    feeInput1.onfocus();
+    hFee.ctx.document = { activeElement: { id: 'mine-fee-custom' } };
     feeInput1.oninput({ target: { value: '9' } });
     assert.equal(hFee.signetMinerState.feeRate, 12, 'Typing first digit "9" must NOT commit partial rate');
     assert.equal(hFee.userSettings.minerFeeRate, 12);
@@ -4723,6 +4752,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hFee.userSettings.minerFeeRate, 12);
     assert.equal(fakeStorage.getItem(feeKey), '12');
     assert.equal(setFeeInput.value, '12');
+    hFee.ctx.document = { activeElement: null };
 
     // #31: Typing "34" then blurring via preset click must NOT replace control card before preset onclick fires
     hFee.saveUserSettings({ minerFeeRate: 12 });
@@ -4731,8 +4761,9 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const feeInput2 = findNodes(customDom['mine-control-card'], (n) => n.attrs?.id === 'mine-fee-custom')[0];
     const preset1Btn = findNodes(customDom['mine-control-card'], (n) => n.attrs?.['data-mine-fee-preset'] === '1')[0];
     assert.ok(feeInput2 && preset1Btn);
-    feeInput2.onfocus();
+    hFee.ctx.document = { activeElement: { id: 'mine-fee-custom' } };
     feeInput2.oninput({ target: { value: '34' } });
+    hFee.ctx.document = { activeElement: null };
     feeInput2.onchange({ target: { value: '34' } });
     feeInput2.onblur();
     assert.equal(hFee.signetMinerState.feeRate, 34, 'Valid blur/change must commit 34');
@@ -4751,17 +4782,26 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     const feeInputAfterStorage = findNodes(customDom['mine-control-card'], (n) => n.attrs?.id === 'mine-fee-custom')[0];
     assert.equal(feeInputAfterStorage.value, '47', 'Cross-tab Settings save must update Mining fee textbox to 47');
 
-    // PR #43 P1: With 12 saved, typing 34 while focused + another tab saving 47 must keep input mounted,
-    // display explicit effective rate note, refuse mining while draft disagrees with effective rate, and allow blur commit of 34!
+    // PR #43 P1 & PR #47 P1: With 12 saved, typing 34 while focused + another tab saving 47 must keep input mounted,
+    // display explicit effective rate note, refuse mining while draft disagrees with effective rate, AND still refresh
+    // dynamic Start Mining eligibility when chain sync finishes while the fee input remains focused!
     hFee.saveUserSettings({ minerFeeRate: 12 });
+    hFee.ctx.ordConfirmationVerified = false;
     hFee.renderSignetMinerUi();
+    const startBtnWhileSyncing = findNodes(customDom['mine-control-card'], (n) => n.tag === 'button' && collectText(n) === 'START MINING')[0];
+    assert.equal(startBtnWhileSyncing?.disabled, true, 'START MINING must be disabled while Signet chain sync is incomplete');
     const feeInputFocus = findNodes(customDom['mine-control-card'], (n) => n.attrs?.id === 'mine-fee-custom')[0];
     const feeNoteEl = findNodes(customDom['mine-control-card'], (n) => n.attrs?.id === 'mine-fee-effective-note')[0];
     assert.ok(feeInputFocus && feeNoteEl);
     hFee.ctx.document = { activeElement: { id: 'mine-fee-custom' } };
-    feeInputFocus.onfocus();
     feeInputFocus.oninput({ target: { value: '34' } });
     const replacesBeforeCrossTab = ctrlCardReplaces;
+    // Chain sync finishes WHILE fee input is still focused -> START MINING must enable without unmounting fee input!
+    hFee.ctx.ordConfirmationVerified = true;
+    hFee.renderSignetMinerUi();
+    assert.equal(ctrlCardReplaces, replacesBeforeCrossTab, 'Chain sync update while fee input is focused must keep fee scaffold mounted');
+    const startBtnAfterSync = findNodes(customDom['mine-control-card'], (n) => n.tag === 'button' && collectText(n) === 'START MINING')[0];
+    assert.equal(startBtnAfterSync?.disabled, false, 'Focusing #mine-fee-custom during chain sync must NOT freeze START MINING disabled');
     fakeStorage.setItem(feeKey, '47');
     storageListeners[0]({ key: feeKey });
     assert.equal(ctrlCardReplaces, replacesBeforeCrossTab, 'Cross-tab storage update while fee input is focused must NOT replace control card');
@@ -4785,7 +4825,6 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hFee.signetMinerState.feeRate, 34);
     assert.equal(hFee.signetMinerState.customFeeDraft, null);
     assert.equal(feeNoteEl.hidden, true);
-    hFee.ctx.document = {};
 
     // --- #23: Withdraw Xverse ignores hidden fw.withdrawDestInput; custom withdraw lives inside Advanced beside input ---
     const fw = hFee.ensureFuelWallet();
@@ -4839,10 +4878,30 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.match(collectText(pipeStepsAfter[3]), new RegExp(`\\+${(Number(rBlock2) / Number(E.UNIT)).toFixed(2)} I0 paid`), 'Step 4 must display mined block #2 reward, NOT next block #3 halved subsidy');
     assert.equal(collectText(pipeStepsAfter[3]).includes(`+${(Number(rBlock3) / Number(E.UNIT)).toFixed(2)} I0 paid`), false);
 
-    // #44: Descendant tip keeping mined block in ordVerifiedBlocks stays paid; reorg removing it from ordVerifiedBlocks stops showing paid!
+    // #44 & PR #47 P1: Descendant tip keeping mined block in ordVerifiedBlocks stays paid AND resolves pending reveal as confirmed
+    // using the mined block's own BTC height (never retiring it as stale_before_broadcast even with allowSiblingRetirement: true)!
     const descInsId = `${'7a'.repeat(32)}i0`;
-    hFee.ctx.ordState = { ...stH1, height: 3, tipId: descInsId, tipBtcHeight: 333201 };
-    hFee.ctx.ordVerifiedBlocks = [{ block: { id: stH1.tipId } }, { block: { id: minedInsId } }, { block: { id: descInsId } }];
+    hFee.ctx.ordState = { ...stH1, height: 3, tipId: descInsId, tipBtcHeight: 333205 };
+    hFee.ctx.ordVerifiedBlocks = [
+      { block: { id: stH1.tipId, h: 1 }, meta: { height: 333199 } },
+      { block: { id: minedInsId, h: 2 }, meta: { height: 333200 } },
+      { block: { id: descInsId, h: 3 }, meta: { height: 333205 } },
+    ];
+    const descPend = {
+      attemptId: 10,
+      revealTxid: '79'.repeat(32),
+      inscriptionId: minedInsId,
+      announcement: { id: minedInsId, h: 2, prev: stH1.tipId },
+      recoveryRec: { attemptId: 10, status: 'broadcasted' },
+    };
+    hFee.signetMinerState.pendingLoopReveal = descPend;
+    hFee.signetMinerState.confirmedBtcHeight = null;
+    const resolvedDesc = await runInNewContext(`tryResolvePendingRevealByActiveTip(signetMinerState.pendingLoopReveal, { allowSiblingRetirement: true });`, hFee.ctx);
+    assert.equal(resolvedDesc, true, 'Verified ancestor in ordVerifiedBlocks must resolve pending reveal');
+    assert.equal(descPend.recoveryRec.status, 'confirmed', 'Verified ancestor must be marked confirmed, NEVER stale_before_broadcast');
+    assert.equal(hFee.signetMinerState.phase, 'confirmed');
+    assert.equal(hFee.signetMinerState.confirmedBtcHeight, 333200, 'Must record matched block confirmation height (333200), NOT descendant height (333205)');
+    assert.equal(hFee.signetMinerState.pendingLoopReveal, null);
     hFee.renderSignetMinerUi();
     const pipeStepsDesc = findNodes(customDom['mine-control-card'], (n) => String(n.attrs?.class || '').startsWith('mine-pipe-s'));
     assert.equal(pipeStepsDesc[3].classList.contains('done'), true, 'Descendant tip with mined block in ordVerifiedBlocks must remain paid');
@@ -5048,7 +5107,8 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     qbCtx.activePage = 'token';
     qbCtx.__qb.renderAll();
     const titleSpans = qbDomMap['token-title-row'].children;
-    assert.ok(String(titleSpans[0]?.attrs?.style || '').includes('text-overflow:ellipsis'), 'Token title span must truncate with ellipsis inside bounded header band');
+    assert.equal(titleSpans[0]?.attrs?.class, 'token-title-name', 'Token title span must use bounded .token-title-name class');
+    assert.ok(uiHtml.includes('.token-title-name {') && uiHtml.includes('.token-band .page-h1 {'), 'Mobile token header wrapping must be scoped to .token-band classes');
     const linksText = collectText(qbDomMap['token-links-row']);
     assert.ok(linksText.includes(longTok.web) && linksText.includes(`@${longTok.x}`), 'Token website and X metadata must render in the wrapping row below .page-band');
   });

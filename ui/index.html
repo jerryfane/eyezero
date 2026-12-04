@@ -211,6 +211,9 @@
     }
     .token-meta-row:empty { display: none; }
     .token-meta-row .tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+    .token-band-l { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .token-band-text { min-width: 0; flex: 1 1 0; overflow: hidden; }
+    .token-title-name { font-size: 15.5px; font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     /* ACTION BANNER */
     .msg-banner {
@@ -495,11 +498,12 @@
       .rail { display: none; }
       .mob-top, .mobile-nav { display: flex; }
       .main { padding: 14px 12px 44px; }
-      .page-band { height: auto; min-height: 52px; flex-wrap: wrap; align-items: flex-start; gap: 8px; }
-      .page-band-l { flex: 1 1 100%; overflow: visible; }
-      .page-h1 { flex-wrap: wrap; white-space: normal; overflow: visible; row-gap: 4px; }
-      #view-token .page-band-l > div { overflow: visible !important; }
-      #token-title-row > span:first-child { white-space: normal !important; overflow: visible !important; text-overflow: clip !important; overflow-wrap: anywhere; }
+      .page-band { height: auto; min-height: 52px; flex-wrap: wrap; }
+      .token-band { align-items: flex-start; gap: 8px; }
+      .token-band-l { flex: 1 1 100%; overflow: visible; }
+      .token-band-text { overflow: visible; }
+      .token-band .page-h1 { flex-wrap: wrap; white-space: normal; overflow: visible; row-gap: 4px; }
+      .token-title-name { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
       .cols-3, .cols-2, .split-70-30, .split-62-38, .split-58-42, .split-swap { grid-template-columns: minmax(0, 1fr); }
       .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .kpi-c:nth-child(2) { border-right: none; }
@@ -687,10 +691,10 @@
              02. TOKEN + OHLC — 70/30 EQUAL-HEIGHT TERMINAL
              ================================================================ -->
         <section id="view-token" class="col" hidden>
-          <div class="page-band">
-            <div class="page-band-l" style="display:flex;align-items:center;gap:10px;min-width:0">
+          <div class="page-band token-band">
+            <div class="page-band-l token-band-l">
               <div class="art" id="token-art-box" style="flex-shrink:0"></div>
-              <div style="min-width:0;flex:1 1 0;overflow:hidden">
+              <div class="token-band-text">
                 <div class="page-h1" id="token-title-row"><span>[02] TOKEN</span></div>
                 <div class="page-sub" id="token-desc-row">Select a token from Trenches</div>
               </div>
@@ -1614,10 +1618,7 @@
     }
 
     function isMinerFeeInputFocused() {
-      if (typeof document !== 'undefined' && document && 'activeElement' in document) {
-        return document.activeElement?.id === 'mine-fee-custom';
-      }
-      return Boolean(typeof signetMinerState !== 'undefined' && signetMinerState?.customFeeEditing);
+      return Boolean(typeof document !== 'undefined' && document?.activeElement?.id === 'mine-fee-custom');
     }
 
     function syncMinerFeeRateFromSettings(nextFee, { clearDraft = false } = {}) {
@@ -1625,7 +1626,6 @@
       signetMinerState.feeRate = nextFee;
       if (clearDraft || !isMinerFeeInputFocused()) {
         signetMinerState.customFeeDraft = null;
-        signetMinerState.customFeeEditing = false;
       }
     }
 
@@ -2553,13 +2553,8 @@
         if (typeof blkBody?.prev !== 'string' || !E.isValidInscriptionId(blkBody.prev)) throw new Error(`Invalid prev in ${cursor}`);
 
         const expectedRefHash = blkBody.btcRef.hash.toLowerCase();
-        const blockHashPromise = watchBg(getFreshBlockHash(blkBody.btcRef.h).then((activeRefHash) => {
-          if (activeRefHash !== expectedRefHash) {
-            throw new Error(`btcRef hash mismatch at Bitcoin height ${blkBody.btcRef.h}`);
-          }
-          return activeRefHash;
-        }));
-        childHashPromises.push(blockHashPromise);
+        const rawAnchorHashPromise = watchBg(getFreshBlockHash(blkBody.btcRef.h));
+        childHashPromises.push(rawAnchorHashPromise);
         if (Array.isArray(blkBody.txs)) {
           for (const tx of blkBody.txs) {
             if (tx?.type === 'ORDER_SPV_CLAIM' && Number.isInteger(tx.btcBlockHeight) && tx.btcBlockHeight >= 0) {
@@ -2570,12 +2565,24 @@
         const verifyPromise = watchBg(verifyMembershipInActiveBlock(cursor, meta));
         childVerifyPromises.push(verifyPromise);
 
-        // Always verify the tip block before walking into parents so tip mismatch / 503 fails immediately.
+        // Fetch reveal membership and anchor hash in parallel, but resolve membership FIRST so a transient
+        // raw-block 503 is never masked by a non-transient btcRef.hash mismatch.
+        const anchorCheckPromise = watchBg(
+          verifyPromise.then(async () => {
+            const activeRefHash = await rawAnchorHashPromise;
+            if (activeRefHash !== expectedRefHash) {
+              throw new Error(`btcRef hash mismatch at Bitcoin height ${blkBody.btcRef.h}`);
+            }
+          }),
+        );
+        childHashPromises.push(anchorCheckPromise);
+
+        // Always verify the tip block (membership + anchor hash) before walking into parents.
         if (cursor === tipId) {
-          await Promise.all([verifyPromise, blockHashPromise]);
+          await anchorCheckPromise;
           if (firstVerifyError) throw firstVerifyError;
         } else {
-          inFlightSpeculative.push(verifyPromise);
+          inFlightSpeculative.push(anchorCheckPromise);
         }
 
         const blk = { ...blkBody, id: cursor };
@@ -4028,7 +4035,6 @@
       phase: 'idle',
       feeRate: userSettings.minerFeeRate,
       customFeeDraft: null,
-      customFeeEditing: false,
       hashes: 0,
       hashrate: 0,
       attemptSeq: 0,
@@ -4728,16 +4734,38 @@
       return { reachedThreshold: false };
     }
 
+    function findVerifiedBlockEntry(inscriptionId) {
+      if (!inscriptionId || !ordConfirmationVerified || !ordState) return null;
+      if (typeof ordVerifiedBlocks !== 'undefined' && Array.isArray(ordVerifiedBlocks)) {
+        const match = ordVerifiedBlocks.find((b) => b?.block?.id === inscriptionId);
+        if (match) return match;
+      }
+      if (ordState.tipId === inscriptionId) {
+        return { block: { id: inscriptionId, h: ordState.height }, meta: { height: ordState.tipBtcHeight } };
+      }
+      return null;
+    }
+
+    function isBlockInVerifiedChain(inscriptionId) {
+      return Boolean(findVerifiedBlockEntry(inscriptionId));
+    }
+
     async function tryResolvePendingRevealByActiveTip(pend, { allowSiblingRetirement = false } = {}) {
       if (!pend || !ordConfirmationVerified || !ordState) return false;
-      const isOwnTip = ordState.tipId === pend.inscriptionId;
-      if (!isOwnTip && (!allowSiblingRetirement || !isConfirmedTipAdopted(pend.inscriptionId, pend.announcement?.h || 0))) {
+      const verifiedEntry = findVerifiedBlockEntry(pend.inscriptionId);
+      const isOwnVerified = Boolean(verifiedEntry);
+      if (!isOwnVerified && (!allowSiblingRetirement || !isConfirmedTipAdopted(pend.inscriptionId, pend.announcement?.h || 0))) {
         return false;
       }
-      if (isOwnTip) {
+      if (isOwnVerified) {
+        const matchedBtcHeight = Number.isInteger(verifiedEntry?.meta?.height) && verifiedEntry.meta.height >= 1
+          ? verifiedEntry.meta.height
+          : (ordState.tipId === pend.inscriptionId && Number.isInteger(ordState.tipBtcHeight)
+              ? ordState.tipBtcHeight
+              : signetMinerState.confirmedBtcHeight);
         await recordConfirmedMinedAttempt({
           attemptId: pend.attemptId,
-          blockHeight: Number.isInteger(ordState.tipBtcHeight) ? ordState.tipBtcHeight : signetMinerState.confirmedBtcHeight,
+          blockHeight: matchedBtcHeight,
           inscriptionId: pend.inscriptionId,
           announcement: pend.announcement,
           recoveryRec: pend.recoveryRec,
@@ -5037,23 +5065,36 @@
       }
     }
 
-    function isBlockInVerifiedChain(inscriptionId) {
-      if (!inscriptionId || !ordConfirmationVerified || !ordState) return false;
-      if (ordState.tipId === inscriptionId) return true;
-      return typeof ordVerifiedBlocks !== 'undefined' && Array.isArray(ordVerifiedBlocks) && ordVerifiedBlocks.some((b) => b?.block?.id === inscriptionId);
+    function getMinerFeeDraftStatus() {
+      const activeRate = signetMinerState.feeRate;
+      const draft = signetMinerState.customFeeDraft;
+      if (draft === null) {
+        return { activeRate, draft: null, hasMismatch: false, invalid: false, validValue: activeRate, noteText: '' };
+      }
+      const trimmed = String(draft).trim();
+      const valid = /^\d+$/.test(trimmed) && Number(trimmed) >= 1 && Number(trimmed) <= 50;
+      const validValue = valid ? Number(trimmed) : null;
+      const hasMismatch = trimmed !== String(activeRate);
+      const invalid = !valid;
+      const noteText = invalid
+        ? `Invalid fee "${draft}" (must be 1–50 sat/vB; active rate is ${activeRate} sat/vB)`
+        : hasMismatch
+          ? `Active: ${activeRate} sat/vB (draft "${draft}" not applied)`
+          : '';
+      return { activeRate, draft, hasMismatch, invalid, validValue, noteText };
     }
 
     function reconcilePendingMinerFeeDraftBeforeStart() {
-      if (signetMinerState.customFeeDraft === null) return { ok: true };
-      const raw = String(signetMinerState.customFeeDraft).trim();
-      if (raw === String(signetMinerState.feeRate)) {
-        signetMinerState.customFeeDraft = null;
-        signetMinerState.customFeeEditing = false;
+      const st = getMinerFeeDraftStatus();
+      if (!st.hasMismatch && !st.invalid) {
+        if (signetMinerState.customFeeDraft !== null) signetMinerState.customFeeDraft = null;
         return { ok: true };
       }
       return {
         ok: false,
-        reason: `Mining fee input shows "${signetMinerState.customFeeDraft}" (not applied), while the active fee rate is ${signetMinerState.feeRate} sat/vB. Press Enter, select a preset, or enter 1–50 sat/vB before starting.`,
+        reason: st.invalid
+          ? `Custom mining fee rate must be a whole number between 1 and 50 sat/vB (active rate is ${st.activeRate} sat/vB).`
+          : `Mining fee input shows "${st.draft}" (not applied), while the active fee rate is ${st.activeRate} sat/vB. Press Enter, select a preset, or enter 1–50 sat/vB before starting.`,
       };
     }
 
@@ -6367,7 +6408,11 @@
         ),
       );
 
-      // 2. Primary Start / Stop Mining Control Card
+      // 2. Primary Start / Stop Mining Control Card (persistent fee controls scaffold so focus is never lost while dynamic slots always refresh)
+      const setSlotChildren = (slot, ...kids) => {
+        if (typeof slot.replaceChildren === 'function') slot.replaceChildren(...kids);
+        else slot.kids = kids;
+      };
       const modeSeg = el('div', { class: 'seg' },
         el('button', {
           class: `seg-b ${signetMinerState.mode === 'fuel' ? 'active' : ''}`,
@@ -6399,143 +6444,129 @@
           ? `curl -fsSL --compressed --globoff ${shellQuote(mDlUrl)} -o eyezero-miner.mjs && node eyezero-miner.mjs ${cFlags}`
           : `node eyezero-miner.mjs ${cFlags}`;
       };
-      const isValidFeeStr = (raw) => {
-        const s = String(raw ?? '').trim();
-        if (!/^\d+$/.test(s)) return { ok: false, n: null };
-        const n = Number(s);
-        return Number.isInteger(n) && n >= 1 && n <= 50 ? { ok: true, n } : { ok: false, n: null };
-      };
-      let feeCustomInput = null;
-      let feeCustomWrap = null;
-      let feeEffectiveNote = null;
-      const feePresetButtons = [];
-      const formatFeeNoteText = () => {
-        if (signetMinerState.customFeeDraft === null) return '';
-        const trimmed = String(signetMinerState.customFeeDraft).trim();
-        if (trimmed === String(signetMinerState.feeRate)) return '';
-        return `Active: ${signetMinerState.feeRate} sat/vB (draft "${signetMinerState.customFeeDraft}" not applied)`;
-      };
-      const syncFeeControlsInPlace = ({ invalid = false } = {}) => {
-        const activeRate = signetMinerState.feeRate;
-        const hasDraftMismatch = signetMinerState.customFeeDraft !== null && String(signetMinerState.customFeeDraft).trim() !== String(activeRate);
-        const effInvalid = invalid || (signetMinerState.customFeeDraft !== null && !isValidFeeStr(signetMinerState.customFeeDraft).ok);
-        for (const { rate: r, btn } of feePresetButtons) {
-          btn.classList?.toggle?.('active', !effInvalid && !hasDraftMismatch && r === activeRate);
-        }
-        if (feeCustomWrap) {
-          feeCustomWrap.classList?.toggle?.('invalid', effInvalid);
-          feeCustomWrap.classList?.toggle?.('active', !effInvalid && !hasDraftMismatch && !FEE_PRESETS.includes(activeRate));
-        }
-        if (feeCustomInput && !effInvalid && signetMinerState.customFeeDraft === null) {
-          feeCustomInput.value = String(activeRate);
-        }
-        const noteTxt = formatFeeNoteText();
-        if (feeEffectiveNote) {
-          feeEffectiveNote.textContent = noteTxt;
-          feeEffectiveNote.hidden = !noteTxt;
-        }
-        const cliEl = $('cli-miner-cmd');
-        if (cliEl) cliEl.textContent = buildCliMinerCommand();
-      };
-      const applyMinerFeeRate = (rawRate, { rerender = false } = {}) => {
-        const parsed = isValidFeeStr(rawRate);
-        if (!parsed.ok) return false;
-        saveUserSettings({ minerFeeRate: parsed.n });
-        signetMinerState.customFeeEditing = false;
-        if (typeof syncSettingsInputsFromState === 'function') syncSettingsInputsFromState();
-        const actMsg = $('action-msg');
-        if (actMsg && !actMsg.hidden && /Custom mining fee rate must be|Mining fee input shows/i.test(actMsg.textContent || '')) {
-          actMsg.hidden = true;
-        }
-        if (rerender) renderSignetMinerUi();
-        else syncFeeControlsInPlace({ invalid: false });
-        return true;
-      };
-      const isCustomFeeActive = !FEE_PRESETS.includes(signetMinerState.feeRate);
-      const displayedFeeVal = signetMinerState.customFeeDraft !== null
-        ? signetMinerState.customFeeDraft
-        : String(signetMinerState.feeRate);
-      const displayedFeeInvalid = signetMinerState.customFeeDraft !== null && !isValidFeeStr(signetMinerState.customFeeDraft).ok;
-      const initialFeeNote = formatFeeNoteText();
-      feeEffectiveNote = el('span', {
-        id: 'mine-fee-effective-note',
-        class: 'warn num',
-        style: 'font-size:10.5px',
-        ...(initialFeeNote ? {} : { hidden: '' }),
-      }, initialFeeNote);
-      feeCustomInput = el('input', {
-        id: 'mine-fee-custom',
-        class: 'qb-custom-in num',
-        type: 'text',
-        inputmode: 'numeric',
-        value: displayedFeeVal,
-        disabled: signetMinerState.loopRunning || signetMinerState.busy,
-        'aria-label': 'Custom mining fee rate in sat/vB',
-        style: 'width:34px;text-align:right',
-        onfocus: () => {
-          signetMinerState.customFeeEditing = true;
-        },
-        oninput: (e) => {
-          const val = e.target.value;
-          signetMinerState.customFeeEditing = true;
-          signetMinerState.customFeeDraft = val;
-          const trimmed = val.trim();
-          const ok = isValidFeeStr(trimmed).ok;
-          syncFeeControlsInPlace({ invalid: trimmed !== '' && !ok });
-        },
-        onchange: (e) => {
-          signetMinerState.customFeeEditing = false;
-          const ok = applyMinerFeeRate(e.target.value, { rerender: false });
+      if (!ctrlCard._mineScaffold) {
+        const feePresetButtons = [];
+        let feeCustomInput = null;
+        let feeCustomWrap = null;
+        let feeEffectiveNote = null;
+        const syncFeeControlsInPlace = () => {
+          const fs = getMinerFeeDraftStatus();
+          const locked = signetMinerState.loopRunning || signetMinerState.busy;
+          for (const { rate: r, btn } of feePresetButtons) {
+            btn.disabled = locked;
+            btn.classList?.toggle?.('active', !fs.invalid && !fs.hasMismatch && r === fs.activeRate);
+          }
+          if (feeCustomInput) {
+            feeCustomInput.disabled = locked;
+            if (!isMinerFeeInputFocused()) {
+              feeCustomInput.value = fs.draft !== null ? fs.draft : String(fs.activeRate);
+            }
+          }
+          if (feeCustomWrap) {
+            feeCustomWrap.classList?.toggle?.('invalid', fs.invalid);
+            feeCustomWrap.classList?.toggle?.('active', !fs.invalid && !fs.hasMismatch && !FEE_PRESETS.includes(fs.activeRate));
+          }
+          if (feeEffectiveNote) {
+            feeEffectiveNote.textContent = fs.noteText;
+            feeEffectiveNote.hidden = !fs.noteText;
+            feeEffectiveNote.className = `${fs.invalid ? 'bad' : 'warn'} num`;
+          }
+          const cliEl = $('cli-miner-cmd');
+          if (cliEl) cliEl.textContent = buildCliMinerCommand();
+        };
+        const applyMinerFeeRate = (rawRate, { rerender = false } = {}) => {
+          const s = String(rawRate ?? '').trim();
+          if (!/^\d+$/.test(s)) return false;
+          const n = Number(s);
+          if (!Number.isInteger(n) || n < 1 || n > 50) return false;
+          saveUserSettings({ minerFeeRate: n });
+          if (typeof syncSettingsInputsFromState === 'function') syncSettingsInputsFromState();
+          if (feeCustomInput) feeCustomInput.value = String(n);
+          if (rerender) renderSignetMinerUi();
+          else syncFeeControlsInPlace();
+          return true;
+        };
+        const commitCustomFeeInput = (rawVal) => {
+          const ok = applyMinerFeeRate(rawVal, { rerender: false });
           if (!ok) {
-            signetMinerState.customFeeDraft = e.target.value;
-            syncFeeControlsInPlace({ invalid: true });
+            signetMinerState.customFeeDraft = rawVal;
+            syncFeeControlsInPlace();
             showMsg('action-msg', 'Custom mining fee rate must be a whole number between 1 and 50 sat/vB.', 'err-b');
           }
-        },
-        onblur: () => {
-          signetMinerState.customFeeEditing = false;
-        },
-        onkeydown: (e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            const ok = applyMinerFeeRate(e.target.value, { rerender: false });
-            if (!ok) {
-              signetMinerState.customFeeDraft = e.target.value;
-              syncFeeControlsInPlace({ invalid: true });
-              showMsg('action-msg', 'Custom mining fee rate must be a whole number between 1 and 50 sat/vB.', 'err-b');
-            }
-          } else if (e.key === 'Escape') {
-            e.preventDefault();
-            signetMinerState.customFeeDraft = null;
-            signetMinerState.customFeeEditing = false;
-            syncFeeControlsInPlace({ invalid: false });
-          }
-        },
-      });
-      feeCustomWrap = el('label', {
-        id: 'mine-fee-custom-wrap',
-        class: `qb-custom-wrap${displayedFeeInvalid ? ' invalid' : (!initialFeeNote && isCustomFeeActive ? ' active' : '')}`,
-        title: 'Custom mining fee rate (1–50 sat/vB)',
-        style: 'display:inline-flex;align-items:center;gap:4px;padding:0 6px;height:24px',
-      },
-        feeCustomInput,
-        el('span', { class: 'dim num', style: 'font-size:10px' }, 'sat/vB'),
-      );
-      for (const rate of FEE_PRESETS) {
-        feePresetButtons.push({
-          rate,
-          btn: el('button', {
-            class: `seg-b ${!displayedFeeInvalid && !initialFeeNote && signetMinerState.feeRate === rate ? 'active' : ''}`,
-            'data-mine-fee-preset': String(rate),
-            disabled: signetMinerState.loopRunning || signetMinerState.busy,
-            onclick: () => { applyMinerFeeRate(rate, { rerender: true }); },
-          }, `${rate} sat/vB`),
+        };
+        feeEffectiveNote = el('span', {
+          id: 'mine-fee-effective-note',
+          class: 'warn num',
+          style: 'font-size:10.5px',
+          hidden: '',
         });
+        feeCustomInput = el('input', {
+          id: 'mine-fee-custom',
+          class: 'qb-custom-in num',
+          type: 'text',
+          inputmode: 'numeric',
+          value: String(signetMinerState.feeRate),
+          'aria-label': 'Custom mining fee rate in sat/vB',
+          style: 'width:34px;text-align:right',
+          oninput: (e) => {
+            signetMinerState.customFeeDraft = e.target.value;
+            syncFeeControlsInPlace();
+          },
+          onchange: (e) => {
+            commitCustomFeeInput(e.target.value);
+          },
+          onblur: () => {
+            syncFeeControlsInPlace();
+          },
+          onkeydown: (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitCustomFeeInput(e.target.value);
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              signetMinerState.customFeeDraft = null;
+              if (feeCustomInput) feeCustomInput.value = String(signetMinerState.feeRate);
+              syncFeeControlsInPlace();
+            }
+          },
+        });
+        feeCustomWrap = el('label', {
+          id: 'mine-fee-custom-wrap',
+          class: 'qb-custom-wrap',
+          title: 'Custom mining fee rate (1–50 sat/vB)',
+          style: 'display:inline-flex;align-items:center;gap:4px;padding:0 6px;height:24px',
+        },
+          feeCustomInput,
+          el('span', { class: 'dim num', style: 'font-size:10px' }, 'sat/vB'),
+        );
+        for (const rate of FEE_PRESETS) {
+          feePresetButtons.push({
+            rate,
+            btn: el('button', {
+              class: 'seg-b',
+              'data-mine-fee-preset': String(rate),
+              onclick: () => { applyMinerFeeRate(rate, { rerender: true }); },
+            }, `${rate} sat/vB`),
+          });
+        }
+        const feeSeg = el('div', { class: 'seg num', style: 'display:inline-flex;align-items:center;flex-wrap:wrap' },
+          ...feePresetButtons.map((x) => x.btn),
+          feeCustomWrap,
+        );
+        const head = el('div', { class: 'pane-h' });
+        const modeSlot = el('div', { style: 'display:inline-flex;align-items:center' });
+        const primarySlot = el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' });
+        const dynamicSlot = el('div', { style: 'display:flex;flex-direction:column;gap:10px' });
+        const body = el('div', { class: 'pane-b', style: 'display:flex;flex-direction:column;gap:10px' },
+          el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap' },
+            el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, modeSlot, feeSeg, feeEffectiveNote),
+            primarySlot,
+          ),
+          dynamicSlot,
+        );
+        ctrlCard._mineScaffold = { head, modeSlot, primarySlot, dynamicSlot, syncFeeControlsInPlace };
+        ctrlCard.replaceChildren(head, body);
       }
-      const feeSeg = el('div', { class: 'seg num', style: 'display:inline-flex;align-items:center;flex-wrap:wrap' },
-        ...feePresetButtons.map((x) => x.btn),
-        feeCustomWrap,
-      );
 
       const primaryBtns = [];
       if (signetMinerState.loopRunning || (signetMinerState.busy && signetMinerState.phase === 'grinding')) {
@@ -6564,12 +6595,7 @@
         }, 'RETRY BROADCAST'));
       }
 
-      const ctrlBody = [
-        el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap' },
-          el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, modeSeg, feeSeg, feeEffectiveNote),
-          el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, ...primaryBtns),
-        ),
-      ];
+      const dynamicBody = [];
       // 4-step live pipeline so miner progress (Fuel -> PoW -> Bitcoin Block -> Reward) is unmistakable
       const ph = signetMinerState.phase;
       const fuelReady = signetMinerState.mode === 'xverse' ? Boolean(xverseState.connected) : Boolean(fw && fw.totalSats >= 2000);
@@ -6579,7 +6605,7 @@
       const btcNow = ['broadcasting', 'waiting_confirm', 'manual_push'].includes(ph);
       const rewardAdopted = Boolean(btcDone && isBlockInVerifiedChain(signetMinerState.inscriptionId));
       const attemptReward = signetMinerState.confirmedAttemptRewardI0 ?? curReward;
-      ctrlBody.push(
+      dynamicBody.push(
         el('div', { class: 'mine-pipe num' },
           el('div', { class: `mine-pipe-s ${fuelReady ? 'done' : (ph === 'needs_fuel' ? 'now' : '')}` },
             el('div', { class: 'mine-pipe-k' }, '1 · Fuel'),
@@ -6605,13 +6631,13 @@
         ),
       );
       if (!elig.ok && elig.reason) {
-        ctrlBody.push(el('div', { class: 'warn num', style: 'font-size:11px' }, elig.reason));
+        dynamicBody.push(el('div', { class: 'warn num', style: 'font-size:11px' }, elig.reason));
       }
       if (signetMinerState.error) {
-        ctrlBody.push(el('div', { class: 'bad num', style: 'font-size:11px' }, signetMinerState.error));
+        dynamicBody.push(el('div', { class: 'bad num', style: 'font-size:11px' }, signetMinerState.error));
       }
       if (signetMinerState.inscriptionId) {
-        ctrlBody.push(el('div', { class: 'kv-list num', style: 'font-size:11px' },
+        dynamicBody.push(el('div', { class: 'kv-list num', style: 'font-size:11px' },
           el('div', { class: 'kv' }, el('span', null, 'LATEST MINED BLOCK ID'), el('strong', { class: 'ok' }, signetMinerState.inscriptionId)),
           el('div', { class: 'kv' }, el('span', null, 'COMMIT TXID'), el('strong', null, `${signetMinerState.commitTxid} (vout ${signetMinerState.commitVout})`)),
           el('div', { class: 'kv' }, el('span', null, 'POW WORK'), el('strong', null, `${signetMinerState.hashes.toLocaleString()} hashes · ${signetMinerState.hashrate.toLocaleString()} H/s`)),
@@ -6620,7 +6646,7 @@
       const unconfRecs = signetMinerState.recoveryRecords.filter((r) => r.status !== 'confirmed');
       for (const rec of unconfRecs) {
         const bundleJson = JSON.stringify(rec);
-        ctrlBody.push(el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:4px' },
+        dynamicBody.push(el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:4px' },
           el('span', { class: 'dim', style: 'font-size:10px' }, `ATTEMPT #${rec.attemptId} RECOVERY (${rec.status} · ${rec.commitAddress} · ${rec.commitAmountSats} sats)`),
           el('div', { style: 'display:flex;gap:6px' },
             el('button', { class: 'btn-ghost', style: 'height:22px;font-size:10px', onclick: () => copyText(bundleJson, `Recovery #${rec.attemptId}`) }, 'COPY RECOVERY JSON'),
@@ -6637,7 +6663,7 @@
       }
       if (signetMinerState.exportFallback) {
         const fb = signetMinerState.exportFallback;
-        ctrlBody.push(
+        dynamicBody.push(
           el('div', { style: 'display:flex;flex-direction:column;gap:4px;margin-top:4px' },
             el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:6px' },
               el('span', { class: 'warn', style: 'font-size:10.5px' }, `SELECT & COPY (${fb.label}):`),
@@ -6658,37 +6684,19 @@
         );
       }
 
-      const keepFocusedFeeCtrlMounted = Boolean(
-        isMinerFeeInputFocused() &&
-        typeof signetMinerState._syncFeeControlsInPlace === 'function' &&
-        signetMinerState._lastRenderedCtrlState &&
-        signetMinerState._lastRenderedCtrlState.loopRunning === signetMinerState.loopRunning &&
-        signetMinerState._lastRenderedCtrlState.busy === signetMinerState.busy &&
-        signetMinerState._lastRenderedCtrlState.mode === signetMinerState.mode &&
-        signetMinerState._lastRenderedCtrlState.phase === signetMinerState.phase,
+      const sc = ctrlCard._mineScaffold;
+      setSlotChildren(
+        sc.head,
+        el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' },
+          el('span', null, 'EYEZERO SIGNET MINER'),
+          el('span', { class: `tag ${signetMinerState.loopRunning ? 'ok' : st.cls}` }, signetMinerState.loopRunning ? `RUNNING · ${st.text}` : st.text),
+        ),
+        el('span', { class: 'dim num', style: 'font-size:10.5px' }, `REWARD PUBKEY ${shortId(activePersona.pk)}`),
       );
-      if (keepFocusedFeeCtrlMounted) {
-        signetMinerState._syncFeeControlsInPlace();
-      } else {
-        signetMinerState.customFeeEditing = false;
-        signetMinerState._syncFeeControlsInPlace = syncFeeControlsInPlace;
-        signetMinerState._lastRenderedCtrlState = {
-          loopRunning: signetMinerState.loopRunning,
-          busy: signetMinerState.busy,
-          mode: signetMinerState.mode,
-          phase: signetMinerState.phase,
-        };
-        ctrlCard.replaceChildren(
-          el('div', { class: 'pane-h' },
-            el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' },
-              el('span', null, 'EYEZERO SIGNET MINER'),
-              el('span', { class: `tag ${signetMinerState.loopRunning ? 'ok' : st.cls}` }, signetMinerState.loopRunning ? `RUNNING · ${st.text}` : st.text),
-            ),
-            el('span', { class: 'dim num', style: 'font-size:10.5px' }, `REWARD PUBKEY ${shortId(activePersona.pk)}`),
-          ),
-          el('div', { class: 'pane-b', style: 'display:flex;flex-direction:column;gap:10px' }, ...ctrlBody),
-        );
-      }
+      setSlotChildren(sc.modeSlot, modeSeg);
+      setSlotChildren(sc.primarySlot, ...primaryBtns);
+      setSlotChildren(sc.dynamicSlot, ...dynamicBody);
+      sc.syncFeeControlsInPlace();
 
       // 3. Signet Fuel Wallet Card (Primary Top-Up Up Front, Keys & Withdraw Details in Disclosure)
       const fuelBody = [];
@@ -9469,7 +9477,7 @@
 
         $('token-art-box').replaceChildren(makeTokenArtNode(selTok, 28));
         $('token-title-row').replaceChildren(...[
-          el('span', { style: 'font-size:15.5px;font-weight:700;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', title: selTok.name }, selTok.name),
+          el('span', { class: 'token-title-name', title: selTok.name }, selTok.name),
           el('span', { class: 'tag num', style: 'flex-shrink:0' }, `$${selTok.ticker}`),
           el('span', { class: 'num', style: 'font-size:15px;font-weight:700;flex-shrink:0' }, `${(selIsPendingLaunch ? pProj : pNow).toFixed(7)} I0`),
           el('span', { class: `tag num ${totalPct >= 0 ? 'ok' : 'bad'}`, style: 'flex-shrink:0' }, `${totalPct >= 0 ? '+' : ''}${totalPct.toFixed(1)}%`),

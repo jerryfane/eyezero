@@ -182,7 +182,7 @@ function loadUiMinerHarness(overrides = {}) {
     PARAMS: E.V1_SIGNET_PARAMS,
     FETCH_TIMEOUT_MS: 5000,
     $: (id) => domNodes[id] ?? null,
-    el: (tag, attrs, ...kids) => ({ tag, attrs, kids }),
+    el: (tag, attrs, ...kids) => ({ tag, attrs, kids, replaceChildren(...next) { this.kids = next; } }),
     fmtI0: () => '0',
     shortId: (s) => String(s || '').slice(0, 8),
     showMsg: (_id, msg, cls) => msgs.push({ msg, cls }),
@@ -4489,6 +4489,8 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
 
     // 15d (#48): fast btcRef.hash mismatch must NOT mask a slower retryable HTTP 503 on tip raw-block lookup!
     const fetchedSlow503 = [];
+    let releaseRawBlock503 = null;
+    const rawBlock503Gate = new Promise((r) => { releaseRawBlock503 = r; });
     const replaySlow503 = bootReplayVm({
       fetchJson: async (url) => {
         fetchedSlow503.push(url);
@@ -4498,10 +4500,13 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
         if (url === `/r/block/${genesisHash}`) return '00';
         if (url === `/r/inscription/${tipId}`) return { height: 102, number: 3, blockhash: tipActiveHash };
         if (url === `/content/${tipId}`) return { h: 2, prev: parentId, btcRef: { h: 101, hash: tipWrongHash }, txs: [] };
-        if (url === '/r/blockhash/101') return genesisHash;
+        if (url === '/r/blockhash/101') {
+          queueMicrotask(() => releaseRawBlock503());
+          return genesisHash;
+        }
         if (url === '/r/blockhash/102') return tipActiveHash;
         if (url === `/r/block/${tipActiveHash}`) {
-          await new Promise((r) => setTimeout(r, 25));
+          await rawBlock503Gate;
           const e = new Error('HTTP 503');
           e.status = 503;
           throw e;
@@ -4706,6 +4711,7 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
         tag,
         attrs: attrs || {},
         kids,
+        replaceChildren(...next) { this.kids = next; },
         value: attrs?.value ?? '',
         disabled: Boolean(attrs?.disabled),
         classList: makeClassList(attrs?.class || ''),
@@ -4752,6 +4758,29 @@ describe('1-click Xverse Signet browser miner and zero-node Signet gateway', () 
     assert.equal(hFee.userSettings.minerFeeRate, 12);
     assert.equal(fakeStorage.getItem(feeKey), '12');
     assert.equal(setFeeInput.value, '12');
+    // #51: Invalid fee sets fee-owned action-msg banner AND correcting 99 -> 12 on Enter clears BOTH banner and inline note!
+    const feeNoteInvalid = findNodes(customDom['mine-control-card'], (n) => n.attrs?.id === 'mine-fee-effective-note')[0];
+    assert.equal(feeNoteInvalid.hidden, false, 'Invalid 99 must show inline fee validation note');
+    assert.match(feeNoteInvalid.textContent || '', /Invalid fee.*99/);
+    assert.equal(customDom['action-msg']._feeBannerOwned, true, 'Invalid fee must tag action-msg banner as fee-owned');
+    customDom['action-msg'].hidden = false;
+    feeInput1.oninput({ target: { value: '12' } });
+    feeInput1.onkeydown({ key: 'Enter', target: { value: '12' }, preventDefault() {} });
+    assert.equal(feeNoteInvalid.hidden, true, 'Correcting 99 -> 12 on Enter must clear inline fee note');
+    assert.equal(customDom['action-msg'].hidden, true, 'Correcting 99 -> 12 on Enter must clear the fee-owned error banner');
+    hFee.ctx.document = { activeElement: null };
+
+    // PR #49 P1: Untouched focused fee field (no draft) MUST sync to a newer saved rate from another tab so Enter never overwrites it!
+    hFee.saveUserSettings({ minerFeeRate: 12 });
+    hFee.renderSignetMinerUi();
+    hFee.ctx.document = { activeElement: { id: 'mine-fee-custom' } };
+    assert.equal(hFee.signetMinerState.customFeeDraft, null);
+    fakeStorage.setItem(feeKey, '5');
+    storageListeners[0]({ key: feeKey });
+    assert.equal(feeInput1.value, '5', 'Untouched focused fee input (no draft) must update to newer saved rate 5');
+    feeInput1.onkeydown({ key: 'Enter', target: { value: feeInput1.value }, preventDefault() {} });
+    assert.equal(hFee.signetMinerState.feeRate, 5, 'Pressing Enter in untouched focused fee input must keep 5, never overwrite with stale 12');
+    assert.equal(fakeStorage.getItem(feeKey), '5');
     hFee.ctx.document = { activeElement: null };
 
     // #31: Typing "34" then blurring via preset click must NOT replace control card before preset onclick fires

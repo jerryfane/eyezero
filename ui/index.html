@@ -499,7 +499,8 @@
       .mob-top, .mobile-nav { display: flex; }
       .main { padding: 14px 12px 44px; }
       .page-band { height: auto; min-height: 52px; flex-wrap: wrap; }
-      .page-band-l { flex: 1 1 240px; }
+      .page-band-l { flex: 1 0 auto; max-width: 100%; }
+      .page-band-l .page-sub { width: 0; min-width: 100%; }
       .token-band { align-items: flex-start; gap: 8px; }
       .token-band-l { flex: 1 1 100%; overflow: visible; }
       .token-band-text { overflow: visible; }
